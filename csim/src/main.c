@@ -266,7 +266,8 @@ static int load_model(const char *path,
         }
 
         /* Read LUT */
-        if (fc.has_lut) {
+        /* Read LUT if present (bit[0] = has_lut; bits[7:4] = ifm_banks) */
+        if (fc.has_lut & 0x1u) {
             if (fread(cfg->lut_i8, sizeof(cfg->lut_i8), 1, f) != 1) goto fail;
             if (fread(cfg->lut_i16, sizeof(cfg->lut_i16), 1, f) != 1) goto fail;
         }
