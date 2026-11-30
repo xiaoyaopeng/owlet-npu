@@ -249,10 +249,27 @@ static uint16_t layer_tile_h(const uint32_t *e) {
     return (uint16_t)(e[19] & 0xFFFFu);
 }
 
+static int layer_is_slice_stream(const uint32_t *e) {
+    uint32_t op = e[4] & 0xFu;
+    if (layer_tile_h(e) != 0u || (e[15] >> 2) <= g_act_words)
+        return 0;
+    if (op == 3u)
+        return ((e[18] >> 20) & 1u) != 0u;
+    if (op == 1u) {
+        uint32_t in_h = e[6] >> 16, in_w = e[6] & 0xFFFFu;
+        uint32_t out_h = e[8] >> 16, out_w = e[8] & 0xFFFFu;
+        uint32_t kh = e[10] & 0xFFu, kw = (e[10] >> 8) & 0xFFu;
+        return (out_h == 1u && out_w == 1u && kh == in_h && kw == in_w);
+    }
+    return 0;
+}
+
 static uint32_t layer_out_base(const uint32_t *e) {
     /* IFM and OFM are separate physical banks. Conv/DW/Pool/Resize/FC/Add
-     * write logical OFM at word 0; after role swap the next layer therefore
-     * reads from word 0. Concat alone scatters after its resident input. */
+     * write logical OFM at word 0; slice_stream writes at DW_STREAM_OUT_BASE
+     * (g_ofm_words - 1024); Concat scatters after its resident input. */
+    if (layer_is_slice_stream(e))
+        return g_ofm_words - 1024u;
     return ((e[4] & 0xFu) == 7u)
         ? ((e[23] > 0) ? (e[23] / 4u) : (e[15] / 4u))
         : 0u;
@@ -264,6 +281,24 @@ static uint32_t layer_in_words(const uint32_t *e) {
 
 static uint32_t layer_out_words(const uint32_t *e) {
     return e[17] / 4u;
+}
+
+/* Elastic 5x16KB activation pool: e[21] bits [11:8] encode Partition 0 bank
+ * count in 16KB (4096-word) granules (0 = default g_act_words / g_ofm_words). */
+static uint32_t layer_p0_words(const uint32_t *e) {
+    uint32_t b = (e[21] >> 8) & 0xFu;
+    uint32_t tot = g_act_words + g_ofm_words;
+    if (b >= 1u && (tot % 4096u) == 0u && b < (tot / 4096u))
+        return b * 4096u;
+    return g_act_words;
+}
+
+static uint32_t layer_p1_words(const uint32_t *e) {
+    uint32_t b = (e[21] >> 8) & 0xFu;
+    uint32_t tot = g_act_words + g_ofm_words;
+    if (b >= 1u && (tot % 4096u) == 0u && b < (tot / 4096u))
+        return tot - b * 4096u;
+    return g_ofm_words;
 }
 
 /* Is it safe to double-buffer this layer's tiles?
@@ -314,38 +349,43 @@ static int layer_db_ok(const uint32_t *e) {
         need = tile_in;
     }
 
-    if (need > g_act_words / 2u)
+    uint32_t p0_words = layer_p0_words(e);
+    uint32_t p1_words = layer_p1_words(e);
+    if (need > p0_words / 2u)
         return 0;
 
-    /* The output tile must fit the OFM half (OFM bank is 2x IFM bank). */
+    /* The output tile must fit the OFM half of this layer's active split. */
     tile_out = (uint32_t)(e[19] & 0xFFFFu) * (uint32_t)(e[19] >> 16)
              * e[9] * eb / 4u;
     if (tile_out == 0)
         tile_out = e[24] / 4u;
-    if (tile_out > g_ofm_words / 2u)
+    if (tile_out > p1_words / 2u)
         return 0;
 
     return 1;
 }
 
 /* SRAM reuse is only valid when both layers are untiled (RTL skip_act_load
- * requires tile_h==0) AND the tensors fit in the live Act SRAM.
- * Converter now stamps one large tile grid on each IR (1×1→DW→1×1 [+Add]).
- * Tiled same-grid still cannot skip DMA: compute finishes all tiles of
- * START before MID starts, so only the last tile would remain in SRAM.
- * Mixed tiled START + untiled MID falls back to DDR. A later
- * untiled FUSE_END can still reuse SRAM after that DDR-loaded MID. */
+ * requires tile_h==0) AND the tensors fit in the live Partition 0 / Partition 1
+ * SRAM under the chain's active role-swap parity (cur_swap == 1 when cur reads
+ * p1 and writes p0; cur_swap == 0 when cur reads p0 and writes p1). */
 static int sram_fuse_reuse(const uint32_t *prev, const uint32_t *cur,
-                           uint32_t prev_idx) {
-    uint32_t ps, cs, act_base, need_in, need_out, cap;
+                           uint32_t prev_idx, int cur_swap) {
+    uint32_t ps, cs, act_base, need_in, need_out, p0_cap, p1_cap, in_cap, out_cap;
     int32_t cur_src;
     if (!prev || !cur || g_act_words == 0)
         return 0;
     if (layer_tile_h(prev) != 0 || layer_tile_h(cur) != 0)
         return 0;
+    if (layer_is_slice_stream(cur))
+        return 0;
+    if (layer_is_slice_stream(prev) && (!cur_swap || ((prev[21] & 0x0F00u) != 0u)))
+        return 0;
     ps = prev[21];
     cs = cur[21];
     if (cs & (SCHED_SUPER_BLOCK | SCHED_FUSE_STRIP))
+        return 0;
+    if ((ps & 0x0F00u) != (cs & 0x0F00u))
         return 0;
     cur_src = (int32_t)cur[34];
     if (cur_src >= 0 && cur_src != (int32_t)prev_idx)
@@ -357,11 +397,15 @@ static int sram_fuse_reuse(const uint32_t *prev, const uint32_t *cur,
     act_base = layer_out_base(prev);
     need_in  = act_base + layer_in_words(cur);
     need_out = layer_out_base(cur) + layer_out_words(cur);
-    cap = g_act_words;
-    /* DB_EN confines each bank to half of Act SRAM. */
-    if ((cs & SCHED_DB_EN) || (ps & SCHED_DB_EN))
-        cap = g_act_words / 2u;
-    if (need_in > cap || need_out > cap)
+    p0_cap = layer_p0_words(prev);
+    p1_cap = layer_p1_words(prev);
+    in_cap  = cur_swap ? p1_cap : p0_cap;
+    out_cap = cur_swap ? p0_cap : p1_cap;
+    if ((cs & SCHED_DB_EN) || (ps & SCHED_DB_EN)) {
+        in_cap /= 2u;
+        out_cap /= 2u;
+    }
+    if (need_in > in_cap || need_out > out_cap)
         return 0;
     return 1;
 }
@@ -460,7 +504,7 @@ static void npu_program_layer(const uint32_t *e,
     uint32_t out_base = 0;
     if (op_type == 4 || op_type == 7)
         out_base = (e[23] > 0) ? (e[23] / 4) : (e[15] / 4);
-    NPU_REG(REG_SRAM_BASE) = (out_base << 16) | act_base;
+    NPU_REG(REG_SRAM_BASE) = (out_base << 16) | (act_base & 0xFFFFu);
 
     /* DMA addresses — runtime-resolved input, metadata for wgt/param/out */
     NPU_REG(REG_DMA_IN_ADDR)    = runtime_in_addr;
@@ -559,7 +603,7 @@ static void program_super_slot(uint32_t slot, const uint32_t *e,
     d[17] = e[29];
     d[18] = e[30];
     d[19] = slot == 0 ? (e[6] & 0xFFFFu) * e[7] : 0u;
-    d[21] = 0;       /* no DB_EN/fusion flags */
+    d[21] = e[21] & 0x0F00u; /* preserve elastic pool split; no DB_EN/fusion flags */
     d[22] = runtime_res_addr;
     d[24] = e[15];   d[25] = e[16]; d[26] = e[17];
     d[27] = e[23];   d[28] = e[24];
@@ -765,9 +809,10 @@ static int run_conv_pool_strips(const uint32_t *conv_e,
             valid_pool_in_h = valid_prod_h;
             local_pool_pad = local_pool_pad_top | (pool_pad_left << 8);
         }
+        uint32_t strip_banks = conv_e[21] & 0x0F00u;
         conv[19] = 0;
         conv[20] = 0x00010001u;
-        conv[21] = SCHED_FUSE_START;
+        conv[21] = SCHED_FUSE_START | strip_banks;
         conv[22] = 0;
         conv[23] = 0;
         conv[24] = 0;
@@ -775,7 +820,7 @@ static int run_conv_pool_strips(const uint32_t *conv_e,
 
         NPU_REG(REG_IRQ_STATUS) = 0x7;
         npu_program_layer(conv, conv_in_addr, 0, 0,
-                          SCHED_FUSE_START, 0, 0, 0, 0, 0);
+                          SCHED_FUSE_START | strip_banks, 0, 0, 0, 0, 0);
         dcache_flush();
         NPU_REG(REG_CTRL) = CTRL_START;
         dcache_flush();
@@ -790,7 +835,7 @@ static int run_conv_pool_strips(const uint32_t *conv_e,
         pool[17] = valid_pool_h * pool_out_w * pool_out_c * elem_bytes;
         pool[19] = 0;
         pool[20] = 0x00010001u;
-        pool[21] = SCHED_FUSE_END;
+        pool[21] = SCHED_FUSE_END | strip_banks;
         pool[22] = 0;
         pool[23] = 0;
         pool[24] = 0;
@@ -799,7 +844,7 @@ static int run_conv_pool_strips(const uint32_t *conv_e,
                  + pool_y * pool_out_w * pool_out_c * elem_bytes;
 
         NPU_REG(REG_IRQ_STATUS) = 0x7;
-        npu_program_layer(pool, 0, 0, 0, SCHED_FUSE_END,
+        npu_program_layer(pool, 0, 0, 0, SCHED_FUSE_END | strip_banks,
                           0, 0, 0, 0, 0);
         dcache_flush();
         NPU_REG(REG_CTRL) = CTRL_START;
@@ -862,9 +907,9 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
     uint32_t kh, dh, sh, pad_top, pad_left, kh_eff;
     uint32_t in_row_bytes = in_w * in_c * eb;
     uint32_t out_row_bytes = out_w * out_c * eb;
-    uint32_t ifm_bytes = g_act_words * 4u;
-    uint32_t ofm_bytes = g_ofm_words * 4u;
+    uint32_t tot_bytes = (g_act_words + g_ofm_words) * 4u;
     uint32_t strip_h = 0u;
+    uint32_t best_banks = 0u;
 
     if ((in_row_bytes & 3u) != 0u || (out_row_bytes & 3u) != 0u)
         return -1;
@@ -882,14 +927,30 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
     pad_left = (e[12] >> 8) & 0xFFu;
     kh_eff = (kh - 1u) * dh + 1u;
 
-    for (uint32_t cand = 1u; cand <= out_h; cand++) {
-        uint32_t need_in_h = (cand - 1u) * sh + kh_eff;
-        if (need_in_h > in_h)
-            need_in_h = in_h;
-        if (need_in_h * in_row_bytes > ifm_bytes
-                || cand * out_row_bytes > ofm_bytes)
-            break;
-        strip_h = cand;
+    {
+        uint32_t n_banks = tot_bytes / 16384u;
+        uint32_t def_b = (g_act_words * 4u) / 16384u;
+        for (uint32_t pass = 0u; pass < n_banks; pass++) {
+            uint32_t b = (pass == 0u) ? def_b : pass;
+            uint32_t code = (b == def_b) ? 0u : b;
+            uint32_t ib = (n_banks >= 2u && (tot_bytes % 16384u) == 0u) ? (b * 16384u) : (g_act_words * 4u);
+            uint32_t ob = (n_banks >= 2u && (tot_bytes % 16384u) == 0u) ? (tot_bytes - ib) : (g_ofm_words * 4u);
+            uint32_t sh_cand = 0u;
+            if (b == 0u || b >= n_banks)
+                continue;
+            for (uint32_t cand = 1u; cand <= out_h; cand++) {
+                uint32_t need_in_h = (cand - 1u) * sh + kh_eff;
+                if (need_in_h > in_h)
+                    need_in_h = in_h;
+                if (need_in_h * in_row_bytes > ib || cand * out_row_bytes > ob)
+                    break;
+                sh_cand = cand;
+            }
+            if (sh_cand > strip_h) {
+                strip_h = sh_cand;
+                best_banks = code << 8;
+            }
+        }
     }
     if (strip_h == 0u)
         return -2;
@@ -919,7 +980,7 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
         sub[17] = valid_out_h * out_row_bytes;
         sub[19] = 0;
         sub[20] = 0x00010001u;
-        sub[21] = 0;
+        sub[21] = best_banks;
         sub[22] = 0;
         sub[23] = 0;
         sub[24] = 0;
@@ -928,7 +989,7 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
 
         NPU_REG(REG_IRQ_STATUS) = 0x7;
         npu_program_layer(sub, runtime_in_addr + in_y0 * in_row_bytes,
-                          0, 0, 0, 0, 0, 0, 0, 0);
+                          0, 0, best_banks, 0, 0, 0, 0, 0);
         dcache_flush();
         NPU_REG(REG_CTRL) = CTRL_START;
         dcache_flush();
@@ -954,7 +1015,9 @@ typedef struct {
  * snapshot is behind PERF_HIST: a plain PERF_ONLY build measures the
  * production interval untouched, and HIST=1 builds add the breakdown. */
 #define PERF_LAYER_MAX 128
-static uint32_t perf_layer_log[PERF_LAYER_MAX * 14];
+/* Place the 7 KB histogram buffer in unused scratch main_ram below BLOB_BASE
+ * (0x40010000) so CPU 8 KB SRAM stays completely free for the call stack. */
+#define perf_layer_log ((uint32_t *)0x40008000u)
 static int      perf_layer_idx;
 #ifdef PERF_HIST
 static void perf_hist_push(int capture) {
@@ -1036,6 +1099,7 @@ static int run_chained_model(test_case_t *tc) {
     int total_err = 0;
     int param_preloaded = 0;
     int prev_kept_in_sram = 0;
+    int chain_swap = 0;
 #ifdef PERF_ONLY
     perf_layer_idx = 0;
 #endif
@@ -1094,6 +1158,7 @@ static int run_chained_model(test_case_t *tc) {
             param_preloaded = 0;
             param_bank = 0;
             prev_kept_in_sram = 0;
+            chain_swap = 0;
 #ifdef PERF_ONLY
 #ifdef PERF_HIST
             /* One HW transaction represents 3 or 4 logical model layers. */
@@ -1174,6 +1239,7 @@ static int run_chained_model(test_case_t *tc) {
             param_preloaded = 0;
             param_bank = 0;
             prev_kept_in_sram = 0;
+            chain_swap = 0;
 #ifdef PERF_ONLY
 #ifdef PERF_HIST
             perf_hist_push(0);
@@ -1233,11 +1299,13 @@ static int run_chained_model(test_case_t *tc) {
         }
 
         int in_from_sram = prev_kept_in_sram && (l > 0)
-                           && sram_fuse_reuse(prev, e, l - 1);
+                           && sram_fuse_reuse(prev, e, l - 1, chain_swap ^ 1);
+        int cur_swap = in_from_sram ? (chain_swap ^ 1) : 0;
         int out_to_sram  = (next != 0)
                            && ((e[21] & (SCHED_FUSE_START | SCHED_FUSE_MID)) != 0)
                            && layer_tile_h(e) == 0
-                           && sram_fuse_reuse(e, next, l);
+                           && sram_fuse_reuse(e, next, l, cur_swap ^ 1);
+        chain_swap = cur_swap;
         int reuse = in_from_sram;
         uint32_t fuse_bits = 0;
         if (in_from_sram && out_to_sram)        fuse_bits = SCHED_FUSE_MID;
@@ -1300,6 +1368,7 @@ static int run_chained_model(test_case_t *tc) {
             param_preloaded = 0;
             param_bank = 0;
             prev_kept_in_sram = 0;
+            chain_swap = 0;
         } else {
             /* Preserve Act SRAM across FUSE_MID/END. Soft-reset otherwise so a
              * mixed tiled→untiled block cannot read a stale tiled layout. */

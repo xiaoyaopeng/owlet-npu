@@ -88,6 +88,26 @@ def load_model_golden(model_name):
     return meta, data
 
 
+def _act_pool_splits():
+    tot_kb = IFM_KB + OFM_KB
+    if tot_kb == 80:
+        return [
+            (0, IFM_KB * 1024, OFM_KB * 1024),
+            (1, 16 * 1024, 64 * 1024),
+            (3, 48 * 1024, 32 * 1024),
+            (4, 64 * 1024, 16 * 1024),
+        ]
+    return [(0, IFM_KB * 1024, OFM_KB * 1024)]
+
+
+def _resolve_split_bytes(m):
+    b = int(m.get('ifm_banks', (m.get('sched_ctrl', 0) >> 8) & 0xF)) & 0xF
+    tot_kb = IFM_KB + OFM_KB
+    if tot_kb == 80 and 1 <= b <= 4:
+        return b * 16384, (5 - b) * 16384
+    return IFM_KB * 1024, OFM_KB * 1024
+
+
 def enable_conv_pool_strip_fusion(meta, data):
     """Mark L0→L1 for firmware strip-major SRAM fusion."""
     if len(meta) < 2 or 'fuse_input' not in data[0]:
@@ -102,39 +122,49 @@ def enable_conv_pool_strip_fusion(meta, data):
     pool_h = (pool_cfg >> 4) & 0xF
     pool_sh = (pool_cfg >> 12) & 0xF
     elem_bytes = 2 if conv.get('data_type', 0) else 1
-    pool_strip_h = 0
-    for candidate in range(1, pool['out_h'] + 1):
-        candidate_producer_h = (candidate - 1) * pool_sh + pool_h
-        producer_bytes = (candidate_producer_h * conv['out_w']
-                          * conv['out_c'] * elem_bytes)
-        pool_out_bytes = (candidate * pool['out_w']
-                          * pool['out_c'] * elem_bytes)
-        conv_in_h = ((candidate_producer_h - 1) * conv['stride_h']
-                     + conv['kernel_h'])
-        conv_in_w = ((conv['out_w'] - 1) * conv['stride_w']
-                     + conv['kernel_w'])
-        conv_in_bytes = conv_in_h * conv_in_w * conv['in_c'] * elem_bytes
-        if (producer_bytes > 48 * 1024 or pool_out_bytes > 24 * 1024
-                or conv_in_bytes > 24 * 1024):
+    chosen = None
+    for b_code, ib, ob in _act_pool_splits():
+        psh_cand = 0
+        for candidate in range(1, pool['out_h'] + 1):
+            candidate_producer_h = (candidate - 1) * pool_sh + pool_h
+            producer_bytes = (candidate_producer_h * conv['out_w']
+                              * conv['out_c'] * elem_bytes)
+            pool_out_bytes = (candidate * pool['out_w']
+                              * pool['out_c'] * elem_bytes)
+            conv_in_h = ((candidate_producer_h - 1) * conv['stride_h']
+                         + conv['kernel_h'])
+            conv_in_w = ((conv['out_w'] - 1) * conv['stride_w']
+                         + conv['kernel_w'])
+            conv_in_bytes = conv_in_h * conv_in_w * conv['in_c'] * elem_bytes
+            # Strip L0 runs FUSE_START (IFM=ib, OFM=ob), L1 runs FUSE_END with role swap (IFM=ob, OFM=ib)
+            if (producer_bytes > ob or pool_out_bytes > ib
+                    or conv_in_bytes > ib):
+                break
+            psh_cand = candidate
+        if psh_cand == 0:
+            continue
+        prod_h = (psh_cand - 1) * pool_sh + pool_h
+        prod_w = conv['out_w']
+        scnt = (pool['out_h'] + psh_cand - 1) // psh_cand
+        if len(data[0]['fuse_input']) * 4 % scnt != 0:
+            continue
+        sbytes = len(data[0]['fuse_input']) * 4 // scnt
+        lin_h = (prod_h - 1) * conv['stride_h'] + conv['kernel_h']
+        lin_w = (prod_w - 1) * conv['stride_w'] + conv['kernel_w']
+        exp_slot = ((lin_h * lin_w * conv['in_c'] * elem_bytes + 3) // 4) * 4
+        if sbytes == exp_slot:
+            chosen = (b_code, psh_cand, prod_h, prod_w, scnt, sbytes)
             break
-        pool_strip_h = candidate
-    if pool_strip_h == 0:
-        raise RuntimeError("L0→L1 has no legal Conv→Pool fusion strip")
 
-    producer_h = (pool_strip_h - 1) * pool_sh + pool_h
-    producer_w = conv['out_w']
-    strip_count = (pool['out_h'] + pool_strip_h - 1) // pool_strip_h
-    slot_bytes = len(data[0]['fuse_input']) * 4 // strip_count
-    local_in_h = ((producer_h - 1) * conv['stride_h'] + conv['kernel_h'])
-    local_in_w = ((producer_w - 1) * conv['stride_w'] + conv['kernel_w'])
-    expected_slot = ((local_in_h * local_in_w * conv['in_c']
-                      * elem_bytes + 3) // 4) * 4
-    if slot_bytes != expected_slot:
-        raise RuntimeError(f"unexpected L0 fuse slot size {slot_bytes}, "
-                           f"expected {expected_slot}")
+    if chosen is None:
+        raise RuntimeError("L0→L1 fuse_input does not match any legal Conv→Pool strip split")
+    best_b, pool_strip_h, producer_h, producer_w, strip_count, slot_bytes = chosen
 
     data[0]['input'] = data[0]['fuse_input']
-    conv['sched_ctrl'] = conv.get('sched_ctrl', 0) | (1 << 5)
+    conv['ifm_banks'] = best_b
+    pool['ifm_banks'] = best_b
+    conv['sched_ctrl'] = (conv.get('sched_ctrl', 0) & ~0x0F00) | (1 << 5) | (best_b << 8)
+    pool['sched_ctrl'] = (pool.get('sched_ctrl', 0) & ~0x0F00) | (best_b << 8)
     # In strip mode these descriptor fields are consumed by firmware, not RTL.
     conv['tile_h'] = producer_h
     conv['tile_w'] = producer_w
@@ -143,30 +173,52 @@ def enable_conv_pool_strip_fusion(meta, data):
     conv['tile_in_size'] = slot_bytes
     print(f"  L0→L1 strip fusion: {strip_count} strips, "
           f"producer={producer_h}x{producer_w}, pool_h={pool_strip_h}, "
-          f"input_slot={slot_bytes}B")
+          f"input_slot={slot_bytes}B (banks={best_b})")
     return True
 
 
 def untile_sram_resident_layers(meta, standalone_layer=-1):
-    """Untile Conv layers whose full input and output tensors fit IFM/OFM SRAM.
+    """Untile layers whose full input and output tensors fit an elastic IFM/OFM split.
 
-    Checked-in legacy metadata spatially tiled layers whenever weights exceeded
-    80 KB even if the full activation tensors fit in SRAM (e.g. 7x7x512 = 24.5 KB
-    <= 32 KB IFM). Keeping them untiled eliminates redundant spatial input reloads
-    and lets weight ping-pong stream OC groups at 100% MAC efficiency.
+    Checked-in legacy metadata spatially tiled layers under fixed 32KB/48KB banks
+    or whenever weights exceeded 80 KB. With the 5x16KB (80 KB) elastic pool,
+    asymmetric layers (e.g. 56KB->14KB stride-2 downsample or 14KB->56KB expand)
+    fit completely on-chip in a single untiled pass with zero halo/weight reloads.
     """
     changed = []
-    ifm_bytes = IFM_KB * 1024
-    ofm_bytes = OFM_KB * 1024
+    splits = _act_pool_splits()
+    max_param_ch = (PARAM_KB * 1024) // 16
     for i, m in enumerate(meta):
-        if i == 0 or i == standalone_layer or m.get('op_type') != 0:
+        op = m.get('op_type')
+        if i == 0 or i == standalone_layer or op not in (0, 1, 3, 4, 5):
             continue
         if m.get('tile_h', 0) == 0 or (m.get('sched_ctrl', 0) & 0xAE):
             continue
+        if m.get('store_mode', 0) & 2:
+            continue
         eb = 2 if m.get('data_type', 0) else 1
-        full_in = m['in_h'] * m['in_w'] * m['in_c'] * eb
+        if op in (0, 1) and m.get('out_c', 0) > max_param_ch:
+            continue
+        if op == 1:
+            if (m['out_h'] == 1 and m['out_w'] == 1
+                    and m['kernel_h'] == m['in_h'] and m['kernel_w'] == m['in_w']):
+                continue
+            if m['in_c'] * m['kernel_h'] * m['kernel_w'] * eb > WGT_KB * 1024:
+                continue
+        if op == 3 and ((m.get('pool_cfg', 0) >> 20) & 1):
+            continue
+        if op == 4 and (m['out_h'] * m['out_w'] * m['out_c'] > 65535):
+            continue
+        raw_in = m['in_h'] * m['in_w'] * m['in_c'] * eb
+        aligned_in = ((raw_in + 3) // 4) * 4
+        need_in = (2 * aligned_in) if op == 4 else raw_in
         full_out = m['out_h'] * m['out_w'] * m['out_c'] * eb
-        if full_in <= ifm_bytes and full_out <= ofm_bytes:
+        picked_b = None
+        for b_code, ib, ob in splits:
+            if need_in <= ib and full_out <= ob:
+                picked_b = b_code
+                break
+        if picked_b is not None:
             old = (m['tile_h'], m['tile_w'])
             m['tile_h'] = 0
             m['tile_w'] = 0
@@ -174,32 +226,56 @@ def untile_sram_resident_layers(meta, standalone_layer=-1):
             m['tile_num_w'] = 0
             m['tile_in_size'] = 0
             m['tile_out_size'] = 0
-            m['dma_in_size'] = ((full_in + 3) // 4) * 4
+            m['dma_in_size'] = aligned_in
             m['dma_out_size'] = ((full_out + 3) // 4) * 4
             m['row_cfg'] = 0
             m['store_mode'] = 0
-            m['sched_ctrl'] = m.get('sched_ctrl', 0) & ~0x11
-            changed.append((i, old))
+            m['ifm_banks'] = picked_b
+            m['sched_ctrl'] = (m.get('sched_ctrl', 0) & ~0x0F11) | (picked_b << 8)
+            changed.append((i, old, f"b={picked_b}"))
     if changed:
-        print(f"  Untiled SRAM-resident Conv layers: {changed}")
+        print(f"  Untiled SRAM-resident layers: {changed}")
     return changed
 
 
 def retile_oversize_untiled_adds(meta):
-    """Split untiled Add tensors whose two inputs cannot coexist in IFM."""
+    """Fit or split untiled Add tensors using the elastic IFM/OFM pool."""
     changed = []
-    half_words = IFM_DEPTH_WORDS // 2
+    splits = _act_pool_splits()
     for i, m in enumerate(meta):
         if m.get('op_type') != 4 or m.get('tile_h', 0) != 0:
             continue
         eb = 2 if m.get('data_type', 0) else 1
         full_words = (m['in_h'] * m['in_w'] * m['in_c'] * eb + 3) // 4
-        if 2 * full_words <= IFM_DEPTH_WORDS:
+        out_bytes = m['out_h'] * m['out_w'] * m['out_c'] * eb
+        elems = m['out_h'] * m['out_w'] * m['out_c']
+        cur_ib, cur_ob = _resolve_split_bytes(m)
+        if 2 * full_words * 4 <= cur_ib and out_bytes <= cur_ob and elems <= 65535:
+            continue
+        untiled_b = None
+        if elems <= 65535 and not (m.get('sched_ctrl', 0) & 0xAE):
+            for b_code, ib, ob in splits:
+                if 2 * full_words * 4 <= ib and out_bytes <= ob:
+                    untiled_b = b_code
+                    break
+        if untiled_b is not None:
+            m['ifm_banks'] = untiled_b
+            m['sched_ctrl'] = (m.get('sched_ctrl', 0) & ~0x0F00) | (untiled_b << 8)
+            changed.append((i, 'untiled', f"b={untiled_b}"))
             continue
         row_words = (m['in_w'] * m['in_c'] * eb + 3) // 4
-        tile_h = min(m['out_h'], half_words // (2 * row_words))
+        best_th = 0
+        best_b = 0
+        for b_code, ib, ob in splits:
+            th_ifm = (ib // 8) // (2 * row_words)
+            th_ofm = (ob // 8) // row_words
+            cand_th = min(m['out_h'], th_ifm, th_ofm)
+            if cand_th > best_th:
+                best_th = cand_th
+                best_b = b_code
+        tile_h = best_th
         if tile_h == 0:
-            raise RuntimeError(f"L{i} Add one row cannot fit DB IFM half")
+            raise RuntimeError(f"L{i} Add one row cannot fit DB IFM/OFM half")
         m['tile_h'] = tile_h
         m['tile_w'] = m['out_w']
         m['tile_num_h'] = (m['out_h'] + tile_h - 1) // tile_h
@@ -208,15 +284,16 @@ def retile_oversize_untiled_adds(meta):
         m['tile_out_size'] = tile_h * row_words * 4
         m['row_cfg'] = (tile_h << 16) | row_words
         m['store_mode'] = 1
-        m['sched_ctrl'] = (m.get('sched_ctrl', 0) | (1 << 4)) & ~(1 << 5)
-        changed.append((i, tile_h, m['out_w']))
+        m['ifm_banks'] = best_b
+        m['sched_ctrl'] = ((m.get('sched_ctrl', 0) & ~0x0F20) | (1 << 4) | (best_b << 8))
+        changed.append((i, tile_h, m['out_w'], f"b={best_b}"))
     if changed:
-        print(f"  Re-tiled oversized Add layers: {changed}")
+        print(f"  Adjusted oversized Add layers: {changed}")
     return changed
 
 
 def retile_for_double_buffer(meta, model_name):
-    """Shrink oversized tiles so both IFM ping/pong halves are usable."""
+    """Optimize tiled layers with elastic IFM/OFM bank splits and DB_EN."""
     sys.path.insert(0, os.path.join(PROJECT_ROOT, 'tools'))
     from tiling import compute_tiling
     from hw_config import HWConfig
@@ -229,7 +306,6 @@ def retile_for_double_buffer(meta, model_name):
 
     op_names = {0: 'conv', 1: 'dw', 2: 'fc', 3: 'pool',
                 4: 'add', 5: 'resize', 6: 'deconv', 7: 'concat'}
-    half_bytes = (IFM_DEPTH_WORDS // 2) * 4
     super_member = set()
     idx_s = 0
     while idx_s < len(meta):
@@ -256,30 +332,18 @@ def retile_for_double_buffer(meta, model_name):
         if m.get('out_c', 0) > (PARAM_KB * 1024) // 16:
             continue
         eb = 2 if m.get('data_type', 0) else 1
+        cur_ib, cur_ob = _resolve_split_bytes(m)
         need_bytes = m.get('tile_in_size', 0) * (2 if op == 4 else 1)
-        limit_bytes = IFM_KB * 1024 if op == 4 else half_bytes
+        limit_bytes = cur_ib // 2
         tile_out_bytes = (m.get('tile_h', 0) * m.get('tile_w', 0)
                           * m.get('out_c', 0) * eb)
-        ofm_limit_bytes = (OFM_KB * 1024) // 2
+        ofm_limit_bytes = cur_ob // 2
         k_depth = (m.get('kernel_h', 1) * m.get('kernel_w', 1)
                    * m.get('in_c', 1))
-        # Shrinking solely for OFM double buffering helps low-K 1x1 layers
-        # whose compute cannot hide a serial tile store. For compute-heavy
-        # layers the extra tile boundaries cost more than DB overlap saves.
-        ofm_db_worthwhile = op == 0 and k_depth <= 16
-        if (need_bytes <= limit_bytes
-                and (tile_out_bytes <= ofm_limit_bytes
-                     or not ofm_db_worthwhile)):
-            continue
-        layer_profile = profile
-        use_db = op != 4
-        if op == 4:
-            layer_profile = HWConfig(
-                act_bank_size=(IFM_KB * 1024) // 2,
-                ofm_bank_size=OFM_KB * 1024,
-                weight_buf_size=WGT_KB * 1024,
-                param_sram_size=PARAM_KB * 1024,
-                param_sram_max_ch=(PARAM_KB * 1024) // 16)
+        ofm_db_worthwhile = (op == 4) or (op == 0 and k_depth <= 16)
+        cur_db_invalid = (need_bytes > limit_bytes
+                          or (tile_out_bytes > ofm_limit_bytes and ofm_db_worthwhile))
+        cur_ntiles = max(1, m.get('tile_num_h', 1)) * max(1, m.get('tile_num_w', 1))
         try:
             tile = compute_tiling(
                 op_type=op_names[op],
@@ -288,10 +352,17 @@ def retile_for_double_buffer(meta, model_name):
                 kernel_h=m['kernel_h'], kernel_w=m['kernel_w'],
                 stride_h=m['stride_h'], stride_w=m['stride_w'],
                 dilation_h=m.get('dilation_h', 1), dilation_w=m.get('dilation_w', 1),
-                elem_size=eb, double_buffer=use_db, profile=layer_profile)
+                elem_size=eb, double_buffer=True, profile=profile)
         except ValueError:
             continue
         th, tw = tile['tile_h'], tile['tile_w']
+        if th == 0 or tw == 0:
+            continue
+        new_ntiles = tile['tile_num_h'] * tile['tile_num_w']
+        b_code = tile.get('ifm_banks', 0)
+        new_ib, new_ob = profile.resolve_act_banks(b_code)
+        if not cur_db_invalid and new_ntiles >= cur_ntiles:
+            continue
         dh = max(1, m.get('dilation_h', 1))
         dw = max(1, m.get('dilation_w', 1))
         kh_eff = (m['kernel_h'] - 1) * dh + 1
@@ -300,20 +371,22 @@ def retile_for_double_buffer(meta, model_name):
         in_tw = (tw - 1) * m['stride_w'] + kw_eff
         in_words = (in_th * in_tw * m['in_c'] * eb + 3) // 4
         out_words = (th * tw * m['out_c'] * eb + 3) // 4
-        if in_words * 4 > half_bytes:
+        if in_words * 4 * (2 if op == 4 else 1) > new_ib // 2:
             raise RuntimeError(f"L{i} DB tile input still exceeds IFM half")
         old = (m['tile_h'], m['tile_w'])
         m['tile_h'], m['tile_w'] = th, tw
         m['tile_num_h'] = tile['tile_num_h']
         m['tile_num_w'] = tile['tile_num_w']
         m['tile_in_size'] = in_words * 4
+        m['dma_in_size'] = in_words * 4 * new_ntiles
         m['tile_out_size'] = out_words * 4
         m['row_cfg'] = (th << 16) | ((tw * m['out_c'] * eb + 3) // 4)
         m['store_mode'] = 1
-        m['sched_ctrl'] = (m.get('sched_ctrl', 0) | (1 << 4)) & ~(1 << 6)
-        changed.append((i, old, (th, tw)))
+        m['ifm_banks'] = b_code
+        m['sched_ctrl'] = ((m.get('sched_ctrl', 0) & ~0x0F40) | (1 << 4) | (b_code << 8))
+        changed.append((i, old, (th, tw), f"b={b_code}"))
     if changed:
-        print(f"  {model_name} DB re-tiles: {changed}")
+        print(f"  {model_name} DB/elastic re-tiles: {changed}")
 
 
 def strip_pre_applied_fusions(meta, data):
@@ -790,6 +863,8 @@ def build_chained_blob(meta, data, standalone_layer=-1):
         tile_cfg = m.get('tile_h', 0) | (m.get('tile_w', 0) << 16)
         tile_count = m.get('tile_num_h', 1) | (m.get('tile_num_w', 1) << 16)
         sched_ctrl = m.get('sched_ctrl', 0)
+        if 'ifm_banks' in m:
+            sched_ctrl = (sched_ctrl & ~0x0F00) | ((int(m['ifm_banks']) & 0xF) << 8)
         store_mode = m.get('store_mode', 0)
         tile_in_size = m.get('tile_in_size', 0)
         tile_out_size = m.get('tile_out_size', 0)
@@ -991,7 +1066,8 @@ def self_test():
         'sched_ctrl': 1 << 4, 'store_mode': 1,
     }]
     retile_for_double_buffer(db_meta, 'model_test')
-    assert db_meta[1]['tile_h'] * db_meta[1]['tile_w'] * 48 <= (OFM_KB * 1024) // 2
+    _, resolved_ofm = _resolve_split_bytes(db_meta[1])
+    assert db_meta[1]['tile_h'] * db_meta[1]['tile_w'] * 48 <= resolved_ofm // 2
     assert (db_meta[1]['tile_h'], db_meta[1]['tile_w']) != (32, 32)
     print('gen_soc_test self-test: PASS')
 

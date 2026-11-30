@@ -20,6 +20,7 @@ NPU_SRCS = $(NPU_RTL_DIR)/npu_ppu.v \
            $(NPU_RTL_DIR)/npu_csr.v \
            $(NPU_RTL_DIR)/npu_sram.v \
            $(NPU_RTL_DIR)/npu_sram_wide.v \
+           $(NPU_RTL_DIR)/npu_act_pool.v \
            $(NPU_RTL_DIR)/npu_dma.v \
            $(NPU_RTL_DIR)/npu_wb_to_axi4.v \
            $(NPU_RTL_DIR)/npu_ctrl.v \

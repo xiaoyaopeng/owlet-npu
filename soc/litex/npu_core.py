@@ -124,6 +124,7 @@ class NPUCore(Module):
             "npu_csr.v",
             "npu_sram.v",
             "npu_sram_wide.v",
+            "npu_act_pool.v",
             "npu_dma.v",
             "npu_wb_to_axi4.v",
             "npu_ctrl.v",
