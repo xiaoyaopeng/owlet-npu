@@ -20,7 +20,7 @@ Hardware architecture, datapath, binary format, and CSR specifications for the O
 - **Compute Core**: Unified 64-lane K-major MAC Row Engine (`64 MACs/cycle`), executing Conv2D, FC, and Depthwise Conv2D (reusing `wrow` and `racc`)
 - **Post-Processing**: 8-lane time-multiplexed PPU (`PPU_LANES=8`, 4-stage pipeline, INT64 bias + per-channel multiply-shift-clamp) + 8-lane pipelined Elementwise Add
 - **Precision**: Signed INT8 and INT16 activations/weights with 44-bit signed accumulators
-- **Scratchpad SRAM**: 172 KB split 4-bank architecture (`32 KB IFM + 48 KB OFM + 80 KB WGT + 12 KB PARAM`, 512-bit compute ports, parameterized `32/64/128-bit` DMA ports)
+- **Scratchpad SRAM**: 172 KB on-chip scratchpad (`80 KB` elastic `5x16 KB` `IFM/OFM` activation pool configurable as `16:64 / 32:48 / 48:32 / 64:16 KB` + `80 KB WGT + 12 KB PARAM`, 512-bit compute ports, parameterized `32/64/128-bit` DMA ports)
 - **Bus Interface**: Wishbone-B4 32-bit CSR slave + compile-time configurable `32 / 64 / 128-bit` decoupled dual-channel DMA master (`Wishbone-B4` or `AXI4 INCR` burst)
 - **Peak Throughput**: `12.8 GMAC/s` (`25.6 GOPS`) @ `200 MHz`
 

@@ -20,7 +20,7 @@ Open-NPU 神经网络加速器的硬件架构、数据通路、二进制格式�
 - **计算核心**：统一 64-lane K-major MAC 行引擎（`64 MACs/cycle`），统一承载 Conv2D、FC 与 Depthwise Conv2D（DW 复用 `wrow` 与 `racc`）
 - **后处理通路**：8-lane 分时复用 PPU（`PPU_LANES=8`，4 级流水，INT64 bias + 逐通道乘移截断）+ 8-lane 流水双分支 Elementwise Add
 - **数据精度**：有符号 INT8 / INT16 激活与权重，44-bit 有符号累加器
-- **片上存储**：172 KB 独立四库 Scratchpad（`32 KB IFM + 48 KB OFM + 80 KB WGT + 12 KB PARAM`，计算侧 512-bit 宽口，DMA 侧参数化 `32/64/128-bit` 端口）
+- **片上存储**：172 KB 片上 Scratchpad（`80 KB` 弹性 `5x16 KB` `IFM/OFM` 共享激活池，支持按层动态切换 `16:64 / 32:48 / 48:32 / 64:16 KB` + `80 KB WGT + 12 KB PARAM`，计算侧 512-bit 宽口，DMA 侧参数化 `32/64/128-bit` 端口）
 - **总线接口**：Wishbone-B4 32-bit CSR 从接口 + 编译期可配置 `32 / 64 / 128-bit` 读写解耦双通道 DMA 主接口（支持 `Wishbone-B4` 与 `AXI4 INCR` 突发）
 - **峰值算力**：`12.8 GMAC/s`（`25.6 GOPS`）@ `200 MHz`
 

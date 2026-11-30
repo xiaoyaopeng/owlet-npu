@@ -157,7 +157,7 @@
 | `0x10C` | `DMA_PARAM_ADDR` | RW | 逐通道参数主存字节基址（与 `0x184` 双映射） |
 | `0x110` | `DMA_IN_STRIDE` | RW | `[15:0]` 输入行字节跨度 |
 | `0x114` | `DMA_OUT_STRIDE` | RW | `[15:0]` 输出行字节跨度 |
-| `0x118` | `DMA_CTRL` | RW | 调度与双缓冲/融合控制位（`DB_EN`、`FUSE_*` 等） |
+| `0x118` | `DMA_CTRL` | RW | `[0]` `DB_EN`，`[3:1]` `FUSE_START/MID/END`，`[5:4]` `BURST_LEN`，`[11:8]` `IFM_BANKS`（弹性 `5x16 KB` 激活池 Partition 0 Bank 数：`0`=默认 `2` 即 `32:48 KB`，`1..4`=`16:64 / 32:48 / 48:32 / 64:16 KB`） |
 | `0x11C` | `DMA_STATUS` | RO | `[2:0]` DMA 忙状态标志 |
 | `0x120` | `DMA_ADD_B_ADDR` | RW | Add 第二输入分支主存地址（与 `0x198` 双映射） |
 | `0x124` | `DMA_ADD_PARAM_ADDR` | RW | Add 双路缩放参数主存地址（与 `0x194` 双映射） |

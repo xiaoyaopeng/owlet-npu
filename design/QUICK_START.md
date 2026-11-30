@@ -162,6 +162,6 @@ npu_status_t st = npu_run_model(model_bin, ext_mem_base, io_buf_base);
 | 峰值算力 | `12.8 GMAC/s` (`25.6 GOPS`) @ `200 MHz` |
 | 数据类型 / 累加器 | 有符号 INT8 / INT16，44-bit 有符号累加器 |
 | 计算与后处理 | 64-lane K-major MAC Row + 8-lane 分时复用 PPU |
-| 片上 Scratchpad | `172 KB`（`32 KB IFM + 48 KB OFM + 80 KB WGT + 12 KB PARAM`，512-bit 宽读口） |
+| 片上 Scratchpad | `172 KB`（`80 KB` 弹性 `5x16 KB IFM/OFM` 共享池 + `80 KB WGT + 12 KB PARAM`，512-bit 宽读口） |
 | 外部总线规格 | `32-bit` Wishbone-B4 CSR 从口 + 参数化 `32/64/128-bit` `Wishbone-B4` 或 `AXI4` 突发 DMA 主口 |
 | 全芯片综合规模 | Yosys 零黑盒 `npu_top`：`44,626` cells（`32b WB`）/ `45,441` cells（`128b AXI4`，`+1.83%`） |
