@@ -11,6 +11,7 @@ from litex.soc.interconnect.csr_eventmanager import EventManager, EventSourceLev
 # Path to NPU RTL sources
 NPU_RTL_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../rtl/src"))
 NPU_INC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../rtl/include"))
+SOC_SIM_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../sim"))
 
 
 class NPUCore(Module):
@@ -45,10 +46,16 @@ class NPUCore(Module):
         self.comb += npu_slv_adr[2:12].eq(wb_slv.adr[:10])
         # bits [1:0] are always 0 (word-aligned)
 
-        # NPU master: NPU outputs 32-bit byte addr aligned to (dma_bus_width/8) bytes;
-        # LiteX expects word-addressed adr = byte_addr >> word_shift.
+        # NPU master -> realistic 8-bank DDR4/LPDDR4 Wishbone timing bridge -> LiteX bus
+        npu_mst_cyc      = Signal()
+        npu_mst_stb      = Signal()
+        npu_mst_we       = Signal()
         npu_mst_adr_byte = Signal(32)
-        self.comb += wb_mst.adr.eq(npu_mst_adr_byte[word_shift:])
+        npu_mst_dat_w    = Signal(dma_bus_width)
+        npu_mst_sel      = Signal(dma_bus_width // 8)
+        npu_mst_cti      = Signal(3)
+        npu_mst_ack      = Signal()
+        npu_mst_dat_r    = Signal(dma_bus_width)
 
         # --- Instantiate npu_top ---
         self.specials += Instance("npu_top",
@@ -67,22 +74,50 @@ class NPUCore(Module):
             o_wb_slv_dat_o = wb_slv.dat_r,
             o_wb_slv_ack_o = wb_slv.ack,
 
-            # Wishbone Master (DMA)
-            o_wb_mst_cyc_o = wb_mst.cyc,
-            o_wb_mst_stb_o = wb_mst.stb,
-            o_wb_mst_we_o  = wb_mst.we,
+            # Wishbone Master (DMA -> DDR timing bridge)
+            o_wb_mst_cyc_o = npu_mst_cyc,
+            o_wb_mst_stb_o = npu_mst_stb,
+            o_wb_mst_we_o  = npu_mst_we,
             o_wb_mst_adr_o = npu_mst_adr_byte,
-            o_wb_mst_dat_o = wb_mst.dat_w,
-            o_wb_mst_sel_o = wb_mst.sel,
-            o_wb_mst_cti_o = wb_mst.cti,
-            i_wb_mst_ack_i = wb_mst.ack,
-            i_wb_mst_dat_i = wb_mst.dat_r,
+            o_wb_mst_dat_o = npu_mst_dat_w,
+            o_wb_mst_sel_o = npu_mst_sel,
+            o_wb_mst_cti_o = npu_mst_cti,
+            i_wb_mst_ack_i = npu_mst_ack,
+            i_wb_mst_dat_i = npu_mst_dat_r,
 
             # IRQ
             o_irq_o = irq_signal,
         )
 
-        # --- Add NPU RTL sources ---
+        # --- Instantiate Realistic DDR Timing Bridge ---
+        self.specials += Instance("wb_ddr_timing_bridge",
+            p_DATA_W     = dma_bus_width,
+            p_WORD_SHIFT = word_shift,
+            i_clk        = ClockSignal(),
+            i_rst        = ResetSignal(),
+
+            i_s_cyc_i      = npu_mst_cyc,
+            i_s_stb_i      = npu_mst_stb,
+            i_s_we_i       = npu_mst_we,
+            i_s_adr_byte_i = npu_mst_adr_byte,
+            i_s_dat_i      = npu_mst_dat_w,
+            i_s_sel_i      = npu_mst_sel,
+            i_s_cti_i      = npu_mst_cti,
+            o_s_ack_o      = npu_mst_ack,
+            o_s_dat_o      = npu_mst_dat_r,
+
+            o_m_cyc_o = wb_mst.cyc,
+            o_m_stb_o = wb_mst.stb,
+            o_m_we_o  = wb_mst.we,
+            o_m_adr_o = wb_mst.adr,
+            o_m_dat_o = wb_mst.dat_w,
+            o_m_sel_o = wb_mst.sel,
+            o_m_cti_o = wb_mst.cti,
+            i_m_ack_i = wb_mst.ack,
+            i_m_dat_i = wb_mst.dat_r,
+        )
+
+        # --- Add NPU RTL + DDR Sim Bridge sources ---
         rtl_files = [
             "npu_ppu.v",
             "npu_ppu_bank.v",
@@ -97,6 +132,7 @@ class NPUCore(Module):
         ]
         for f in rtl_files:
             platform.add_source(os.path.join(NPU_RTL_DIR, f))
+        platform.add_source(os.path.join(SOC_SIM_DIR, "wb_ddr_timing_bridge.v"))
 
         # Add include directory for npu_defines.vh
         platform.add_verilog_include_path(NPU_INC_DIR)

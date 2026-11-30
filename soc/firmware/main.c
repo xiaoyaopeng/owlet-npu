@@ -380,7 +380,7 @@ static void npu_reset(void) {
 }
 
 static int npu_wait_done(void) {
-    uint32_t timeout = 50000000;  /* 50M cycles — enough for large layers */
+    uint32_t timeout = 200000000u;  /* 200M poll loops — ample margin with realistic DDR latency */
     while (timeout--) {
         uint32_t irq_st = NPU_REG(REG_IRQ_STATUS);
         uint32_t status = NPU_REG(REG_STATUS);
