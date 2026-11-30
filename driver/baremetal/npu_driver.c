@@ -170,7 +170,8 @@ npu_status_t npu_program_layer(const npu_layer_desc_t *d,
     npu_reg_write(NPU_REG_DMA_WGT_SIZE,  dma_wgt_size);
     npu_reg_write(NPU_REG_DMA_OUT_SIZE,  dma_out_size);
 
-    npu_reg_write(NPU_REG_DMA_CTRL, d->sched_ctrl);
+    npu_reg_write(NPU_REG_DMA_CTRL,
+                  (uint32_t)d->sched_ctrl | (((uint32_t)(d->has_lut >> 4) & 0xFu) << 8));
     npu_reg_write(NPU_REG_DMA_TILE_IN_SIZE, 0);
     npu_reg_write(NPU_REG_DMA_TILE_OUT_SIZE, 0);
     npu_reg_write(NPU_REG_DMA_WGT_PER_OC, wgt_per_group);
@@ -297,7 +298,7 @@ static uint32_t layer_var_size(const npu_layer_desc_t *d)
     size += (uint32_t)d->param_ch_count * NPU_PERCHANNEL_PARAM_SIZE;
     if (d->has_add)
         size += NPU_ADD_PARAM_SIZE;
-    if (d->has_lut)
+    if (d->has_lut & 0x1u)
         size += 256 + 512;  /* lut_i8(256) + lut_i16(512) */
     return size;
 }
@@ -371,7 +372,7 @@ npu_status_t npu_run_model(const void *model_bin,
          * silently programming an incomplete sequence. */
         if (d->wgt_layout > 1 || d->sched_ctrl != 0 ||
             d->tile_h != 0 || d->tile_w != 0 ||
-            d->has_lut || d->input_src != -1 ||
+            (d->has_lut & 0x1u) || d->input_src != -1 ||
             d->residual_src >= 0 ||
             d->op_type == NPU_OP_ELTWISE_ADD ||
             d->op_type == NPU_OP_CONCAT)

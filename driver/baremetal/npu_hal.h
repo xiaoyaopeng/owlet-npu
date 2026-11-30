@@ -124,9 +124,9 @@ static inline uint32_t npu_reg_read(uint32_t offset) {
 #define PADDING_PACK(top, bot, left, right)  \
     ((uint32_t)(top) | ((uint32_t)(left) << 8))
 
-/* SRAM_BASE packing: [12:0]=act_base, [28:16]=out_base */
+/* SRAM_BASE packing: [15:0]=act_base, [31:16]=out_base */
 #define SRAM_BASE_PACK(act, out)  \
-    (((uint32_t)(act) & 0x1FFF) | (((uint32_t)(out) & 0x1FFF) << 16))
+    (((uint32_t)(act) & 0xFFFFu) | (((uint32_t)(out) & 0xFFFFu) << 16))
 
 /* Tile config packing */
 #define TILE_CFG_PACK(th, tw)     (((uint32_t)(th) & 0xFFFF) | (((uint32_t)(tw) & 0xFFFF) << 16))

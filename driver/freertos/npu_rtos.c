@@ -50,7 +50,7 @@ static uint32_t rtos_layer_var_size(const npu_layer_desc_t *d)
     size += (uint32_t)d->param_ch_count * NPU_PERCHANNEL_PARAM_SIZE;
     if (d->has_add)
         size += NPU_ADD_PARAM_SIZE;
-    if (d->has_lut)
+    if (d->has_lut & 0x1u)
         size += 256 + 512;  /* lut_i8(256) + lut_i16(512) */
     return size;
 }
@@ -108,7 +108,7 @@ static npu_status_t rtos_run_layers(const void *model_bin,
 
         if (d->wgt_layout > 1 || d->sched_ctrl != 0 ||
             d->tile_h != 0 || d->tile_w != 0 ||
-            d->has_lut || d->input_src != -1 ||
+            (d->has_lut & 0x1u) || d->input_src != -1 ||
             d->residual_src >= 0 ||
             d->op_type == NPU_OP_ELTWISE_ADD ||
             d->op_type == NPU_OP_CONCAT)
