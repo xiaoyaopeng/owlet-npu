@@ -135,6 +135,9 @@
 #ifndef NPU_OFM_KB_OVERRIDE
 #define NPU_OFM_KB_OVERRIDE 0
 #endif
+#ifndef NPU_WGT_KB_OVERRIDE
+#define NPU_WGT_KB_OVERRIDE 0
+#endif
 #define HW_CFG_ARRAY_SIZE(v) ((v) & 0xFFu)
 #define HW_CFG_SPAD_KB(v)    (((v) >> 16) & 0xFFu)
 #define HW_CFG_DMA_WIDTH(v)  (32u << (((v) >> 27) & 0x3u))
@@ -142,10 +145,12 @@
 #define NPU_SPAD_KB_DEFAULT  172u
 #define NPU_IFM_KB           32u
 #define NPU_OFM_KB           48u
+#define NPU_WGT_KB           80u
 
 static uint32_t g_spad_kb;
 static uint32_t g_act_words;
 static uint32_t g_ofm_words;
+static uint32_t g_wgt_words;
 
 /* ═══════════════════════════════════════════════════════════════════
  *  UART helpers
@@ -243,6 +248,8 @@ static void npu_hw_probe(void) {
     g_act_words = npu_act_words_from_spad_kb(spad);
     g_ofm_words = (NPU_OFM_KB_OVERRIDE ? (uint32_t)NPU_OFM_KB_OVERRIDE
                                        : (uint32_t)NPU_OFM_KB) * 256u;
+    g_wgt_words = (NPU_WGT_KB_OVERRIDE ? (uint32_t)NPU_WGT_KB_OVERRIDE
+                                       : (uint32_t)NPU_WGT_KB) * 256u;
 }
 
 static uint16_t layer_tile_h(const uint32_t *e) {
@@ -283,22 +290,47 @@ static uint32_t layer_out_words(const uint32_t *e) {
     return e[17] / 4u;
 }
 
-/* Elastic 5x16KB activation pool: e[21] bits [11:8] encode Partition 0 bank
- * count in 16KB (4096-word) granules (0 = default g_act_words / g_ofm_words). */
+/* 10 x 16KB unified pool. e[21][11:8] is Partition 0 (IFM) banks and
+ * e[21][15:12] is Partition 2 (WGT) banks. 0 keeps the probed default.
+ * Partition 1 (OFM) owns whatever activation banks remain. */
+static void layer_pool_words(const uint32_t *e, uint32_t *p0, uint32_t *p1) {
+    uint32_t tot = g_act_words + g_ofm_words + g_wgt_words;
+    uint32_t n, def_w, def_i, wb, b, eff_wb, act_avail, def_i_clip, eff_ib;
+    if (g_wgt_words == 0u || (tot % 4096u) != 0u || tot < 3u * 4096u) {
+        *p0 = g_act_words;
+        *p1 = g_ofm_words;
+        return;
+    }
+    n = tot / 4096u;
+    def_w = g_wgt_words / 4096u;
+    def_i = g_act_words / 4096u;
+    wb = (e[21] >> 12) & 0xFu;
+    b = (e[21] >> 8) & 0xFu;
+    eff_wb = (wb >= 1u && wb + 2u <= n) ? wb : def_w;
+    if (eff_wb >= n) {
+        *p0 = g_act_words;
+        *p1 = g_ofm_words;
+        return;
+    }
+    act_avail = n - eff_wb;
+    def_i_clip = (def_i < act_avail) ? def_i : (act_avail >> 1);
+    if (def_i_clip == 0u)
+        def_i_clip = 1u;
+    eff_ib = (b >= 1u && b < act_avail) ? b : def_i_clip;
+    *p0 = eff_ib * 4096u;
+    *p1 = (act_avail - eff_ib) * 4096u;
+}
+
 static uint32_t layer_p0_words(const uint32_t *e) {
-    uint32_t b = (e[21] >> 8) & 0xFu;
-    uint32_t tot = g_act_words + g_ofm_words;
-    if (b >= 1u && (tot % 4096u) == 0u && b < (tot / 4096u))
-        return b * 4096u;
-    return g_act_words;
+    uint32_t p0, p1;
+    layer_pool_words(e, &p0, &p1);
+    return p0;
 }
 
 static uint32_t layer_p1_words(const uint32_t *e) {
-    uint32_t b = (e[21] >> 8) & 0xFu;
-    uint32_t tot = g_act_words + g_ofm_words;
-    if (b >= 1u && (tot % 4096u) == 0u && b < (tot / 4096u))
-        return tot - b * 4096u;
-    return g_ofm_words;
+    uint32_t p0, p1;
+    layer_pool_words(e, &p0, &p1);
+    return p1;
 }
 
 /* Is it safe to double-buffer this layer's tiles?
@@ -379,13 +411,13 @@ static int sram_fuse_reuse(const uint32_t *prev, const uint32_t *cur,
         return 0;
     if (layer_is_slice_stream(cur))
         return 0;
-    if (layer_is_slice_stream(prev) && (!cur_swap || ((prev[21] & 0x0F00u) != 0u)))
+    if (layer_is_slice_stream(prev) && (!cur_swap || ((prev[21] & 0xFF00u) != 0u)))
         return 0;
     ps = prev[21];
     cs = cur[21];
     if (cs & (SCHED_SUPER_BLOCK | SCHED_FUSE_STRIP))
         return 0;
-    if ((ps & 0x0F00u) != (cs & 0x0F00u))
+    if ((ps & 0xFF00u) != (cs & 0xFF00u))
         return 0;
     cur_src = (int32_t)cur[34];
     if (cur_src >= 0 && cur_src != (int32_t)prev_idx)
@@ -603,7 +635,7 @@ static void program_super_slot(uint32_t slot, const uint32_t *e,
     d[17] = e[29];
     d[18] = e[30];
     d[19] = slot == 0 ? (e[6] & 0xFFFFu) * e[7] : 0u;
-    d[21] = e[21] & 0x0F00u; /* preserve elastic pool split; no DB_EN/fusion flags */
+    d[21] = e[21] & 0xFF00u; /* preserve IFM/WGT bank split; no DB_EN/fusion flags */
     d[22] = runtime_res_addr;
     d[24] = e[15];   d[25] = e[16]; d[26] = e[17];
     d[27] = e[23];   d[28] = e[24];
@@ -809,7 +841,7 @@ static int run_conv_pool_strips(const uint32_t *conv_e,
             valid_pool_in_h = valid_prod_h;
             local_pool_pad = local_pool_pad_top | (pool_pad_left << 8);
         }
-        uint32_t strip_banks = conv_e[21] & 0x0F00u;
+        uint32_t strip_banks = conv_e[21] & 0xFF00u;
         conv[19] = 0;
         conv[20] = 0x00010001u;
         conv[21] = SCHED_FUSE_START | strip_banks;
@@ -907,7 +939,8 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
     uint32_t kh, dh, sh, pad_top, pad_left, kh_eff;
     uint32_t in_row_bytes = in_w * in_c * eb;
     uint32_t out_row_bytes = out_w * out_c * eb;
-    uint32_t tot_bytes = (g_act_words + g_ofm_words) * 4u;
+    uint32_t pool_words = g_act_words + g_ofm_words + g_wgt_words;
+    uint32_t tot_bytes = pool_words * 4u;
     uint32_t strip_h = 0u;
     uint32_t best_banks = 0u;
 
@@ -929,14 +962,24 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
 
     {
         uint32_t n_banks = tot_bytes / 16384u;
-        uint32_t def_b = (g_act_words * 4u) / 16384u;
-        for (uint32_t pass = 0u; pass < n_banks; pass++) {
+        uint32_t def_w = (g_wgt_words * 4u) / 16384u;
+        uint32_t def_i = (g_act_words * 4u) / 16384u;
+        uint32_t wb = (e[21] >> 12) & 0xFu;
+        uint32_t eff_wb = (g_wgt_words != 0u && wb >= 1u && wb + 2u <= n_banks)
+                        ? wb : def_w;
+        uint32_t act_avail = (n_banks > eff_wb) ? (n_banks - eff_wb) : 0u;
+        uint32_t def_b = (def_i < act_avail) ? def_i : (act_avail >> 1);
+        if (def_b == 0u)
+            def_b = 1u;
+        for (uint32_t pass = 0u; pass < act_avail; pass++) {
             uint32_t b = (pass == 0u) ? def_b : pass;
             uint32_t code = (b == def_b) ? 0u : b;
-            uint32_t ib = (n_banks >= 2u && (tot_bytes % 16384u) == 0u) ? (b * 16384u) : (g_act_words * 4u);
-            uint32_t ob = (n_banks >= 2u && (tot_bytes % 16384u) == 0u) ? (tot_bytes - ib) : (g_ofm_words * 4u);
+            uint32_t ib = (act_avail >= 2u && (tot_bytes % 16384u) == 0u)
+                        ? (b * 16384u) : (g_act_words * 4u);
+            uint32_t ob = (act_avail >= 2u && (tot_bytes % 16384u) == 0u)
+                        ? ((act_avail - b) * 16384u) : (g_ofm_words * 4u);
             uint32_t sh_cand = 0u;
-            if (b == 0u || b >= n_banks)
+            if (b == 0u || b >= act_avail)
                 continue;
             for (uint32_t cand = 1u; cand <= out_h; cand++) {
                 uint32_t need_in_h = (cand - 1u) * sh + kh_eff;
@@ -947,8 +990,9 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
                 sh_cand = cand;
             }
             if (sh_cand > strip_h) {
+                uint32_t prog_wb = (eff_wb == def_w) ? 0u : eff_wb;
                 strip_h = sh_cand;
-                best_banks = code << 8;
+                best_banks = (prog_wb << 12) | (code << 8);
             }
         }
     }

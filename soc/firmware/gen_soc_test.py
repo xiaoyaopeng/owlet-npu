@@ -48,7 +48,7 @@ MAGIC = 0x4E505532  # "NPU2"
 LAYER_ENTRY_HDR_WORDS = 37
 LAYER_ENTRY_HDR_SIZE = LAYER_ENTRY_HDR_WORDS * 4  # 148 bytes
 
-# The row keeps one 64-channel group in the 80KB weight SRAM.
+# Default geometry is the 10 x 16KB unified pool: 32KB IFM + 48KB OFM + 80KB WGT.
 IFM_KB = int(os.environ.get('NPU_IFM_KB', '32'))
 OFM_KB = int(os.environ.get('NPU_OFM_KB', '48'))
 WGT_KB = int(os.environ.get('NPU_WGT_KB', '80'))
@@ -56,6 +56,7 @@ PARAM_KB = int(os.environ.get('NPU_PARAM_KB', '12'))
 WGT_SRAM_BYTES = WGT_KB * 1024
 ROW_LANES = 64
 IFM_DEPTH_WORDS = IFM_KB * 256
+_PROFILE = None
 
 
 def pack_u32(v):
@@ -88,9 +89,46 @@ def load_model_golden(model_name):
     return meta, data
 
 
-def _act_pool_splits():
+def _profile():
+    """HWConfig matching the firmware's probed IFM/OFM/WGT sizes."""
+    global _PROFILE
+    if _PROFILE is None:
+        sys.path.insert(0, os.path.join(PROJECT_ROOT, 'tools'))
+        from hw_config import HWConfig
+        _PROFILE = HWConfig(
+            act_bank_size=IFM_KB * 1024,
+            ofm_bank_size=OFM_KB * 1024,
+            weight_buf_size=WGT_KB * 1024,
+            param_sram_size=PARAM_KB * 1024,
+            param_sram_max_ch=(PARAM_KB * 1024) // 16)
+    return _PROFILE
+
+
+def _pool_aligned():
+    return _profile()._pool_aligned()
+
+
+def _wgt_code_of(m):
+    if m is not None and 'wgt_banks' in m and m['wgt_banks'] is not None:
+        return int(m['wgt_banks']) & 0xF
+    if m is None:
+        return 0
+    return (int(m.get('sched_ctrl', 0)) >> 12) & 0xF
+
+
+def _ifm_code_of(m):
+    if m is not None and 'ifm_banks' in m and m['ifm_banks'] is not None:
+        return int(m['ifm_banks']) & 0xF
+    if m is None:
+        return 0
+    return (int(m.get('sched_ctrl', 0)) >> 8) & 0xF
+
+
+def _act_pool_splits(wgt_banks_code=0):
+    if _pool_aligned():
+        return _profile().act_pool_splits(int(wgt_banks_code))
     tot_kb = IFM_KB + OFM_KB
-    if tot_kb == 80:
+    if tot_kb == 80 and int(wgt_banks_code) in (0, 5):
         return [
             (0, IFM_KB * 1024, OFM_KB * 1024),
             (1, 16 * 1024, 64 * 1024),
@@ -100,12 +138,33 @@ def _act_pool_splits():
     return [(0, IFM_KB * 1024, OFM_KB * 1024)]
 
 
+def _resolve_wgt_bytes(m):
+    if _pool_aligned():
+        return _profile().resolve_wgt_bytes(_wgt_code_of(m))
+    return WGT_SRAM_BYTES
+
+
 def _resolve_split_bytes(m):
-    b = int(m.get('ifm_banks', (m.get('sched_ctrl', 0) >> 8) & 0xF)) & 0xF
+    if _pool_aligned():
+        ib, ob, _wb = _profile().resolve_pool_banks(_ifm_code_of(m), _wgt_code_of(m))
+        return ib, ob
+    b = _ifm_code_of(m)
     tot_kb = IFM_KB + OFM_KB
     if tot_kb == 80 and 1 <= b <= 4:
         return b * 16384, (5 - b) * 16384
     return IFM_KB * 1024, OFM_KB * 1024
+
+
+def _stamp_banks(m, ifm=None, wgt=None, clear_mask=0, set_bits=0):
+    """Write IFM/WGT bank codes into sched_ctrl[15:8] without dropping the other."""
+    sc = int(m.get('sched_ctrl', 0)) & ~int(clear_mask)
+    if ifm is not None:
+        sc = (sc & ~0x0F00) | ((int(ifm) & 0xF) << 8)
+        m['ifm_banks'] = int(ifm) & 0xF
+    if wgt is not None:
+        sc = (sc & ~0xF000) | ((int(wgt) & 0xF) << 12)
+        m['wgt_banks'] = int(wgt) & 0xF
+    m['sched_ctrl'] = sc | int(set_bits)
 
 
 def enable_conv_pool_strip_fusion(meta, data):
@@ -161,10 +220,9 @@ def enable_conv_pool_strip_fusion(meta, data):
     best_b, pool_strip_h, producer_h, producer_w, strip_count, slot_bytes = chosen
 
     data[0]['input'] = data[0]['fuse_input']
-    conv['ifm_banks'] = best_b
-    pool['ifm_banks'] = best_b
-    conv['sched_ctrl'] = (conv.get('sched_ctrl', 0) & ~0x0F00) | (1 << 5) | (best_b << 8)
-    pool['sched_ctrl'] = (pool.get('sched_ctrl', 0) & ~0x0F00) | (best_b << 8)
+    wb = _wgt_code_of(conv)
+    _stamp_banks(conv, ifm=best_b, wgt=wb, set_bits=(1 << 5))
+    _stamp_banks(pool, ifm=best_b, wgt=wb)
     # In strip mode these descriptor fields are consumed by firmware, not RTL.
     conv['tile_h'] = producer_h
     conv['tile_w'] = producer_w
@@ -186,7 +244,6 @@ def untile_sram_resident_layers(meta, standalone_layer=-1):
     fit completely on-chip in a single untiled pass with zero halo/weight reloads.
     """
     changed = []
-    splits = _act_pool_splits()
     max_param_ch = (PARAM_KB * 1024) // 16
     for i, m in enumerate(meta):
         op = m.get('op_type')
@@ -203,7 +260,7 @@ def untile_sram_resident_layers(meta, standalone_layer=-1):
             if (m['out_h'] == 1 and m['out_w'] == 1
                     and m['kernel_h'] == m['in_h'] and m['kernel_w'] == m['in_w']):
                 continue
-            if m['in_c'] * m['kernel_h'] * m['kernel_w'] * eb > WGT_KB * 1024:
+            if m['in_c'] * m['kernel_h'] * m['kernel_w'] * eb > _resolve_wgt_bytes(m):
                 continue
         if op == 3 and ((m.get('pool_cfg', 0) >> 20) & 1):
             continue
@@ -213,10 +270,30 @@ def untile_sram_resident_layers(meta, standalone_layer=-1):
         aligned_in = ((raw_in + 3) // 4) * 4
         need_in = (2 * aligned_in) if op == 4 else raw_in
         full_out = m['out_h'] * m['out_w'] * m['out_c'] * eb
+        if op == 0:
+            raw_wgt = m['out_c'] * m['kernel_h'] * m['kernel_w'] * m['in_c'] * eb
+        elif op == 1:
+            raw_wgt = m['in_c'] * m['kernel_h'] * m['kernel_w'] * eb
+        else:
+            raw_wgt = 0
+        op_name = {0: 'conv', 1: 'dw', 3: 'pool', 4: 'add', 5: 'resize'}[op]
+        cur_wb = _wgt_code_of(m)
+        if _pool_aligned() and cur_wb == 0:
+            wb_cands = _profile().candidate_wgt_banks(raw_wgt, op_name)
+        else:
+            wb_cands = [cur_wb]
         picked_b = None
-        for b_code, ib, ob in splits:
-            if need_in <= ib and full_out <= ob:
-                picked_b = b_code
+        picked_w = cur_wb
+        for wb in wb_cands:
+            wgt_cap = _profile().resolve_wgt_bytes(wb) if _pool_aligned() else WGT_SRAM_BYTES
+            if raw_wgt > wgt_cap:
+                continue
+            for b_code, ib, ob in _act_pool_splits(wb):
+                if need_in <= ib and full_out <= ob:
+                    picked_b = b_code
+                    picked_w = wb
+                    break
+            if picked_b is not None:
                 break
         if picked_b is not None:
             old = (m['tile_h'], m['tile_w'])
@@ -230,9 +307,8 @@ def untile_sram_resident_layers(meta, standalone_layer=-1):
             m['dma_out_size'] = ((full_out + 3) // 4) * 4
             m['row_cfg'] = 0
             m['store_mode'] = 0
-            m['ifm_banks'] = picked_b
-            m['sched_ctrl'] = (m.get('sched_ctrl', 0) & ~0x0F11) | (picked_b << 8)
-            changed.append((i, old, f"b={picked_b}"))
+            _stamp_banks(m, ifm=picked_b, wgt=picked_w, clear_mask=0x11)
+            changed.append((i, old, f"b={picked_b}/w={picked_w}"))
     if changed:
         print(f"  Untiled SRAM-resident layers: {changed}")
     return changed
@@ -253,26 +329,37 @@ def retile_oversize_untiled_adds(meta):
         if 2 * full_words * 4 <= cur_ib and out_bytes <= cur_ob and elems <= 65535:
             continue
         untiled_b = None
+        untiled_wb = 0
         if elems <= 65535 and not (m.get('sched_ctrl', 0) & 0xAE):
-            for b_code, ib, ob in splits:
-                if 2 * full_words * 4 <= ib and out_bytes <= ob:
-                    untiled_b = b_code
+            wgt_try = [0]
+            if _pool_aligned():
+                wgt_try = _profile().candidate_wgt_banks(0, 'add')
+            for wb in wgt_try:
+                for b_code, ib, ob in _act_pool_splits(wb):
+                    if 2 * full_words * 4 <= ib and out_bytes <= ob:
+                        untiled_b = b_code
+                        untiled_wb = wb
+                        break
+                if untiled_b is not None:
                     break
         if untiled_b is not None:
-            m['ifm_banks'] = untiled_b
-            m['sched_ctrl'] = (m.get('sched_ctrl', 0) & ~0x0F00) | (untiled_b << 8)
-            changed.append((i, 'untiled', f"b={untiled_b}"))
+            _stamp_banks(m, ifm=untiled_b, wgt=untiled_wb)
+            changed.append((i, 'untiled', f"b={untiled_b}/w={untiled_wb}"))
             continue
         row_words = (m['in_w'] * m['in_c'] * eb + 3) // 4
         best_th = 0
         best_b = 0
-        for b_code, ib, ob in splits:
-            th_ifm = (ib // 8) // (2 * row_words)
-            th_ofm = (ob // 8) // row_words
-            cand_th = min(m['out_h'], th_ifm, th_ofm)
-            if cand_th > best_th:
-                best_th = cand_th
-                best_b = b_code
+        best_wb = 0
+        wgt_try_tiled = _profile().candidate_wgt_banks(0, 'add') if _pool_aligned() else [0]
+        for wb in wgt_try_tiled:
+            for b_code, ib, ob in _act_pool_splits(wb):
+                th_ifm = (ib // 8) // (2 * row_words)
+                th_ofm = (ob // 8) // row_words
+                cand_th = min(m['out_h'], th_ifm, th_ofm)
+                if cand_th > best_th:
+                    best_th = cand_th
+                    best_b = b_code
+                    best_wb = wb
         tile_h = best_th
         if tile_h == 0:
             raise RuntimeError(f"L{i} Add one row cannot fit DB IFM/OFM half")
@@ -284,25 +371,18 @@ def retile_oversize_untiled_adds(meta):
         m['tile_out_size'] = tile_h * row_words * 4
         m['row_cfg'] = (tile_h << 16) | row_words
         m['store_mode'] = 1
-        m['ifm_banks'] = best_b
-        m['sched_ctrl'] = ((m.get('sched_ctrl', 0) & ~0x0F20) | (1 << 4) | (best_b << 8))
-        changed.append((i, tile_h, m['out_w'], f"b={best_b}"))
+        _stamp_banks(m, ifm=best_b, wgt=best_wb, clear_mask=0x20, set_bits=(1 << 4))
+        changed.append((i, tile_h, m['out_w'], f"b={best_b}/w={best_wb}"))
     if changed:
         print(f"  Adjusted oversized Add layers: {changed}")
     return changed
 
 
 def retile_for_double_buffer(meta, model_name):
-    """Optimize tiled layers with elastic IFM/OFM bank splits and DB_EN."""
+    """Optimize tiled layers with the 10-bank IFM/OFM/WGT split and DB_EN."""
     sys.path.insert(0, os.path.join(PROJECT_ROOT, 'tools'))
     from tiling import compute_tiling
-    from hw_config import HWConfig
-    profile = HWConfig(
-        act_bank_size=IFM_KB * 1024,
-        ofm_bank_size=OFM_KB * 1024,
-        weight_buf_size=WGT_KB * 1024,
-        param_sram_size=PARAM_KB * 1024,
-        param_sram_max_ch=(PARAM_KB * 1024) // 16)
+    profile = _profile()
 
     op_names = {0: 'conv', 1: 'dw', 2: 'fc', 3: 'pool',
                 4: 'add', 5: 'resize', 6: 'deconv', 7: 'concat'}
@@ -360,7 +440,8 @@ def retile_for_double_buffer(meta, model_name):
             continue
         new_ntiles = tile['tile_num_h'] * tile['tile_num_w']
         b_code = tile.get('ifm_banks', 0)
-        new_ib, new_ob = profile.resolve_act_banks(b_code)
+        w_code = tile.get('wgt_banks', 0)
+        new_ib, new_ob = profile.resolve_act_banks(b_code, w_code)
         if not cur_db_invalid and new_ntiles >= cur_ntiles:
             continue
         dh = max(1, m.get('dilation_h', 1))
@@ -382,9 +463,8 @@ def retile_for_double_buffer(meta, model_name):
         m['tile_out_size'] = out_words * 4
         m['row_cfg'] = (th << 16) | ((tw * m['out_c'] * eb + 3) // 4)
         m['store_mode'] = 1
-        m['ifm_banks'] = b_code
-        m['sched_ctrl'] = ((m.get('sched_ctrl', 0) & ~0x0F40) | (1 << 4) | (b_code << 8))
-        changed.append((i, old, (th, tw), f"b={b_code}"))
+        _stamp_banks(m, ifm=b_code, wgt=w_code, clear_mask=0x40, set_bits=(1 << 4))
+        changed.append((i, old, (th, tw), f"b={b_code}/w={w_code}"))
     if changed:
         print(f"  {model_name} DB/elastic re-tiles: {changed}")
 
@@ -609,8 +689,8 @@ def _row_group_channels(k_depth, elem_bytes, cap_bytes=None):
     return 0
 
 
-def _try_half_wgt_pingpong(m, k_depth, es, cur_group_ch):
-    """Return narrower OC group <= 40 KB when spatial pixels sustain 64-lane MACs.
+def _try_half_wgt_pingpong(m, k_depth, es, cur_group_ch, wgt_bytes=None):
+    """Return a narrower OC group that fits half the weight partition.
 
     Never shrink group_ch on multi-tile group-major layers (store_mode & 2 and
     num_tiles > 1), where OC groups are the outer loop: halving group_ch there
@@ -621,7 +701,9 @@ def _try_half_wgt_pingpong(m, k_depth, es, cur_group_ch):
     ntiles = max(1, m.get('tile_num_h', 1)) * max(1, m.get('tile_num_w', 1))
     if m.get('tile_h', 0) > 0 and (m.get('store_mode', 0) & 2) and ntiles > 1:
         return 0
-    half_cap = WGT_SRAM_BYTES // 2
+    if wgt_bytes is None:
+        wgt_bytes = _resolve_wgt_bytes(m)
+    half_cap = wgt_bytes // 2
     half_ch = _row_group_channels(k_depth, es, cap_bytes=half_cap)
     if half_ch <= 0 or half_ch >= cur_group_ch or half_ch >= m['out_c']:
         return 0
@@ -633,6 +715,203 @@ def _try_half_wgt_pingpong(m, k_depth, es, cur_group_ch):
     if (m.get('store_mode', 0) & 2) and ((half_ch * es) % 4 != 0):
         return 0
     return half_ch
+
+
+def assign_elastic_wgt_banks(meta):
+    """Grow WGT banks when 96..128KB widens the resident group or holds the blob.
+
+    Always verifies that the layer's activation tensors/tiles fit in the
+    remaining (10 - wb) banks before shrinking the activation pool.
+    """
+    if not _pool_aligned():
+        return []
+    prof = _profile()
+    changed = []
+    for i, m in enumerate(meta):
+        op = m.get('op_type')
+        if op not in (0, 2) or _wgt_code_of(m) not in (0, 5):
+            continue
+        if m.get('sched_ctrl', 0) & 0xAE:
+            continue
+        es = 2 if m.get('data_type', 0) else 1
+        kh = m.get('kernel_h', 1) or 1
+        kw = m.get('kernel_w', 1) or 1
+        ic = m.get('in_c', 0)
+        oc = m.get('out_c', 0)
+        k_elems = ic if op == 2 else kh * kw * ic
+        if k_elems <= 0 or oc <= 0:
+            continue
+        raw = oc * k_elems * es
+        base_cap = prof.resolve_wgt_bytes(0)
+        base_grp = _row_group_channels(k_elems, es, base_cap)
+        best = 0
+        best_ib = _ifm_code_of(m)
+        best_grp = base_grp
+        best_fit = raw <= base_cap
+        best_clear_db = False
+        op_name = 'fc' if op == 2 else 'conv'
+        for wb in prof.candidate_wgt_banks(raw, op_name):
+            if wb == 0:
+                continue
+            cap = prof.resolve_wgt_bytes(wb)
+            grp = _row_group_channels(k_elems, es, cap)
+            fits = raw <= cap
+            if not ((fits and not best_fit) or (fits == best_fit and grp > best_grp)):
+                continue
+            # Verify activation fit in the remaining (10 - wb) banks
+            picked_ib = None
+            clear_db = False
+            if m.get('tile_h', 0) == 0:
+                need_in = ((m['in_h'] * m['in_w'] * ic * es + 3) // 4) * 4
+                need_out = ((m['out_h'] * m['out_w'] * oc * es + 3) // 4) * 4
+                for ib_code, ib, ob in _act_pool_splits(wb):
+                    if need_in <= ib and need_out <= ob:
+                        picked_ib = ib_code
+                        break
+            else:
+                th, tw = m['tile_h'], m['tile_w']
+                dh = max(1, m.get('dilation_h', 1))
+                dw = max(1, m.get('dilation_w', 1))
+                in_th = (th - 1) * m['stride_h'] + (kh - 1) * dh + 1
+                in_tw = (tw - 1) * m['stride_w'] + (kw - 1) * dw + 1
+                need_in = max(m.get('tile_in_size', 0), ((in_th * in_tw * ic * es + 3) // 4) * 4)
+                eff_oc = oc if (fits or not (m.get('store_mode', 0) & 2)) else min(oc, grp)
+                need_out = ((th * tw * eff_oc * es + 3) // 4) * 4
+                for ib_code, ib, ob in _act_pool_splits(wb):
+                    if need_in <= ib and need_out <= ob:
+                        picked_ib = ib_code
+                        if (m.get('sched_ctrl', 0) & 1) and (need_in > ib // 2 or need_out > ob // 2):
+                            clear_db = True
+                        break
+            if picked_ib is None:
+                continue
+            best, best_ib, best_grp, best_fit, best_clear_db = wb, picked_ib, grp, fits, clear_db
+        if best:
+            _stamp_banks(m, ifm=best_ib, wgt=best, clear_mask=(1 if best_clear_db else 0))
+            if best_fit:
+                m['wgt_per_oc_words'] = 0
+                if m.get('store_mode', 0) & 2:
+                    m['store_mode'] &= ~2
+            changed.append((i, f"b={best_ib}/w={best}"))
+    if changed:
+        print(f"  Elastic WGT banks: {changed}")
+    return changed
+
+
+def _kmajor_plan(m, cap, k_elems, es, old_grp, wpo):
+    """Return (target_lanes, wpo, kslice, half_ch) for the active weight cap."""
+    oc = m['out_c']
+    expect = oc * k_elems * es
+    new_grp = _row_group_channels(k_elems, es, cap)
+    one_px = m.get('tile_h', 0) > 0 and m.get('tile_h', 0) * m.get('tile_w', 0) <= 1
+    kslice = expect > cap and one_px and 0 < new_grp < ROW_LANES
+    half_ch = 0 if (expect <= cap or kslice) else _try_half_wgt_pingpong(
+        m, k_elems, es, new_grp, cap)
+    target = ROW_LANES if kslice else (half_ch if half_ch else new_grp)
+    if target <= 0:
+        return 0, 0, False, 0
+    group_bytes = target * k_elems * es
+    if expect <= cap and not kslice and half_ch == 0:
+        new_wpo = 0
+    else:
+        new_wpo = group_bytes // 4
+        if kslice:
+            new_wpo |= 0x80000000
+        elif half_ch:
+            new_wpo |= 0x40000000
+    return target, new_wpo, kslice, half_ch
+
+
+def _realign_one_kmajor(i, m, d, conv_from, conv_to, layout_k):
+    """Repack one K-major conv/FC blob to the layer's current weight cap."""
+    op = m['op_type']
+    if op not in (0, 2):
+        return
+    es = 2 if m.get('data_type', 0) == 1 else 1
+    dtype = np.int16 if es == 2 else np.int8
+    cap = _resolve_wgt_bytes(m)
+    if m.get('_wgt_aligned_cap') == cap and m.get('_wgt_lanes'):
+        return
+    wpo = int(m.get('wgt_per_oc_words', 0))
+    kh = m.get('kernel_h', 1) or 1
+    kw = m.get('kernel_w', 1) or 1
+    ic = m['in_c']
+    oc = m['out_c']
+    k_elems = ic if op == 2 else kh * kw * ic
+    kd_bytes = k_elems * es
+    expect = oc * kd_bytes
+    if kd_bytes <= 0:
+        return
+    blob_wpo = wpo if m.get('_wgt_lanes') else int(m.get('_orig_wpo', wpo))
+    if m.get('_wgt_lanes'):
+        old_grp = int(m['_wgt_lanes'])
+    elif blob_wpo & 0x80000000:
+        old_grp = ROW_LANES
+    elif blob_wpo:
+        group_bytes = (blob_wpo & 0x3FFFFFFF) * 4
+        if group_bytes % kd_bytes != 0:
+            return
+        old_grp = group_bytes // kd_bytes
+    else:
+        old_grp = _row_group_channels(k_elems, es, m.get('_orig_wgt_cap', WGT_SRAM_BYTES))
+    if old_grp <= 0:
+        raise RuntimeError(
+            f"L{i} K-major group cannot be recovered for a {kd_bytes}B channel")
+    target, new_wpo, _kslice, _half = _kmajor_plan(m, cap, k_elems, es, old_grp, wpo)
+    if target <= 0:
+        raise RuntimeError(
+            f"L{i} one output channel ({kd_bytes}B) does not fit the {cap}B weight partition")
+    if target == old_grp and wpo == new_wpo:
+        if new_wpo:
+            groups = (oc + old_grp - 1) // old_grp
+            need_words = (groups * old_grp * kd_bytes + 3) // 4
+            if len(d['wgt']) < need_words:
+                d['wgt'] = np.pad(d['wgt'], (0, need_words - len(d['wgt'])), mode='constant')
+        elif len(d['wgt']) * 4 > expect:
+            raw = _words_to_bytes(d['wgt'])
+            d['wgt'] = _bytes_to_words(raw[:expect])
+        m['wgt_per_oc_words'] = new_wpo
+        m['dma_wgt_size'] = len(d['wgt']) * 4
+        if new_wpo == 0 and (m.get('store_mode', 0) & 2):
+            m['store_mode'] &= ~2
+        m['_wgt_lanes'] = target
+        m['_wgt_aligned_cap'] = cap
+        return
+    raw = _words_to_bytes(d['wgt'])
+    if len(raw) < expect:
+        raise RuntimeError(f"L{i} K-major blob {len(raw)}B < {expect}B")
+    weights = conv_from(
+        raw[:expect], layout_k, oc, kh, kw, ic, dtype, lanes=old_grp)
+    blob = conv_to(weights, layout_k, lanes=target)
+    if len(blob) != expect:
+        raise RuntimeError(f"L{i} K-major repack {len(blob)} != {expect}")
+    if new_wpo == 0:
+        packed = blob
+    else:
+        groups = (oc + target - 1) // target
+        packed = blob + bytes(groups * target * kd_bytes - len(blob))
+    d['wgt'] = _bytes_to_words(packed)
+    m['wgt_per_oc_words'] = new_wpo
+    m['dma_wgt_size'] = len(d['wgt']) * 4
+    if new_wpo == 0 and (m.get('store_mode', 0) & 2):
+        m['store_mode'] &= ~2
+    m['_wgt_lanes'] = target
+    m['_wgt_aligned_cap'] = cap
+    print(f"  L{i} WGT realign grp {old_grp}->{target} cap={cap} wpo={new_wpo}")
+
+
+def realign_kmajor_weights(meta, data):
+    """Make every K-major conv/FC blob match its final wgt_banks."""
+    sys.path.insert(0, os.path.join(PROJECT_ROOT, 'tools'))
+    from model_packer import (
+        conv_weights_from_blob, conv_weights_to_blob, WGT_LAYOUT_K_MAJOR,
+    )
+    for i, (m, d) in enumerate(zip(meta, data)):
+        if m.get('wgt_layout', 0) != WGT_LAYOUT_K_MAJOR or len(d.get('wgt', [])) == 0:
+            continue
+        _realign_one_kmajor(
+            i, m, d, conv_weights_from_blob, conv_weights_to_blob,
+            WGT_LAYOUT_K_MAJOR)
 
 
 def prepare_row_weights(meta, data):
@@ -679,71 +958,38 @@ def prepare_row_weights(meta, data):
             m['wgt_per_oc_words'] = 0
             continue
         if m.get('wgt_layout', 0) == WGT_LAYOUT_K_MAJOR:
-            # Current converters already emit grouped K-major weights and
-            # bin2golden supplies the matching reload stride. Repacking them
-            # as if they were legacy OC-major silently corrupts the blob,
-            # though a partial tail OC group still needs reload-stride padding.
-            wpo = int(m.get('wgt_per_oc_words', 0))
-            if op != 1 and wpo and not (wpo & 0x80000000):
-                es = 2 if m.get('data_type', 0) == 1 else 1
-                dtype = np.int16 if es == 2 else np.int8
-                kh, kw, ic, oc = m['kernel_h'], m['kernel_w'], m['in_c'], m['out_c']
-                k_depth = kh * kw * ic
-                kd_bytes = k_depth * es
-                wpo_words = wpo & 0x3FFFFFFF
-                group_bytes = wpo_words * 4
-                if kd_bytes > 0 and group_bytes % kd_bytes == 0:
-                    group_ch = group_bytes // kd_bytes
-                    half_ch = (0 if (wpo & 0x40000000)
-                               else _try_half_wgt_pingpong(m, k_depth, es, group_ch))
-                    if half_ch > 0:
-                        raw = _words_to_bytes(d['wgt'])
-                        expect = oc * kd_bytes
-                        weights = conv_weights_from_blob(
-                            raw[:expect], WGT_LAYOUT_K_MAJOR,
-                            oc, kh, kw, ic, dtype, lanes=group_ch)
-                        blob = conv_weights_to_blob(
-                            weights, WGT_LAYOUT_K_MAJOR, lanes=half_ch)
-                        half_grp_bytes = half_ch * kd_bytes
-                        groups = (oc + half_ch - 1) // half_ch
-                        padded = groups * half_grp_bytes
-                        packed = blob + bytes(padded - len(blob))
-                        d['wgt'] = _bytes_to_words(packed)
-                        m['wgt_per_oc_words'] = (half_grp_bytes // 4) | 0x40000000
-                        print(f"  L{i} WGT ping-pong repack: grp {group_ch}->{half_ch} "
-                              f"({half_grp_bytes // 4}w/grp)")
-                    else:
-                        groups = (oc + group_ch - 1) // group_ch
-                        need_words = (groups * group_bytes + 3) // 4
-                        if len(d['wgt']) < need_words:
-                            d['wgt'] = np.pad(
-                                d['wgt'], (0, need_words - len(d['wgt'])),
-                                mode='constant')
+            # Already K-major. Realign the group width to this layer's weight
+            # partition; do not treat the blob as OC-major.
+            if op != 1:
+                _realign_one_kmajor(
+                    i, m, d, conv_weights_from_blob, conv_weights_to_blob,
+                    WGT_LAYOUT_K_MAJOR)
             continue
         es = 2 if m.get('data_type', 0) == 1 else 1
         dtype = np.int16 if es == 2 else np.int8
         kh, kw = m['kernel_h'], m['kernel_w']
         ic, oc = m['in_c'], m['out_c']
         raw = _words_to_bytes(d['wgt'])
+        cap = _resolve_wgt_bytes(m)
         if op != 1:
             expect = oc * kh * kw * ic * es
             if len(raw) != expect:
                 raise RuntimeError(f"L{i} weight bytes {len(raw)} != {expect}")
             k_depth = kh * kw * ic
-            auto_group_ch = _row_group_channels(k_depth, es)
+            auto_group_ch = _row_group_channels(k_depth, es, cap)
             if auto_group_ch == 0:
                 raise RuntimeError(
                     f"L{i} one output channel ({k_depth * es}B) does not fit "
-                    f"the {WGT_SRAM_BYTES}B weight SRAM")
+                    f"the {cap}B weight partition")
             # A one-pixel tile cannot fill spare row lanes with more pixels.
             # Keep 64 output channels and stream its K-major weights in SRAM-
             # sized K slices instead. Bit 31 marks this interpretation of wpo.
-            kslice = (len(raw) > WGT_SRAM_BYTES
+            kslice = (len(raw) > cap
                       and m.get('tile_h', 0) * m.get('tile_w', 0) <= 1
                       and m.get('tile_h', 0) > 0
                       and auto_group_ch < ROW_LANES)
-            half_ch = (0 if (len(raw) <= WGT_SRAM_BYTES or kslice)
-                       else _try_half_wgt_pingpong(m, k_depth, es, auto_group_ch))
+            half_ch = (0 if (len(raw) <= cap or kslice)
+                       else _try_half_wgt_pingpong(m, k_depth, es, auto_group_ch, cap))
             group_ch = ROW_LANES if kslice else (half_ch if half_ch > 0 else auto_group_ch)
             weights = conv_weights_from_blob(
                 raw, WGT_LAYOUT_OC_MAJOR, oc, kh, kw, ic, dtype)
@@ -759,12 +1005,12 @@ def prepare_row_weights(meta, data):
             blob = dw_weights_to_blob(weights, WGT_LAYOUT_K_MAJOR)
             group_ch = ROW_LANES
             group_bytes = ROW_LANES * kh * kw * es
-            if len(blob) > WGT_SRAM_BYTES:
+            if len(blob) > cap:
                 raise RuntimeError(
-                    f"L{i} depthwise blob {len(blob)}B does not fit the weight SRAM")
+                    f"L{i} depthwise blob {len(blob)}B does not fit the {cap}B weight partition")
         if len(blob) != expect:
             raise RuntimeError(f"L{i} transposed to {len(blob)} != {expect}")
-        if len(blob) <= WGT_SRAM_BYTES:
+        if len(blob) <= cap:
             packed = blob
             wpo = 0
         else:
@@ -779,7 +1025,13 @@ def prepare_row_weights(meta, data):
         d['wgt'] = _bytes_to_words(packed)
         m['wgt_layout'] = 1
         m['wgt_per_oc_words'] = wpo
-        if wpo or group_bytes > WGT_SRAM_BYTES:
+        m['dma_wgt_size'] = len(d['wgt']) * 4
+        if wpo == 0 and (m.get('store_mode', 0) & 2):
+            m['store_mode'] &= ~2
+        if op != 1:
+            m['_wgt_lanes'] = group_ch
+            m['_wgt_aligned_cap'] = cap
+        if wpo or group_bytes > cap:
             print(f"  L{i} op={op} K-major wpo={wpo} words={len(d['wgt'])} "
                   f"group_ch={group_ch} group={group_bytes}B"
                   f"{' K-sliced' if op != 1 and kslice else ''}")
@@ -865,6 +1117,8 @@ def build_chained_blob(meta, data, standalone_layer=-1):
         sched_ctrl = m.get('sched_ctrl', 0)
         if 'ifm_banks' in m:
             sched_ctrl = (sched_ctrl & ~0x0F00) | ((int(m['ifm_banks']) & 0xF) << 8)
+        if 'wgt_banks' in m:
+            sched_ctrl = (sched_ctrl & ~0xF000) | ((int(m['wgt_banks']) & 0xF) << 12)
         store_mode = m.get('store_mode', 0)
         tile_in_size = m.get('tile_in_size', 0)
         tile_out_size = m.get('tile_out_size', 0)
@@ -1100,8 +1354,12 @@ def main():
     print(f"Loading golden data for {args.model}...")
     meta, data = load_model_golden(args.model)
     print(f"  {len(meta)} layers loaded")
+    for m_init in meta:
+        m_init['_orig_wgt_cap'] = _resolve_wgt_bytes(m_init)
+        m_init['_orig_wpo'] = int(m_init.get('wgt_per_oc_words', 0))
     if args.no_fuse or args.standalone_layer >= 0:
         strip_pre_applied_fusions(meta, data)
+    assign_elastic_wgt_banks(meta)
     untile_sram_resident_layers(meta, args.standalone_layer)
     prepare_row_weights(meta, data)
     retile_oversize_untiled_adds(meta)
@@ -1109,6 +1367,7 @@ def main():
         retile_for_double_buffer(meta, args.model)
     if args.standalone_layer < 0 and not args.no_fuse:
         apply_general_fusions(meta, data, args.model)
+    realign_kmajor_weights(meta, data)
 
     # Check which layers have valid golden data
     valid = sum(1 for d in data if len(d['output']) > 0)
