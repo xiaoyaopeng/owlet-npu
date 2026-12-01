@@ -159,6 +159,15 @@ static inline uint32_t npu_reg_read(uint32_t offset) {
 #define NPU_REG_DMA_IN_STRIDE       0x110
 #define NPU_REG_DMA_OUT_STRIDE      0x114
 #define NPU_REG_DMA_CTRL            0x118
+/* DMA_CTRL[11:8] = IFM banks (0 = default). DMA_CTRL[15:12] = WGT banks
+ * (0 = default 5 x 16KB; 1..8 = 16..128KB on the 10-bank pool). */
+#define DMA_CTRL_IFM_BANKS(n)       (((uint32_t)(n) & 0xFU) << 8)
+#define DMA_CTRL_WGT_BANKS(n)       (((uint32_t)(n) & 0xFU) << 12)
+/* NPU1 descriptor byte 57 bits[3:1] -> CSR bank count (code 0 stays 0). */
+#define DMA_CTRL_WGT_FROM_CODE(code) \
+    ((((uint32_t)(code) & 7u) == 0u) ? 0u : \
+     (((uint32_t)(code) & 7u) <= 4u) ? ((uint32_t)(code) & 7u) : \
+     (((uint32_t)(code) & 7u) + 1u))
 #define NPU_REG_DMA_STATUS          0x11C
 #define NPU_REG_DMA_ADD_B_ADDR      0x120
 #define NPU_REG_DMA_ADD_PARAM_ADDR  0x124

@@ -170,8 +170,14 @@ npu_status_t npu_program_layer(const npu_layer_desc_t *d,
     npu_reg_write(NPU_REG_DMA_WGT_SIZE,  dma_wgt_size);
     npu_reg_write(NPU_REG_DMA_OUT_SIZE,  dma_out_size);
 
-    npu_reg_write(NPU_REG_DMA_CTRL,
-                  (uint32_t)d->sched_ctrl | (((uint32_t)(d->has_lut >> 4) & 0xFu) << 8));
+    {
+        uint32_t ctrl = (uint32_t)d->sched_ctrl
+                      | DMA_CTRL_IFM_BANKS((d->has_lut >> 4) & 0xF);
+        uint32_t wgt_code = ((uint32_t)d->has_lut >> 1) & 7u;
+        if (wgt_code)
+            ctrl = (ctrl & ~0xF000u) | DMA_CTRL_WGT_BANKS(DMA_CTRL_WGT_FROM_CODE(wgt_code));
+        npu_reg_write(NPU_REG_DMA_CTRL, ctrl);
+    }
     npu_reg_write(NPU_REG_DMA_TILE_IN_SIZE, 0);
     npu_reg_write(NPU_REG_DMA_TILE_OUT_SIZE, 0);
     npu_reg_write(NPU_REG_DMA_WGT_PER_OC, wgt_per_group);
