@@ -90,17 +90,23 @@ def load_model_golden(model_name):
 
 
 def _profile():
-    """HWConfig matching the firmware's probed IFM/OFM/WGT sizes."""
+    """HWConfig matching the firmware's probed IFM/OFM/WGT sizes and DMA width."""
     global _PROFILE
     if _PROFILE is None:
         sys.path.insert(0, os.path.join(PROJECT_ROOT, 'tools'))
         from hw_config import HWConfig
+        bus_bits = int(os.environ.get('NPU_DMA_BUS_WIDTH', '32'))
+        el_act = os.environ.get('NPU_ELASTIC_ACT', '1') != '0'
+        el_wgt = os.environ.get('NPU_ELASTIC_WGT', '1') != '0'
         _PROFILE = HWConfig(
             act_bank_size=IFM_KB * 1024,
             ofm_bank_size=OFM_KB * 1024,
             weight_buf_size=WGT_KB * 1024,
             param_sram_size=PARAM_KB * 1024,
-            param_sram_max_ch=(PARAM_KB * 1024) // 16)
+            param_sram_max_ch=(PARAM_KB * 1024) // 16,
+            ext_bw_bytes=max(4, bus_bits // 8),
+            elastic_act_pool=el_act,
+            elastic_wgt_pool=el_wgt)
     return _PROFILE
 
 
@@ -381,7 +387,7 @@ def retile_oversize_untiled_adds(meta):
 def retile_for_double_buffer(meta, model_name):
     """Optimize tiled layers with the 10-bank IFM/OFM/WGT split and DB_EN."""
     sys.path.insert(0, os.path.join(PROJECT_ROOT, 'tools'))
-    from tiling import compute_tiling
+    from tiling import compute_tiling, estimate_tile_sched_cycles
     profile = _profile()
 
     op_names = {0: 'conv', 1: 'dw', 2: 'fc', 3: 'pool',
@@ -418,12 +424,13 @@ def retile_for_double_buffer(meta, model_name):
         tile_out_bytes = (m.get('tile_h', 0) * m.get('tile_w', 0)
                           * m.get('out_c', 0) * eb)
         ofm_limit_bytes = cur_ob // 2
-        k_depth = (m.get('kernel_h', 1) * m.get('kernel_w', 1)
-                   * m.get('in_c', 1))
-        ofm_db_worthwhile = (op == 4) or (op == 0 and k_depth <= 16)
-        cur_db_invalid = (need_bytes > limit_bytes
-                          or (tile_out_bytes > ofm_limit_bytes and ofm_db_worthwhile))
-        cur_ntiles = max(1, m.get('tile_num_h', 1)) * max(1, m.get('tile_num_w', 1))
+        cur_db_invalid = (need_bytes > limit_bytes or tile_out_bytes > ofm_limit_bytes)
+        dh = max(1, m.get('dilation_h', 1))
+        dw = max(1, m.get('dilation_w', 1))
+        kh_eff = (m['kernel_h'] - 1) * dh + 1
+        kw_eff = (m['kernel_w'] - 1) * dw + 1
+        raw_wgt_b = (m['out_c'] * m['kernel_h'] * m['kernel_w'] * m['in_c'] * eb if op == 0
+                     else (m['in_c'] * m['kernel_h'] * m['kernel_w'] * eb if op == 1 else 0))
         try:
             tile = compute_tiling(
                 op_type=op_names[op],
@@ -431,7 +438,7 @@ def retile_for_double_buffer(meta, model_name):
                 out_h=m['out_h'], out_w=m['out_w'], out_c=m['out_c'],
                 kernel_h=m['kernel_h'], kernel_w=m['kernel_w'],
                 stride_h=m['stride_h'], stride_w=m['stride_w'],
-                dilation_h=m.get('dilation_h', 1), dilation_w=m.get('dilation_w', 1),
+                dilation_h=dh, dilation_w=dw,
                 elem_size=eb, double_buffer=True, profile=profile)
         except ValueError:
             continue
@@ -441,19 +448,38 @@ def retile_for_double_buffer(meta, model_name):
         new_ntiles = tile['tile_num_h'] * tile['tile_num_w']
         b_code = tile.get('ifm_banks', 0)
         w_code = tile.get('wgt_banks', 0)
-        new_ib, new_ob = profile.resolve_act_banks(b_code, w_code)
-        if not cur_db_invalid and new_ntiles >= cur_ntiles:
+        new_ib, new_ob, new_wb = profile.resolve_pool_banks(b_code, w_code)
+        if raw_wgt_b > new_wb:
             continue
-        dh = max(1, m.get('dilation_h', 1))
-        dw = max(1, m.get('dilation_w', 1))
-        kh_eff = (m['kernel_h'] - 1) * dh + 1
-        kw_eff = (m['kernel_w'] - 1) * dw + 1
+        est_cur = estimate_tile_sched_cycles(
+            op_names[op], m['in_h'], m['in_w'], m['in_c'],
+            m['out_h'], m['out_w'], m['out_c'],
+            m['kernel_h'], m['kernel_w'], kh_eff, kw_eff,
+            m['stride_h'], m['stride_w'], eb,
+            m['tile_h'], m['tile_w'],
+            max(1, m.get('tile_num_h', 1)), max(1, m.get('tile_num_w', 1)),
+            raw_wgt_b, 1, 64, not cur_db_invalid, profile=profile,
+        )
+        est_db = estimate_tile_sched_cycles(
+            op_names[op], m['in_h'], m['in_w'], m['in_c'],
+            m['out_h'], m['out_w'], m['out_c'],
+            m['kernel_h'], m['kernel_w'], kh_eff, kw_eff,
+            m['stride_h'], m['stride_w'], eb,
+            th, tw, tile['tile_num_h'], tile['tile_num_w'],
+            raw_wgt_b, 1, 64, True, profile=profile,
+        )
+        if cur_db_invalid:
+            if est_db + 192 >= int(est_cur * 0.95):
+                continue
+        else:
+            if est_db + max(192, int(est_cur * 0.05)) >= est_cur:
+                continue
         in_th = (th - 1) * m['stride_h'] + kh_eff
         in_tw = (tw - 1) * m['stride_w'] + kw_eff
         in_words = (in_th * in_tw * m['in_c'] * eb + 3) // 4
         out_words = (th * tw * m['out_c'] * eb + 3) // 4
-        if in_words * 4 * (2 if op == 4 else 1) > new_ib // 2:
-            raise RuntimeError(f"L{i} DB tile input still exceeds IFM half")
+        if in_words * 4 * (2 if op == 4 else 1) > new_ib // 2 or out_words * 4 > new_ob // 2:
+            continue
         old = (m['tile_h'], m['tile_w'])
         m['tile_h'], m['tile_w'] = th, tw
         m['tile_num_h'] = tile['tile_num_h']
@@ -467,6 +493,95 @@ def retile_for_double_buffer(meta, model_name):
         changed.append((i, old, (th, tw), f"b={b_code}/w={w_code}"))
     if changed:
         print(f"  {model_name} DB/elastic re-tiles: {changed}")
+
+
+def retile_isolated_untiled_for_db(meta, model_name):
+    """Re-tile isolated untiled layers (not in any cross-layer SRAM chain)
+    when DB_EN=1 pipelining beats serialized single-buffer execution."""
+    sys.path.insert(0, os.path.join(PROJECT_ROOT, 'tools'))
+    from tiling import compute_tiling, estimate_tile_sched_cycles
+    profile = _profile()
+    op_names = {0: 'conv', 1: 'dw', 4: 'add'}
+    fuse_any_mask = 0x02 | 0x04 | 0x08 | 0x20 | 0x80
+    changed = []
+    for i, m in enumerate(meta):
+        if i == 0 or m.get('tile_h', 0) > 0 or (m.get('sched_ctrl', 0) & fuse_any_mask):
+            continue
+        op = m.get('op_type')
+        if op not in (0, 1, 4) or m.get('wgt_per_oc_words', 0) != 0:
+            continue
+        if m.get('out_h', 1) * m.get('out_w', 1) <= 1:
+            continue
+        if m.get('out_c', 0) > (PARAM_KB * 1024) // 16:
+            continue
+        if (op == 1 and m['out_h'] == 1 and m['out_w'] == 1
+                and m['kernel_h'] == m['in_h'] and m['kernel_w'] == m['in_w']):
+            continue
+        eb = 2 if m.get('data_type', 0) else 1
+        dh = max(1, m.get('dilation_h', 1))
+        dw = max(1, m.get('dilation_w', 1))
+        kh_eff = (m['kernel_h'] - 1) * dh + 1
+        kw_eff = (m['kernel_w'] - 1) * dw + 1
+        raw_wgt_b = (m['out_c'] * m['kernel_h'] * m['kernel_w'] * m['in_c'] * eb if op == 0
+                     else (m['in_c'] * m['kernel_h'] * m['kernel_w'] * eb if op == 1 else 0))
+        if raw_wgt_b > _resolve_wgt_bytes(m):
+            continue
+        est_untiled = estimate_tile_sched_cycles(
+            op_names[op], m['in_h'], m['in_w'], m['in_c'],
+            m['out_h'], m['out_w'], m['out_c'],
+            m['kernel_h'], m['kernel_w'], kh_eff, kw_eff,
+            m['stride_h'], m['stride_w'], eb,
+            0, 0, 0, 0, raw_wgt_b, 1, 64, False, profile=profile,
+        )
+        try:
+            tile = compute_tiling(
+                op_type=op_names[op],
+                in_h=m['in_h'], in_w=m['in_w'], in_c=m['in_c'],
+                out_h=m['out_h'], out_w=m['out_w'], out_c=m['out_c'],
+                kernel_h=m['kernel_h'], kernel_w=m['kernel_w'],
+                stride_h=m['stride_h'], stride_w=m['stride_w'],
+                dilation_h=dh, dilation_w=dw,
+                elem_size=eb, double_buffer=True, profile=profile,
+                allow_untiled=False)
+        except ValueError:
+            continue
+        th, tw = tile['tile_h'], tile['tile_w']
+        if th <= 0 or tw <= 0:
+            continue
+        b_code = tile.get('ifm_banks', 0)
+        w_code = tile.get('wgt_banks', 0)
+        new_ib, new_ob, new_wb = profile.resolve_pool_banks(b_code, w_code)
+        if raw_wgt_b > new_wb:
+            continue
+        in_th = (th - 1) * m['stride_h'] + kh_eff
+        in_tw = (tw - 1) * m['stride_w'] + kw_eff
+        in_words = (in_th * in_tw * m['in_c'] * eb + 3) // 4
+        out_words = (th * tw * m['out_c'] * eb + 3) // 4
+        if in_words * 4 * (2 if op == 4 else 1) > new_ib // 2 or out_words * 4 > new_ob // 2:
+            continue
+        est_db = estimate_tile_sched_cycles(
+            op_names[op], m['in_h'], m['in_w'], m['in_c'],
+            m['out_h'], m['out_w'], m['out_c'],
+            m['kernel_h'], m['kernel_w'], kh_eff, kw_eff,
+            m['stride_h'], m['stride_w'], eb,
+            th, tw, tile['tile_num_h'], tile['tile_num_w'],
+            raw_wgt_b, 1, 64, True, profile=profile,
+        )
+        if est_db + 256 < int(est_untiled * 0.94):
+            ntiles = tile['tile_num_h'] * tile['tile_num_w']
+            m['tile_h'], m['tile_w'] = th, tw
+            m['tile_num_h'] = tile['tile_num_h']
+            m['tile_num_w'] = tile['tile_num_w']
+            m['tile_in_size'] = in_words * 4
+            m['dma_in_size'] = in_words * 4 * ntiles
+            m['tile_out_size'] = out_words * 4
+            m['row_cfg'] = (th << 16) | ((tw * m['out_c'] * eb + 3) // 4)
+            m['store_mode'] = 1
+            _stamp_banks(m, ifm=b_code, wgt=w_code, clear_mask=0x40, set_bits=(1 << 4))
+            changed.append((i, (th, tw), f"{tile['tile_num_h']}x{tile['tile_num_w']}",
+                            f"b={b_code}/w={w_code}"))
+    if changed:
+        print(f"  {model_name} isolated-untiled -> DB re-tiles: {changed}")
 
 
 def strip_pre_applied_fusions(meta, data):
@@ -1367,6 +1482,8 @@ def main():
         retile_for_double_buffer(meta, args.model)
     if args.standalone_layer < 0 and not args.no_fuse:
         apply_general_fusions(meta, data, args.model)
+    if args.standalone_layer < 0 and args.model.startswith('model_'):
+        retile_isolated_untiled_for_db(meta, args.model)
     realign_kmajor_weights(meta, data)
 
     # Check which layers have valid golden data
