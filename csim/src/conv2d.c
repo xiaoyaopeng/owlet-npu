@@ -74,10 +74,11 @@ void npu_conv2d(const layer_config_t *cfg,
                             in_val = is_int16
                                 ? tensor_get_i16(input, ih, iw, ic)
                                 : (int16_t)tensor_get_i8(input, ih, iw, ic);
-                            w_idx = npu_conv_w_index(
+                            w_idx = npu_conv_w_index_cap(
                                 cfg->wgt_layout, oc,
                                 fh * w_stride_kh + fw * w_stride_kw + ic,
-                                out_c, k_depth, is_int16 ? 2 : 1);
+                                out_c, k_depth, is_int16 ? 2 : 1,
+                                (int)npu_layer_wgt_bytes(cfg));
                             if (is_int16)
                                 w_val = weights_i16[w_idx];
                             else

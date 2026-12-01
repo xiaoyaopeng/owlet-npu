@@ -265,8 +265,12 @@ static int load_model(const char *path,
             }
         }
 
-        /* Read LUT */
-        /* Read LUT if present (bit[0] = has_lut; bits[7:4] = ifm_banks) */
+        /* Read LUT if present (bit[0]=has_lut; bits[3:1]=wgt_code; bits[7:4]=ifm_banks) */
+        {
+            static const uint8_t wgt_code_to_banks[8] = {0, 1, 2, 3, 4, 6, 7, 8};
+            cfg->ifm_banks = (uint8_t)((fc.has_lut >> 4) & 0xFu);
+            cfg->wgt_banks = wgt_code_to_banks[(fc.has_lut >> 1) & 0x7u];
+        }
         if (fc.has_lut & 0x1u) {
             if (fread(cfg->lut_i8, sizeof(cfg->lut_i8), 1, f) != 1) goto fail;
             if (fread(cfg->lut_i16, sizeof(cfg->lut_i16), 1, f) != 1) goto fail;
@@ -451,18 +455,19 @@ static int execute_layer_tiled(const layer_config_t *cfg,
     int tile_oc = cfg->out_c;
     int has_weights = (cfg->op_type == OP_CONV2D || cfg->op_type == OP_DECONV);
     if (has_weights) {
+        uint32_t wgt_buf_bytes = npu_layer_wgt_bytes(cfg);
         int weight_per_oc = cfg->kernel_h * cfg->kernel_w * cfg->in_c * elem_size;
         if (weight_per_oc > 0) {
             if (cfg->wgt_layout == NPU_WGT_LAYOUT_K_MAJOR) {
                 int row_group = NPU_MAC_LANES;
                 while (row_group > 1 &&
                        (unsigned)row_group * (unsigned)weight_per_oc >
-                           NPU_WEIGHT_BUF_SIZE)
+                           wgt_buf_bytes)
                     row_group >>= 1;
                 tile_oc = MIN(cfg->out_c, row_group);
             } else {
                 tile_oc = MIN(cfg->out_c,
-                              (int)(NPU_WEIGHT_BUF_SIZE /
+                              (int)(wgt_buf_bytes /
                                     (unsigned)weight_per_oc));
             }
             if (tile_oc < 1) tile_oc = 1;
@@ -809,10 +814,19 @@ static int execute_fused_block(const layer_config_t *cfg_a,  /* Conv1×1 expand 
     /* OC tiling for Conv1×1 #1 (expand) */
     int oc1_tile = c_mid;
     {
+        uint32_t wgt_buf_a = npu_layer_wgt_bytes(cfg_a);
         int w_per_oc = cfg_a->kernel_h * cfg_a->kernel_w * c_in * elem_size;
         if (w_per_oc > 0) {
-            int max_oc = (int)(NPU_WEIGHT_BUF_SIZE / (unsigned)w_per_oc);
-            if (max_oc < c_mid) oc1_tile = max_oc;
+            if (cfg_a->wgt_layout == NPU_WGT_LAYOUT_K_MAJOR) {
+                int row_group = NPU_MAC_LANES;
+                while (row_group > 1 &&
+                       (unsigned)row_group * (unsigned)w_per_oc > wgt_buf_a)
+                    row_group >>= 1;
+                oc1_tile = MIN(c_mid, row_group);
+            } else {
+                int max_oc = (int)(wgt_buf_a / (unsigned)w_per_oc);
+                if (max_oc < c_mid) oc1_tile = max_oc;
+            }
             if (oc1_tile < 1) oc1_tile = 1;
         }
     }
@@ -820,10 +834,19 @@ static int execute_fused_block(const layer_config_t *cfg_a,  /* Conv1×1 expand 
     /* OC tiling for Conv1×1 #2 (project) */
     int oc2_tile = c_out;
     {
+        uint32_t wgt_buf_c = npu_layer_wgt_bytes(cfg_c);
         int w_per_oc = cfg_c->kernel_h * cfg_c->kernel_w * c_mid * elem_size;
         if (w_per_oc > 0) {
-            int max_oc = (int)(NPU_WEIGHT_BUF_SIZE / (unsigned)w_per_oc);
-            if (max_oc < c_out) oc2_tile = max_oc;
+            if (cfg_c->wgt_layout == NPU_WGT_LAYOUT_K_MAJOR) {
+                int row_group = NPU_MAC_LANES;
+                while (row_group > 1 &&
+                       (unsigned)row_group * (unsigned)w_per_oc > wgt_buf_c)
+                    row_group >>= 1;
+                oc2_tile = MIN(c_out, row_group);
+            } else {
+                int max_oc = (int)(wgt_buf_c / (unsigned)w_per_oc);
+                if (max_oc < c_out) oc2_tile = max_oc;
+            }
             if (oc2_tile < 1) oc2_tile = 1;
         }
     }
@@ -1141,14 +1164,19 @@ int main(int argc, char *argv[])
     for (uint32_t i = 0; i < header.num_layers; i++) {
         layer_config_t *cfg = &layers[i];
 
-        /* ── Fused block detection (strict 3-layer Conv1x1 -> DW -> Conv1x1) ── */
+        /* ── Tiled fused super-block detection (strict 3-layer Conv1x1 -> DW(s=1) -> Conv1x1) ──
+         * Untiled SRAM chains (tile_h == 0) execute identically via the standard
+         * per-layer loop and may include stride-2 DW layers. */
         if (!getenv("DUMP_LAYERS")
                 && (cfg->sched_ctrl & SCHED_CTRL_FUSE_START)
+                && cfg->tile_h > 0 && cfg->tile_w > 0
+                && cfg->tile_num_h > 0 && cfg->tile_num_w > 0
                 && i + 2 < header.num_layers
                 && (layers[i + 1].sched_ctrl & SCHED_CTRL_FUSE_MID)
                 && (layers[i + 2].sched_ctrl & SCHED_CTRL_FUSE_END)
                 && layers[i].op_type == OP_CONV2D
                 && layers[i + 1].op_type == OP_DW_CONV
+                && layers[i + 1].stride_h == 1 && layers[i + 1].stride_w == 1
                 && layers[i + 2].op_type == OP_CONV2D
                 && layers[i].kernel_h == 1 && layers[i].kernel_w == 1
                 && layers[i + 2].kernel_h == 1 && layers[i + 2].kernel_w == 1) {

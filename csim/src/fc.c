@@ -39,9 +39,10 @@ void npu_fc(const layer_config_t *cfg,
         int64_t acc = 0;
 
         for (int ic = 0; ic < in_c; ic++) {
-            int w_idx = npu_conv_w_index(cfg->wgt_layout, oc, ic,
-                                         out_c, in_c,
-                                         is_int16 ? 2 : 1);
+            int w_idx = npu_conv_w_index_cap(cfg->wgt_layout, oc, ic,
+                                             out_c, in_c,
+                                             is_int16 ? 2 : 1,
+                                             (int)npu_layer_wgt_bytes(cfg));
             if (is_int16) {
                 int16_t in_val = input->data_i16[ic];
                 int16_t w_val  = weights_i16[w_idx];
