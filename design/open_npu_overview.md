@@ -14,8 +14,8 @@ Open-NPU 是一颗挂载在 RISC-V SoC Wishbone 总线上的 **有符号 INT8 / 
 
 | 项目 | 规格 |
 |---|---|
-| 主力计算核 | **64-lane K-major MAC 行引擎**（峰值 `64 MACs/cycle`，`12.8 GMAC/s` = `25.6 GOPS` @ `200 MHz`），统一承载 Conv2D、FC 与 Depthwise Conv2D |
-| 后处理单元 | **8-lane 分时复用 PPU**（`PPU_LANES = 8`，4 级流水）+ **8-lane 流水双分支 Add** |
+| 主力计算核 | **64-lane K-major MAC 行引擎**（峰值 `64 MACs/cycle`，`12.8 GMAC/s` = `25.6 GOPS` @ `200 MHz`），统一承载 Conv2D、FC 与 64-lane Depthwise Conv2D |
+| 后处理单元 | **16-lane 分时复用 PPU**（`PPU_LANES = 16`，4 级流水 + `racc_sh[0:63]` 影子累加器后台排空）+ **16-lane 512-bit 宽向量 Add / Concat / Nearest-Resize** |
 | 片上 Scratchpad | **172 KiB 四库 512-bit 架构**（`32 KiB IFM + 48 KiB OFM + 80 KiB WGT + 12 KiB PARAM`） |
 | 累加与偏置位宽 | 44-bit 有符号累加器 + 64-bit 有符号逐通道偏置 |
 | 数据类型 | 有符号 INT8、有符号 INT16（零点对称默认 `zp = 0`，同时支持非零 `in_zp / out_zp`） |
@@ -52,7 +52,7 @@ soc/sim Verilator 整机仿真：VexRiscv 写 CSR -> NPU RTL 链式推理 -> UAR
 | `tools/` | ONNX 转换器、训练后量化（PTQ）、空间/通道切块、层间融合与 K-major 权重打包工具链 |
 | `design/` | 架构、数据通路、离线二进制接口与 CSR 寄存器规格文档 |
 | `csim/` | 逐比特精确 C 参考模拟器 `npu_sim`（累加位宽、舍入与截断行为与 RTL 严格一致） |
-| `rtl/` | 零黑盒可综合 Verilog-2005 实现（控制器、DMA、64-lane Row 计算核、8-lane PPU、四库宽口 SRAM）及 156 项 cocotb 测试 |
+| `rtl/` | 零黑盒可综合 Verilog-2005 实现（控制器、DMA、64-lane Row 计算核、16-lane PPU、宽口弹性池 SRAM）及 cocotb 测试 |
 | `soc/` | LiteX + VexRiscv SoC 集成、裸机验证固件与 Verilator 全网仿真环境 |
 | `driver/` | 面向 MCU / RTOS 集成的独立 HAL 与 `NPU1` 运行时驱动库 |
 
@@ -68,8 +68,8 @@ NPU 控制器 (rtl/src/npu_ctrl.v)
     调度权重 / 激活 / 参数 DMA -> 控制 OC 分组权重重载、空间 tile 循环、双缓冲预取与跨层 bank 切换
 
 NPU 计算核 (rtl/src/npu_compute.v)
-    面向片上四库 512-bit SRAM 工作
-    统一在 64-lane K-major Row 与 8-lane PPU 上完成 Conv2D / DWConv / FC / Pool / Add / Resize / Concat
+    面向片上 512-bit 宽口 SRAM 工作
+    统一在 64-lane K-major Row 与 16-lane PPU 上完成 Conv2D / DWConv / FC / Pool / Add / Resize / Concat
 ```
 
 核心概念：
@@ -155,14 +155,14 @@ Elementwise Add 同样采用 **每拍 8 路（16 个乘法器）** 与 PPU 流�
 
 | 编码 | 算子 | 硬件执行路径 | 说明 |
 |---|---|---|---|
-| `0` | `CONV2D` | 64-lane Row + 8-lane PPU | 支持任意卷积核、步长、空洞率（dilation）与四边非对称 padding |
-| `1` | `DW_CONV` | `wrow` + `racc[0..7]` + 8-lane PPU | 支持常规空间滑窗与 `1x1` 全局 DW 切片流式执行 |
-| `2` | `FC` | 64-lane Row + 8-lane PPU | 等价于 `1x1` 卷积路径 |
+| `0` | `CONV2D` | 64-lane Row + 影子累加器 + 16-lane PPU | 支持任意卷积核、步长、空洞率（dilation）与四边非对称 padding |
+| `1` | `DW_CONV` | `wrow` + `racc[0..63]` + 16-lane PPU | 支持 64 通道/多像素打包、3x3 横向列滑窗复用与 `1x1` 全局 DW 切片流式执行 |
+| `2` | `FC` | 64-lane Row + 影子累加器 + 16-lane PPU | 等价于 `1x1` 卷积路径 |
 | `3` | `POOLING` | Pooling FSM | MaxPool / AvgPool / GlobalAvgPool（40 拍串行倒数器） |
-| `4` | `ELTWISE_ADD` | 8-lane 流水双路缩放 + PPU | 残差双分支独立 `(M_A, S_A)` / `(M_B, S_B)` 对齐相加 |
-| `5` | `RESIZE` | Resize FSM | 最近邻 / 双线性插值（切块时带全局坐标原点） |
+| `4` | `ELTWISE_ADD` | 16-lane 流水双路缩放 + PPU | 残差双分支 512-bit 宽读与重叠预取，独立 `(M_A, S_A)` / `(M_B, S_B)` 对齐相加 |
+| `5` | `RESIZE` | 512-bit 向量最近邻 / 双线性 FSM | 最近邻按 64B 通道组走 16-lane PPU 宽读写，双线性带全局坐标原点 |
 | `6` | 保留 | — | 历史转置卷积编码已停用，硬件守卫返回错误码拦截 |
-| `7` | `CONCAT` | 通道偏移写入 + 可选重缩放 | 多分支按通道偏移拼接到同一输出张量 |
+| `7` | `CONCAT` | 512-bit 宽向量通道拼接 + PPU 重缩放 | 4B 对齐多分支走 512-bit 宽读 + 16-lane PPU + 掩码宽写 |
 
 ---
 
@@ -196,12 +196,12 @@ DMA_BUS_WIDTH=128 soc/run_model_e2e.sh model_s_int8
 ## 7. 关键文件索引
 
 **硬件（`rtl/`）**：
-- `rtl/include/npu_defines.vh` — 通道宽度（`MAC_LANES=64`、`PPU_LANES=8`）、四库 SRAM 容量（`172 KB`）、外部 DMA 总线参数（`DMA_BUS_WIDTH=32/64/128`、`DMA_BUS_PROTO=0/1`）与寄存器基址
+- `rtl/include/npu_defines.vh` — 通道宽度（`MAC_LANES=64`、`PPU_LANES=16`）、片上 SRAM 容量（`172 KB`）、外部 DMA 总线参数（`DMA_BUS_WIDTH=32/64/128`、`DMA_BUS_PROTO=0/1`）与寄存器基址
 - `rtl/src/npu_top.v` — 顶层互连、读写双通道 DMA、四库 SRAM 实例化与可选 AXI4 桥
 - `rtl/src/npu_csr.v` — Wishbone CSR 寄存器堆、性能直方图与 Super-Block 4 槽描述符窗
 - `rtl/src/npu_ctrl.v` — 层级 DMA / 计算主状态机、WGT/PARAM 乒乓预取、双缓冲与硬件合法性守卫
-- `rtl/src/npu_compute.v` — 64-lane Row 乘加、DW 折叠复用、Pooling / Add / Resize 微定序器
-- `rtl/src/npu_ppu_bank.v` / `rtl/src/npu_ppu.v` — 8-lane 4 级后处理流水线
+- `rtl/src/npu_compute.v` — 64-lane Row 乘加、64-lane DW 折叠复用、影子累加器后台排空、Pool / Add / Resize / Concat 微定序器
+- `rtl/src/npu_ppu_bank.v` / `rtl/src/npu_ppu.v` — 16-lane 4 级后处理流水线
 - `rtl/src/npu_dma.v` — 参数化 `32/64/128-bit` 1D 连续与 2D strided 突发主控 DMA
 - `rtl/src/npu_wb_to_axi4.v` — 可综合 `32/64/128-bit` AXI4 `INCR` 突发主接口桥
 

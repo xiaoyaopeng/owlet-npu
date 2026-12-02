@@ -9,7 +9,7 @@ Open-NPU 神经网络加速器的硬件架构、数据通路、二进制格式�
 | 文档 | 说明 |
 |------|------|
 | [open_npu_overview.md](open_npu_overview.md) | 整机地图 — ONNX -> CSIM -> SoC RTL 全链路、切块、融合与公开基准模型矩阵（`model_c`、`model_e`、`model_s`） |
-| [rtl_design_overview.md](rtl_design_overview.md) | 信号级 RTL 实现总览（`npu_top`、64-lane Row、8-lane PPU、四库 512-bit SRAM） |
+| [rtl_design_overview.md](rtl_design_overview.md) | 信号级 RTL 实现总览（`npu_top`、64-lane Row、16-lane PPU + 影子累加器、512-bit 宽口 SRAM） |
 | [mac_array_and_datapath.md](mac_array_and_datapath.md) | 64-lane K-major 行引擎、`wrow/abuf/avec` 单写口分库、DW 折叠复用与激活喂入数据通路 |
 | [interface-spec.md](interface-spec.md) | 离线 `NPU1` 模型二进制与层描述符权威定义 |
 | [npu-register-spec.md](npu-register-spec.md) | 完整 CSR 寄存器手册（`0x000-0x4FF`）、位域定义、性能直方图寄存器与编程示例 |
@@ -17,8 +17,8 @@ Open-NPU 神经网络加速器的硬件架构、数据通路、二进制格式�
 
 ## 核心硬件指标
 
-- **计算核心**：统一 64-lane K-major MAC 行引擎（`64 MACs/cycle`），统一承载 Conv2D、FC 与 Depthwise Conv2D（DW 复用 `wrow` 与 `racc`）
-- **后处理通路**：8-lane 分时复用 PPU（`PPU_LANES=8`，4 级流水，INT64 bias + 逐通道乘移截断）+ 8-lane 流水双分支 Elementwise Add
+- **计算核心**：统一 64-lane K-major MAC 行引擎（`64 MACs/cycle`），统一承载 Conv2D、FC 与 64-lane Depthwise Conv2D（多像素打包 + 3x3 横向列滑窗复用）
+- **后处理通路**：16-lane 分时复用 PPU（`PPU_LANES=16`，4 级流水，INT64 bias + 逐通道乘移截断）配合 `racc_sh[0:63]` 影子累加器后台异步排空 + 512-bit 宽向量化 Add / Concat / Nearest-Resize
 - **数据精度**：有符号 INT8 / INT16 激活与权重，44-bit 有符号累加器
 - **片上存储**：172 KB 片上 Scratchpad（`160 KB` 统一 `10x16 KB` `IFM/OFM/WGT` 三分区弹性共享池，支持按层动态调整权重与激活配比（`WGT` `16..128 KB`，默认 `32:48:80 KB`）+ `12 KB PARAM`，计算侧 512-bit 宽口，DMA 侧参数化 `32/64/128-bit` 端口）
 - **总线接口**：Wishbone-B4 32-bit CSR 从接口 + 编译期可配置 `32 / 64 / 128-bit` 读写解耦双通道 DMA 主接口（支持 `Wishbone-B4` 与 `AXI4 INCR` 突发）

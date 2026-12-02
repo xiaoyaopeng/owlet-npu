@@ -2,7 +2,7 @@
 
 本文档描述 **当前 `rtl/src/` 可综合硬件的实际模块结构、接口信号、状态机握手、硬件守卫与零黑盒综合指标**。进行 RTL 修改、编写底层固件驱动或评估 PPA 时，以本文档与 `npu-register-spec.md` 为准。
 
-代码基线：`MAC_LANES = 64`，`PPU_LANES = 8`，`SPAD_KB = 172`（`160 KB` 统一 `10x16 KB` `IFM/OFM/WGT` 三分区弹性共享池 + `12 KB PARAM`），`SRAM_B_WIDTH = 512`，`ACC_WIDTH = 44`，外部 DMA 主口编译期可配置 `DMA_BUS_WIDTH = 32 / 64 / 128` 与 `DMA_BUS_PROTO = 0 (Wishbone-B4) / 1 (AXI4)`（默认 `32-bit Wishbone-B4`）。
+代码基线：`MAC_LANES = 64`，`PPU_LANES = 16`（配 `racc_sh[0:63]` 影子累加器后台排空），`SPAD_KB = 172`（`160 KB` 统一 `10x16 KB` `IFM/OFM/WGT` 三分区弹性共享池 + `12 KB PARAM`），`SRAM_B_WIDTH = 512`，`ACC_WIDTH = 44`，外部 DMA 主口编译期可配置 `DMA_BUS_WIDTH = 32 / 64 / 128` 与 `DMA_BUS_PROTO = 0 (Wishbone-B4) / 1 (AXI4)`（默认 `32-bit Wishbone-B4`）。
 
 ---
 
@@ -18,8 +18,8 @@
 | `npu_ctrl.v` | `~2,840` | 层级主控制器：DMA 读写解耦调度、空间 tile 循环、WGT/PARAM 乒乓预取与 E1-E9 硬件守卫 |
 | `npu_dma.v` | `~520` | 参数化 `32/64/128-bit` 突发主控 DMA，支持任意 4B 对齐首尾掩码、1D 连续与 2D strided 搬运 |
 | `npu_wb_to_axi4.v` | `~240` | 可选可综合 AXI4 `INCR` 突发桥（16-beat 读写突发、4KB 边界裁剪、写响应 `BVALID` 严格保序） |
-| `npu_compute.v` | `~4,300` | 核心计算微定序器：64-bank 缓冲、64-lane K-major 行引擎、DW 折叠复用、Pool / Add / Resize / Concat |
-| `npu_ppu_bank.v` | `96` | 8-lane 后处理阵列封装（`PPU_LANES = 8`） |
+| `npu_compute.v` | `~4,600` | 核心计算微定序器：64-bank 缓冲、64-lane K-major 行引擎、64-lane DW 折叠复用与滑窗缓存、影子累加器后台排空、512b 宽向量 Pool / Add / Resize / Concat |
+| `npu_ppu_bank.v` | `96` | 16-lane 后处理阵列封装（`PPU_LANES = 16`） |
 | `npu_ppu.v` | `317` | 单通道 4 级后处理流水线（INT64 bias 对齐累加、15-bit 乘数 + 6-bit 算术右移舍入、零点与钳位） |
 | `npu_sram_wide.v` | `~105` | 混合位宽双端口同步 SRAM（Port A `32/64/128-bit` 字掩码 DMA 写，Port B 512-bit 计算读写） |
 | `npu_sram.v` | `~70` | 参数化 Port A `32/64/128-bit` 字掩码写 + Port B 32-bit 读双端口同步 SRAM |
@@ -37,7 +37,7 @@ npu_top
 ├── npu_ctrl                 (层级 DMA 与 Tiling 调度器)
 └── npu_compute              (统一算子计算引擎)
     └── npu_ppu_bank
-        └── npu_ppu x 8      (8-lane 分时复用后处理流水线)
+        └── npu_ppu x 16     (16-lane 分时复用后处理流水线)
 ```
 
 ---
@@ -53,7 +53,7 @@ module npu_top #(
     parameter PARAM_KB    = `PARAM_KB,       // 12
     parameter SRAM_B_W    = `SRAM_B_WIDTH,   // 512
     parameter MAC_LANES_P = `MAC_LANES,      // 64
-    parameter PPU_LANES_P = `PPU_LANES,      // 8
+    parameter PPU_LANES_P = `PPU_LANES,      // 16
     parameter DMA_DATA_W  = `DMA_BUS_WIDTH   // 32 (默认) / 64 / 128
 )
 ```

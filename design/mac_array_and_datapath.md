@@ -1,14 +1,14 @@
 # 64-Lane MAC 行引擎与数据通路详解
 
-本文档描述 **当前可综合 RTL（`rtl/src/`）实际如何从 512-bit SRAM 取数、如何在 64-lane 行引擎中完成稠密与深度卷积乘加、以及如何经 8-lane PPU 写回片上存储**。
+本文档描述 **当前可综合 RTL（`rtl/src/`）实际如何从 512-bit SRAM 取数、如何在 64-lane 行引擎中完成稠密与深度卷积乘加、以及如何经影子累加器与 16-lane PPU 后台异步写回片上存储**。
 
 对应源文件：
 
 | 模块 | 文件 | 职责 |
 |---|---|---|
 | 顶层与四库 SRAM 互联 | `rtl/src/npu_top.v` | 例化 `IFM / OFM / WGT / PARAM` 四块 512-bit 宽口 SRAM，管理双缓冲与跨层 bank 互换 |
-| 计算微定序器与行引擎 | `rtl/src/npu_compute.v` | 激活 gather、64-bank 单写口缓冲、64-lane MAC 行、DW 折叠复用、Pool / Add / Resize |
-| 后处理单元组 | `rtl/src/npu_ppu_bank.v` + `npu_ppu.v` | 8 条并行 4 级后处理流水线（`PPU_LANES = 8`），分 8 拍排空 64 路累加结果 |
+| 计算微定序器与行引擎 | `rtl/src/npu_compute.v` | 激活 gather、64-bank 单写口缓冲、64-lane MAC 行、DW 折叠复用与滑窗缓存、Pool / Add / Resize / Concat |
+| 后处理单元组 | `rtl/src/npu_ppu_bank.v` + `npu_ppu.v` | 16 条并行 4 级后处理流水线（`PPU_LANES = 16`），4 拍即可排空 64 路影子累加结果 |
 | 宽口双端口 SRAM | `rtl/src/npu_sram_wide.v` | A 口 32-bit（DMA 侧），B 口 512-bit 读 / 按字节掩码写（计算侧） |
 
 ---
@@ -96,35 +96,35 @@ SRAM 为同步读（发出读地址后下一拍锁存输出，计算侧按标准
 ### 3.2 循环层次
 
 ```
-tile_y -> tile_x -> oc_group (每组最多 64 通道) -> 像素微块 -> k = 0 .. K-1 -> 8-lane PPU 排空写回
+tile_y -> tile_x -> oc_group (每组最多 64 通道) -> 像素微块 -> k = 0 .. K-1 -> 快照至 racc_sh[0..63] 后台经 16-lane PPU 异步排空写回
 ```
 
 当 `out_c` 对应的总权重超出 `80 KiB` WGT SRAM 时，`npu_ctrl` 利用 `oc_group_done` / `wgt_reload_done` 握手按 `cfg_wgt_per_oc` 自动从主存重载下一组输出通道权重。
 
 ---
 
-## 4. Depthwise Conv2D 的折叠复用路径
+## 4. Depthwise Conv2D 的 64-Lane 折叠复用与滑窗路径
 
-Depthwise 卷积每个通道独立在 `kernel_h * kernel_w` 窗口上乘加，不再设置专用 `npu_dw_conv` 乘法器或触发器权重阵列，而是完全折叠到行引擎既有资源上：
+Depthwise 卷积每个通道独立在 `kernel_h * kernel_w` 窗口上乘加，不再设置专用 `npu_dw_conv` 乘法器或触发器权重阵列，而是完全折叠到 64-lane 行引擎既有资源上：
 
-1. **权重驻留复用 `wrow_b`**：当前 8 通道组的卷积核权重（最大支持 `256` 个核元素，覆盖 `7x7` 乃至更大核）直接加载进 `wrow_b[0..31][0..63]`。
-2. **乘加累加复用 `racc[0..7]`**：滑窗扫描每个核位置 `(fh, fw)` 时，同时取出当前 8 个通道的激活与 `wrow_b` 中对应的 8 个权重做乘加，累加在 `racc[0..7]` 中。
-3. **后处理直通 8-Lane PPU**：窗口结束后，`racc[0..7]` 恰好对应 `npu_ppu_bank` 的 8 条并行流水线，单拍送入 PPU 完成偏置、乘移重量化与写回。
+1. **权重 1-beat/cycle 流水加载入 `wrow_b`**：当前最多 64 通道组的卷积核权重经 `wst_f_*` 两级流水以每拍 1 拍 512-bit 速度载入 `wrow_b`。
+2. **64-Lane 乘加与多像素打包（`racc[0..63]`）**：当通道组 `<= 32` 时自动开启 2/4/8 像素空间打包（支持任意 `stride_w` 如 `stride=2`）；当 `3x3, stride=1, dilation=1` 单像素 64 通道时开启 `avec_b[0..63][0..15]` 四列环形滑窗缓存，横向每移一列复用前两列 6 个 tap、仅读新右列 3 个 tap（减少 `66.7%` IFM 读请求），其余核尺寸走跨像素不断流连续 Gather 预取。
+3. **影子累加器 + 16-Lane PPU 后台写回**：窗口末拍将 `racc[0..63]` 原子快照至 `racc_sh[0..63]`，后台 4 拍送入 16-lane PPU 并在 OFM 512-bit 端口单拍（INT8）或双拍（INT16 128B）宽写，前台零气泡进入下一像素窗口。
 4. **全局 DW 流式切片**：当 `kernel_h == in_h` 且 `kernel_w == in_w`（输出 `1x1xC`）且整张输入特征图大于 IFM SRAM 时，`npu_ctrl` 自动按 16 通道切片流式加载激活与权重，输出暂存在 OFM 高地址区 `DW_STREAM_OUT_BASE`，无需片上容纳整张特征图。
 
 ---
 
-## 5. 8-Lane 分时复用 PPU 与算子协同
+## 5. 16-Lane 分时复用 PPU、影子累加器与宽向量算子协同
 
-### 5.1 为什么 PPU 采用 8-Lane 而非 64-Lane
+### 5.1 为什么采用 16-Lane PPU + `racc_sh[0..63]` 影子累加器
 
-64-lane 行引擎在 `K` 维归约期间需要连续累加数十至数千拍才产出一组 64 个输出累加值（例如 `3x3x64` 卷积需 `K = 576` 拍）。因此写回带宽需求远低于乘加带宽：
-- 例化 8 条 4 级流水 `npu_ppu`（`PPU_LANES = 8`），仅需 **8 拍** 即可排空 `racc[0..63]`，占典型卷积块周期不到 `2%`；
-- 直接省去 `56` 条 60-bit 乘法-移位-钳位流水线，显著压缩组合逻辑与寄存器面积。
+64-lane 行引擎在浅层 `1x1` 卷积（如 `IC=16` 或 `IC=24`）或 64-lane `3x3` DW（仅 3~9 拍）中每隔几拍就会产出一组 64 个输出累加值：
+- 例化 16 条 4 级流水 `npu_ppu`（`PPU_LANES = 16`）并增设一组 64x44-bit 影子累加寄存器 `racc_sh[0..63]`，K 循环末拍原子快照后，后台仅需 **4 拍推数 + 4 拍管线 + 1 拍 512-bit 宽写（共 9 拍）** 即可完成排空，前台 `S_ROW_MAC` 立即进入下一像素计算，彻底隐藏后处理延迟；
+- 相比盲目铺满 64 路 PPU，省去 `48` 条 60-bit 乘法-移位-钳位流水线，单路 `npu_ppu` 仅约 `133` cells，8->16 路增量不足全芯片面积的 `1.9%`。
 
-### 5.2 Elementwise Add 与 Pooling 精简通路
+### 5.2 512-bit 宽向量 Add / Concat / Nearest-Resize 与 Pooling 通路
 
-- **8-Lane 流水 Add**：双分支残差相加每拍处理 8 个通道（共 16 个缩放乘法器），直接与 8-lane PPU 截断写回流水重叠，无需单独的 `add_vec_out` 整行暂存寄存器。
+- **16-Lane 流水 Add / Concat / Nearest-Resize**：双分支残差 Add、4B 对齐多分支 Concat 以及最近邻上采样 Nearest-Resize 均按 64B 块从 512-bit SRAM 宽读，每拍并行喂入 16 个通道至 PPU 并在末拍重叠预取下一 64B 块，最终以 512-bit 字节掩码单拍宽写回 OFM。
 - **Pooling + 40 拍串行倒数器**：AvgPool 在进入空间循环前，用 40 拍恢复余数状态机算出 `round(2^16 / pool_area)`（17-bit 定点倒数），窗口求和后做单次乘法右移即可得到均值，整芯片无任何组合除法器。
 
 ---

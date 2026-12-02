@@ -9,7 +9,7 @@ Hardware architecture, datapath, binary format, and CSR specifications for the O
 | Document | Description |
 |----------|-------------|
 | [open_npu_overview.md](open_npu_overview.md) | Whole-chip map — ONNX -> CSIM -> SoC RTL, tiling, fusion, and public model matrix (`model_c`, `model_e`, `model_s`) |
-| [rtl_design_overview.md](rtl_design_overview.md) | Signal-level RTL implementation guide (`npu_top`, 64-lane Row, 8-lane PPU, 4-bank 512-bit SRAM) |
+| [rtl_design_overview.md](rtl_design_overview.md) | Signal-level RTL implementation guide (`npu_top`, 64-lane Row, 16-lane PPU + shadow accumulators, 512-bit SRAM) |
 | [mac_array_and_datapath.md](mac_array_and_datapath.md) | 64-lane K-major Row Engine, `wrow/abuf/avec` banking, DW folding, and activation feed datapath |
 | [interface-spec.md](interface-spec.md) | Offline `NPU1` binary format and descriptor layout specification |
 | [npu-register-spec.md](npu-register-spec.md) | Complete CSR register map (`0x000-0x4FF`), bit fields, performance counters, and programming examples |
@@ -17,8 +17,8 @@ Hardware architecture, datapath, binary format, and CSR specifications for the O
 
 ## Key Hardware Specifications
 
-- **Compute Core**: Unified 64-lane K-major MAC Row Engine (`64 MACs/cycle`), executing Conv2D, FC, and Depthwise Conv2D (reusing `wrow` and `racc`)
-- **Post-Processing**: 8-lane time-multiplexed PPU (`PPU_LANES=8`, 4-stage pipeline, INT64 bias + per-channel multiply-shift-clamp) + 8-lane pipelined Elementwise Add
+- **Compute Core**: Unified 64-lane K-major MAC Row Engine (`64 MACs/cycle`), executing Conv2D, FC, and 64-lane Depthwise Conv2D (multi-pixel packing + 3x3 column-sliding window reuse)
+- **Post-Processing**: 16-lane time-multiplexed PPU (`PPU_LANES=16`, 4-stage pipeline, INT64 bias + per-channel multiply-shift-clamp) with `racc_sh[0:63]` background shadow drain + 512-bit vectorized Add / Concat / Nearest-Resize
 - **Precision**: Signed INT8 and INT16 activations/weights with 44-bit signed accumulators
 - **Scratchpad SRAM**: 172 KB on-chip scratchpad (`160 KB` unified `10x16 KB` `IFM/OFM/WGT` 3-partition elastic pool dynamically configurable per layer (`WGT` `16..128 KB`, default `32:48:80 KB`) + `12 KB PARAM`, 512-bit compute ports, parameterized `32/64/128-bit` DMA ports)
 - **Bus Interface**: Wishbone-B4 32-bit CSR slave + compile-time configurable `32 / 64 / 128-bit` decoupled dual-channel DMA master (`Wishbone-B4` or `AXI4 INCR` burst)

@@ -206,7 +206,7 @@ acc(44-bit) -> + bias_q[ch] -> * M[ch] + (1 << (S[ch]-1)) -> >>> S[ch] -> + zp[c
 |------|------|----------|
 | `0x1A0` | `PERF_ST_MAC` | Row / DW 乘加发射状态周期数 |
 | `0x1A4` | `PERF_ST_WAIT` | 等待激活 gather / 权重 / 双缓冲握手总周期数 |
-| `0x1A8` | `PERF_ST_WB` | 8-lane PPU 排空与 OFM 写回周期数 |
+| `0x1A8` | `PERF_ST_WB` | 16-lane PPU 前台排空与 OFM 写回周期数 |
 | `0x1AC` | `PERF_ST_POOL` | Pooling 通路周期数 |
 | `0x1B0` | `PERF_ST_ADD` | Elementwise Add 通路周期数 |
 | `0x1B4` | `PERF_ST_RSZ` | Resize 通路周期数 |
