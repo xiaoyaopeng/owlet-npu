@@ -68,7 +68,8 @@ void npu_pooling(const layer_config_t *cfg,
 
     const int pad_t = cfg->pad_top;
     const int pad_l = cfg->pad_left;
-    const int is_avg = (cfg->pool_mode == 1);
+    const int is_sum   = (cfg->pool_mode != 0); /* 1=AvgPool, 2=SumPool (1/N folded into PPU M,S) */
+    const int need_div = (cfg->pool_mode == 1);
 
     for (int oh = 0; oh < out_h; oh++) {
         for (int ow = 0; ow < out_w; ow++) {
@@ -76,7 +77,7 @@ void npu_pooling(const layer_config_t *cfg,
                 int64_t result;
                 int count = 0;
 
-                if (is_avg) {
+                if (is_sum) {
                     result = 0;
                 } else {
                     result = INT64_MIN;
@@ -97,7 +98,7 @@ void npu_pooling(const layer_config_t *cfg,
                             val = (int64_t)tensor_get_i8(input, ih, iw, c);
                         }
 
-                        if (is_avg) {
+                        if (is_sum) {
                             result += val;
                             count++;
                         } else {
@@ -108,8 +109,8 @@ void npu_pooling(const layer_config_t *cfg,
                     }
                 }
 
-                /* For AvgPool: reciprocal LUT (matches RTL npu_compute.v S_POOL_DIV) */
-                if (is_avg && count > 0) {
+                /* For AvgPool (mode==1): Q32 reciprocal (matches RTL npu_compute.v S_POOL_DIV) */
+                if (need_div && count > 0) {
                     int32_t half_count = count >> 1;
                     int64_t rounded;
                     if (result >= 0)
@@ -118,11 +119,17 @@ void npu_pooling(const layer_config_t *cfg,
                         rounded = (int64_t)result - half_count;
                     if (count == 1) {
                         result = rounded;
+                    } else if (count == 2 || count == 4 || count == 8 ||
+                               count == 16 || count == 32 || count == 64) {
+                        int sh = (count == 2) ? 1 : (count == 4) ? 2 : (count == 8) ? 3
+                               : (count == 16) ? 4 : (count == 32) ? 5 : 6;
+                        result = (int32_t)(rounded >> sh);
                     } else {
                         int32_t recip = (count < pool_recip_size && pool_recip[count] != 0)
-                                        ? pool_recip[count] : 0x01000000;
+                                        ? pool_recip[count]
+                                        : (int32_t)(((1ULL << 32) + (uint64_t)(count >> 1)) / (uint64_t)count);
                         int64_t prod = rounded * (int64_t)recip;
-                        result = (int32_t)(prod >> (count == 2 ? 31 : 32));
+                        result = (int32_t)(prod >> 32);
                     }
                 }
 
