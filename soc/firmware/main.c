@@ -66,6 +66,37 @@
 #define REG_TILE_CFG        0x070
 #define REG_TILE_COUNT      0x074
 #define REG_SRAM_BASE       0x078
+#define REG_KERNEL_EFF      0x07C
+#define REG_KERNEL_VOL      0x080
+#define REG_K_DEPTH         0x084
+#define REG_IN_HW_ELEMS     0x088
+#define REG_IN_TOTAL_WORDS  0x08C
+#define REG_TILE_TAIL_HW    0x090
+#define REG_TILE_VOL_00     0x094
+#define REG_TILE_VOL_01     0x098
+#define REG_TILE_VOL_10     0x09C
+#define REG_TILE_VOL_11     0x0A0
+#define REG_CTRL_LOAD_CFG   0x0A4
+#define REG_CTRL_2D_XFER_0  0x0A8
+#define REG_CTRL_2D_XFER_1  0x0AC
+#define REG_CTRL_IN_STRIDE_B  0x0B0
+#define REG_CTRL_OUT_STRIDE_B 0x0B4
+#define REG_CTRL_IN_FIRST_Y 0x0B8
+#define REG_CTRL_IN_STEP_Y  0x0BC
+#define REG_CTRL_IN_FIRST_X 0x0C0
+#define REG_CTRL_IN_STEP_X  0x0C4
+#define REG_CTRL_OUT_STEP_Y 0x0C8
+#define REG_CTRL_OUT_STEP_X 0x0CC
+#define REG_CTRL_OUT_ROW_W  0x0D0
+#define REG_CTRL_OUT_XFER_0 0x0D4
+#define REG_CTRL_OUT_XFER_1 0x0D8
+#define REG_POOL_RECIP      0x0E4
+#define REG_RSZ_SCALE_H_LO  0x0E8
+#define REG_RSZ_SCALE_H_HI  0x0EC
+#define REG_RSZ_SCALE_W_LO  0x0F0
+#define REG_RSZ_SCALE_W_HI  0x0F4
+#define REG_RSZ_TSTEP_H_LO  0x0F8
+#define REG_RSZ_TSTEP_H_HI  0x0FC
 #define REG_DMA_IN_ADDR     0x100
 #define REG_DMA_OUT_ADDR    0x104
 #define REG_DMA_WGT_ADDR    0x108
@@ -79,6 +110,7 @@
 #define REG_DMA_OUT_SIZE    0x130
 #define REG_DMA_TILE_IN_SIZE 0x134
 #define REG_DMA_TILE_OUT_SIZE 0x138
+#define REG_DMA_TILE_IN_HW  0x13C
 #define REG_DMA_STORE_MODE  0x140
 #define REG_DMA_ROW_CFG     0x144
 #define REG_DMA_WGT_PER_OC  0x148
@@ -89,6 +121,16 @@
 #define REG_NEXT_PARAM_STATUS 0x15C
 #define REG_SUPER_CTRL      0x160
 #define REG_SUPER_STATUS    0x164
+#define REG_RSZ_TSTEP_W_LO  0x168
+#define REG_RSZ_TSTEP_W_HI  0x16C
+#define REG_RSZ_CSTEP_H_LO  0x170
+#define REG_RSZ_CSTEP_H_HI  0x174
+#define REG_RSZ_CSTEP_W_LO  0x178
+#define REG_RSZ_CSTEP_W_HI  0x17C
+#define REG_SUPER_IN_XFER_0 0x1D4
+#define REG_SUPER_IN_XFER_1 0x1D8
+#define REG_SUPER_IN_ROW_W  0x1DC
+#define REG_SUPER_IN_COL_W  0x1E0
 #define REG_SUPER_DESC_BASE 0x400
 #define REG_POST_CTRL       0x180
 #define REG_POST_PARAM_CNT  0x188
@@ -597,6 +639,214 @@ static void npu_program_layer(const uint32_t *e,
     NPU_REG(REG_POST_CTRL)      = e[13];
     NPU_REG(REG_POST_PARAM_CNT) = e[14];
     NPU_REG(REG_POST_CLAMP)     = e[27];  /* clamp_max in [15:0] */
+
+    /* Offline precomputed geometry / 2D DMA step / Resize Q40 / AvgPool CSRs */
+    {
+        uint32_t eb = (data_type & 1u) ? 2u : 1u;
+        uint32_t in_h = e[6] >> 16, in_w = e[6] & 0xFFFFu, in_c = e[7];
+        uint32_t out_h = e[8] >> 16, out_w = e[8] & 0xFFFFu, out_c = e[9];
+        uint32_t kh = e[10] & 0xFFu, kw = (e[10] >> 8) & 0xFFu;
+        uint32_t dh = (e[10] >> 16) & 0xFFu, dw = (e[10] >> 24) & 0xFFu;
+        uint32_t sh = e[11] & 0xFFu, sw = (e[11] >> 8) & 0xFFu;
+        uint32_t pt = e[12] & 0xFFu, pl = (e[12] >> 8) & 0xFFu;
+        uint32_t th = e[19] & 0xFFFFu, tw = e[19] >> 16;
+        uint32_t nh = e[20] & 0xFFFFu, nw = e[20] >> 16;
+        uint32_t kh_eff, kw_eff, ntap, t_sh, t_sw;
+        if (!dh) dh = 1u;
+        if (!dw) dw = 1u;
+        if (op_type == 3u) {
+            uint32_t gp = (cfg_aux >> 20) & 1u;
+            uint32_t ph = gp ? in_h : ((cfg_aux >> 4) & 0xFu);
+            uint32_t pw = gp ? in_w : ((cfg_aux >> 8) & 0xFu);
+            t_sh = gp ? in_h : ((cfg_aux >> 12) & 0xFu);
+            t_sw = gp ? in_w : ((cfg_aux >> 16) & 0xFu);
+            kh_eff = ph; kw_eff = pw; ntap = ph * pw;
+        } else {
+            kh_eff = kh ? ((kh - 1u) * dh + 1u) : 0u;
+            kw_eff = kw ? ((kw - 1u) * dw + 1u) : 0u;
+            ntap = kh * kw;
+            t_sh = sh; t_sw = sw;
+        }
+        uint32_t in_hw = in_h * in_w;
+        uint32_t in_str = in_w * in_c * eb;
+        uint32_t out_str = out_w * out_c * eb;
+        uint32_t eff_th = th ? th : out_h, eff_tw = th ? tw : out_w;
+        uint32_t eff_nh = (th && nh) ? nh : 1u, eff_nw = (th && nw) ? nw : 1u;
+        uint32_t last_th = th ? (out_h - (eff_nh - 1u) * th) : out_h;
+        uint32_t last_tw = th ? (out_w - (eff_nw - 1u) * tw) : out_w;
+        if (last_th == 0u || last_th > eff_th) last_th = eff_th;
+        if (last_tw == 0u || last_tw > eff_tw) last_tw = eff_tw;
+        uint32_t vol_ch = (op_type == 4u) ? out_c : ((op_type == 7u) ? in_c : 1u);
+        uint32_t tile_in_h, tile_in_w;
+        if (th == 0u) {
+            tile_in_h = in_h; tile_in_w = in_w;
+        } else if (op_type == 4u || op_type == 7u) {
+            tile_in_h = th; tile_in_w = tw;
+        } else if (op_type == 5u) {
+            uint32_t rsh = (cfg_aux >> 8) & 0xFFu, rsw = (cfg_aux >> 16) & 0xFFu;
+            if (!rsh) rsh = 1u;
+            if (!rsw) rsw = 1u;
+            if (in_h && out_h > in_h * rsh) rsh = (out_h + in_h - 1u) / in_h;
+            if (in_w && out_w > in_w * rsw) rsw = (out_w + in_w - 1u) / in_w;
+            uint32_t halo = (cfg_aux & 0xFFu) ? 2u : 1u;
+            tile_in_h = (th + rsh - 1u) / rsh + halo;
+            tile_in_w = (tw + rsw - 1u) / rsw + halo;
+        } else {
+            tile_in_h = (th - 1u) * t_sh + kh_eff;
+            tile_in_w = (tw - 1u) * t_sw + kw_eff;
+        }
+        uint32_t is_ac = (op_type == 4u || op_type == 7u) ? 1u : 0u;
+        uint32_t pl_eff = is_ac ? 0u : pl, pt_eff = is_ac ? 0u : pt;
+        uint32_t pad_left_w = (pl_eff * in_c * eb) >> 2;
+        uint32_t load_row_w = (tile_in_w * in_c * eb) >> 2;
+        uint32_t pad_top_sw = pt_eff * load_row_w;
+        uint32_t xfer_0 = 0u, xfer_1 = 0u;
+        if (op_type == 5u) {
+            uint32_t cih = (in_h < tile_in_h) ? in_h : tile_in_h;
+            xfer_0 = (cih * load_row_w) & 0xFFFFu;
+        } else {
+            uint32_t r0 = (tile_in_h > pt_eff) ? (tile_in_h - pt_eff) : 0u;
+            uint32_t c0 = (load_row_w > pad_left_w) ? (load_row_w - pad_left_w) : 0u;
+            xfer_0 = (((r0 * load_row_w) & 0xFFFFu) << 16) | ((r0 * c0) & 0xFFFFu);
+            xfer_1 = (((tile_in_h * load_row_w) & 0xFFFFu) << 16) | ((tile_in_h * c0) & 0xFFFFu);
+        }
+        uint32_t sh2d = is_ac ? 1u : t_sh, sw2d = is_ac ? 1u : t_sw;
+        uint32_t fy_r = (th * sh2d > pt_eff) ? (th * sh2d - pt_eff) : 0u;
+        uint32_t fx_c = (tw * sw2d > pl_eff) ? (tw * sw2d - pl_eff) : 0u;
+        uint32_t pad_orw = (eff_tw * out_c * eb) >> 2;
+        uint32_t lst_orw = (last_tw * out_c * eb) >> 2;
+
+        NPU_REG(REG_KERNEL_EFF)      = ((kw_eff & 0xFFFFu) << 16) | (kh_eff & 0xFFFFu);
+        NPU_REG(REG_KERNEL_VOL)      = ((pad_left_w & 0xFFFFu) << 16) | (ntap & 0xFFFFu);
+        NPU_REG(REG_K_DEPTH)         = ntap * in_c;
+        NPU_REG(REG_IN_HW_ELEMS)     = in_hw;
+        NPU_REG(REG_IN_TOTAL_WORDS)  = (in_hw * in_c * eb) >> 2;
+        NPU_REG(REG_TILE_TAIL_HW)    = ((last_tw & 0xFFFFu) << 16) | (last_th & 0xFFFFu);
+        NPU_REG(REG_TILE_VOL_00)     = eff_th * eff_tw * vol_ch;
+        NPU_REG(REG_TILE_VOL_01)     = eff_th * last_tw * vol_ch;
+        NPU_REG(REG_TILE_VOL_10)     = last_th * eff_tw * vol_ch;
+        NPU_REG(REG_TILE_VOL_11)     = last_th * last_tw * vol_ch;
+        NPU_REG(REG_DMA_TILE_IN_HW)  = ((tile_in_h & 0xFFFFu) << 16) | (tile_in_w & 0xFFFFu);
+        NPU_REG(REG_CTRL_LOAD_CFG)   = ((pad_top_sw & 0xFFFFu) << 16) | (load_row_w & 0xFFFFu);
+        NPU_REG(REG_CTRL_2D_XFER_0)  = xfer_0;
+        NPU_REG(REG_CTRL_2D_XFER_1)  = xfer_1;
+        NPU_REG(REG_CTRL_IN_STRIDE_B)  = in_str;
+        NPU_REG(REG_CTRL_OUT_STRIDE_B) = out_str;
+        NPU_REG(REG_CTRL_IN_FIRST_Y) = th ? (fy_r * in_str) : 0u;
+        NPU_REG(REG_CTRL_IN_STEP_Y)  = th ? ((th * sh2d) * in_str) : 0u;
+        NPU_REG(REG_CTRL_IN_FIRST_X) = th ? (fx_c * in_c * eb) : 0u;
+        NPU_REG(REG_CTRL_IN_STEP_X)  = th ? ((tw * sw2d) * in_c * eb) : 0u;
+        NPU_REG(REG_CTRL_OUT_STEP_Y) = th ? (th * out_str) : 0u;
+        NPU_REG(REG_CTRL_OUT_STEP_X) = th ? (tw * out_c * eb) : 0u;
+        NPU_REG(REG_CTRL_OUT_ROW_W)  = ((lst_orw & 0xFFFFu) << 16) | (pad_orw & 0xFFFFu);
+        NPU_REG(REG_CTRL_OUT_XFER_0) = (((eff_th * lst_orw) & 0xFFFFu) << 16) | ((eff_th * pad_orw) & 0xFFFFu);
+        NPU_REG(REG_CTRL_OUT_XFER_1) = (((last_th * lst_orw) & 0xFFFFu) << 16) | ((last_th * pad_orw) & 0xFFFFu);
+
+        if (op_type == 3u && ntap > 0u) {
+            uint32_t rcp = 0u;
+            switch (ntap) {
+                case 1u: case 2u: case 4u: rcp = 0x40000000u; break;
+                case 3u:  rcp = 0x55555556u; break;
+                case 5u:  rcp = 0x33333333u; break;
+                case 6u:  rcp = 0x2AAAAAABu; break;
+                case 7u:  rcp = 0x24924925u; break;
+                case 8u:  rcp = 0x20000000u; break;
+                case 9u:  rcp = 0x1C71C71Cu; break;
+                case 10u: rcp = 0x1999999Au; break;
+                case 11u: rcp = 0x1745D174u; break;
+                case 12u: rcp = 0x15555555u; break;
+                case 13u: rcp = 0x13B13B14u; break;
+                case 14u: rcp = 0x12492492u; break;
+                case 15u: rcp = 0x11111111u; break;
+                case 16u: rcp = 0x10000000u; break;
+                case 25u: rcp = 0x0A3D70A4u; break;
+                case 36u: rcp = 0x071C71C7u; break;
+                case 49u: rcp = 0x05405405u; break;
+                case 64u: rcp = 0x04000000u; break;
+                default: {
+                    uint32_t rem = 1u;
+                    for (int b = 0; b < 32; b++) {
+                        uint32_t rn = rem << 1;
+                        uint32_t ge = (rn >= ntap) ? 1u : 0u;
+                        rem = ge ? (rn - ntap) : rn;
+                        rcp = (rcp << 1) | ge;
+                    }
+                    break;
+                }
+            }
+            NPU_REG(REG_POOL_RECIP) = rcp;
+        }
+        if (op_type == 5u) {
+            uint32_t rmode = cfg_aux & 0xFFu;
+            uint32_t dh_div = rmode ? (out_h > 1u ? out_h - 1u : 0u) : out_h;
+            uint32_t dw_div = rmode ? (out_w > 1u ? out_w - 1u : 0u) : out_w;
+            uint64_t rcp_h = 0ULL, rcp_w = 0ULL, c_rcp_h = 0ULL, c_rcp_w = 0ULL;
+            if (dh_div) {
+                uint32_t rem = 0u; uint64_t q = 0ULL;
+                for (int b = 0; b < 40; b++) {
+                    uint32_t rn = (rem << 1) | 1u;
+                    uint32_t ge = (rn >= dh_div) ? 1u : 0u;
+                    rem = ge ? (rn - dh_div) : rn;
+                    q = (q << 1) | (uint64_t)ge;
+                }
+                rcp_h = q + 1ULL;
+            }
+            if (dw_div) {
+                uint32_t rem = 0u; uint64_t q = 0ULL;
+                for (int b = 0; b < 40; b++) {
+                    uint32_t rn = (rem << 1) | 1u;
+                    uint32_t ge = (rn >= dw_div) ? 1u : 0u;
+                    rem = ge ? (rn - dw_div) : rn;
+                    q = (q << 1) | (uint64_t)ge;
+                }
+                rcp_w = q + 1ULL;
+            }
+            if (out_h) {
+                if (!rmode) c_rcp_h = rcp_h;
+                else {
+                    uint32_t rem = 0u; uint64_t q = 0ULL;
+                    for (int b = 0; b < 40; b++) {
+                        uint32_t rn = (rem << 1) | 1u;
+                        uint32_t ge = (rn >= out_h) ? 1u : 0u;
+                        rem = ge ? (rn - out_h) : rn;
+                        q = (q << 1) | (uint64_t)ge;
+                    }
+                    c_rcp_h = q + 1ULL;
+                }
+            }
+            if (out_w) {
+                if (!rmode) c_rcp_w = rcp_w;
+                else {
+                    uint32_t rem = 0u; uint64_t q = 0ULL;
+                    for (int b = 0; b < 40; b++) {
+                        uint32_t rn = (rem << 1) | 1u;
+                        uint32_t ge = (rn >= out_w) ? 1u : 0u;
+                        rem = ge ? (rn - out_w) : rn;
+                        q = (q << 1) | (uint64_t)ge;
+                    }
+                    c_rcp_w = q + 1ULL;
+                }
+            }
+            uint64_t sc_h = rmode ? ((uint64_t)((in_h - 1u) << 8) * rcp_h) : ((uint64_t)in_h * rcp_h);
+            uint64_t sc_w = rmode ? ((uint64_t)((in_w - 1u) << 8) * rcp_w) : ((uint64_t)in_w * rcp_w);
+            uint64_t ts_h = (uint64_t)th * sc_h;
+            uint64_t ts_w = (uint64_t)tw * sc_w;
+            uint64_t cs_h = (uint64_t)(th * in_h) * c_rcp_h;
+            uint64_t cs_w = (uint64_t)(tw * in_w) * c_rcp_w;
+            NPU_REG(REG_RSZ_SCALE_H_LO) = (uint32_t)sc_h;
+            NPU_REG(REG_RSZ_SCALE_H_HI) = (uint32_t)(sc_h >> 32);
+            NPU_REG(REG_RSZ_SCALE_W_LO) = (uint32_t)sc_w;
+            NPU_REG(REG_RSZ_SCALE_W_HI) = (uint32_t)(sc_w >> 32);
+            NPU_REG(REG_RSZ_TSTEP_H_LO) = (uint32_t)ts_h;
+            NPU_REG(REG_RSZ_TSTEP_H_HI) = (uint32_t)(ts_h >> 32);
+            NPU_REG(REG_RSZ_TSTEP_W_LO) = (uint32_t)ts_w;
+            NPU_REG(REG_RSZ_TSTEP_W_HI) = (uint32_t)(ts_w >> 32);
+            NPU_REG(REG_RSZ_CSTEP_H_LO) = (uint32_t)cs_h;
+            NPU_REG(REG_RSZ_CSTEP_H_HI) = (uint32_t)(cs_h >> 32);
+            NPU_REG(REG_RSZ_CSTEP_W_LO) = (uint32_t)cs_w;
+            NPU_REG(REG_RSZ_CSTEP_W_HI) = (uint32_t)(cs_w >> 32);
+        }
+    }
 }
 
 static uint32_t layer_param_words(const uint32_t *e) {
@@ -695,6 +945,41 @@ static int run_super_block(const uint32_t *a, const uint32_t *dw,
 
     NPU_REG(REG_CTRL) = CTRL_SOFT_RST;
     for (volatile int d = 0; d < 100; d++) {}
+
+    /* Offline super-block tile geometry, halo word counts, and 2D byte steps */
+    {
+        uint32_t last_th = h - (tiles_h - 1u) * tile_h;
+        uint32_t last_tw = w - (tiles_w - 1u) * tile_w;
+        if (last_th == 0u || last_th > tile_h) last_th = tile_h;
+        if (last_tw == 0u || last_tw > tile_w) last_tw = tile_w;
+        uint32_t in_str = w * in_c;
+        uint32_t out_str = w * out_c;
+        uint32_t ch_w = in_c >> 2;
+        uint32_t pad_orw = (tile_w * out_c) >> 2;
+        uint32_t lst_orw = (last_tw * out_c) >> 2;
+
+        NPU_REG(REG_IN_HW_ELEMS)       = h * w;
+        NPU_REG(REG_TILE_TAIL_HW)      = ((last_tw & 0xFFFFu) << 16) | (last_th & 0xFFFFu);
+        NPU_REG(REG_TILE_VOL_00)       = tile_h * tile_w;
+        NPU_REG(REG_TILE_VOL_01)       = tile_h * last_tw;
+        NPU_REG(REG_TILE_VOL_10)       = last_th * tile_w;
+        NPU_REG(REG_TILE_VOL_11)       = last_th * last_tw;
+        NPU_REG(REG_CTRL_IN_STRIDE_B)  = in_str;
+        NPU_REG(REG_CTRL_OUT_STRIDE_B) = out_str;
+        NPU_REG(REG_CTRL_IN_FIRST_Y)   = (tile_h - 1u) * in_str;
+        NPU_REG(REG_CTRL_IN_STEP_Y)    = tile_h * in_str;
+        NPU_REG(REG_CTRL_IN_FIRST_X)   = (tile_w - 1u) * in_c;
+        NPU_REG(REG_CTRL_IN_STEP_X)    = tile_w * in_c;
+        NPU_REG(REG_CTRL_OUT_STEP_Y)   = tile_h * out_str;
+        NPU_REG(REG_CTRL_OUT_STEP_X)   = tile_w * out_c;
+        NPU_REG(REG_CTRL_OUT_ROW_W)    = ((lst_orw & 0xFFFFu) << 16) | (pad_orw & 0xFFFFu);
+        NPU_REG(REG_CTRL_OUT_XFER_0)   = (((tile_h * lst_orw) & 0xFFFFu) << 16) | ((tile_h * pad_orw) & 0xFFFFu);
+        NPU_REG(REG_CTRL_OUT_XFER_1)   = (((last_th * lst_orw) & 0xFFFFu) << 16) | ((last_th * pad_orw) & 0xFFFFu);
+        NPU_REG(REG_SUPER_IN_XFER_0)   = (((tile_h * last_tw * ch_w) & 0xFFFFu) << 16) | ((tile_h * tile_w * ch_w) & 0xFFFFu);
+        NPU_REG(REG_SUPER_IN_XFER_1)   = (((last_th * last_tw * ch_w) & 0xFFFFu) << 16) | ((last_th * tile_w * ch_w) & 0xFFFFu);
+        NPU_REG(REG_SUPER_IN_ROW_W)    = (((last_tw * ch_w) & 0xFFFFu) << 16) | ((tile_w * ch_w) & 0xFFFFu);
+        NPU_REG(REG_SUPER_IN_COL_W)    = (((last_th * ch_w) & 0xFFFFu) << 16) | ((tile_h * ch_w) & 0xFFFFu);
+    }
 
     /* Word-addressed, naturally aligned, non-overlapping resident regions. */
     wgt0 = 0;
