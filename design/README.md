@@ -31,7 +31,7 @@ Hardware architecture, datapath, binary format, and CSR specifications for the O
 | 0 | Conv2D | 64-lane K-major Row Engine (arbitrary kernel, stride, dilation, padding) | Verified |
 | 1 | DWConv | Folded onto `wrow_b[0..31]` + `racc[0..7]` (8 channels/group, global-DW streaming) | Verified |
 | 2 | FC | 64-lane K-major Row Engine (1x1 spatial reuse) | Verified |
-| 3 | Pooling | Streaming Pooling FSM (Max / Avg / Global with 40-cycle restoring-division reciprocal) | Verified |
+| 3 | Pooling | Streaming Pooling FSM (Max / Avg / SumPool with offline reciprocal folding, zero dividers) | Verified |
 | 4 | Eltwise Add | 8-lane pipelined dual-rescale Add + PPU clamp | Verified |
 | 5 | Resize | Streaming Resize FSM (nearest / bilinear) | Verified |
 | 6 | Reserved | Retired (`OP_DECONV` disabled; rejected by hardware guard) | — |

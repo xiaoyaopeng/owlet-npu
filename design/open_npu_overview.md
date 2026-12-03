@@ -125,11 +125,11 @@ NPU 计算核 (rtl/src/npu_compute.v)
 - **单写口 64-Bank 片内缓冲**：权重行缓冲 `wrow_b[0..31][0..63]`、激活 gather 缓冲 `abuf_b[0..31][0..63]` 与激活向量缓冲 `avec_b[0..31][0..63]` 按 64 个单写口 bank 组织（总计 `102,400` bit），综合工具直接推断为紧凑的 `$mem_v2` 存储块，彻底消除多写口多路选择器爆炸。
 - **Conv2D / FC 执行**：每拍从 512-bit 权重口读入当前 K 下标的 64 路权重，与广播激活相乘并累加至 64 个 44-bit 寄存器 `racc[0..63]`（峰值 `64 MACs/cycle`）。当单组输出通道数 `G < 64`（如 `16` 或 `32`）时，自动将 `P = 64 / G` 个相邻输出像素拼入同一拍并行乘加。
 - **Depthwise Conv2D 折叠复用**：DW 卷积按每组 8 通道执行，权重直接缓存在 `wrow_b[0..31][0..63]`（支持最大 `256` 个卷积核 tap），通道独立乘加复用 `racc[0..7]`。整图覆盖的全局 DW（输出 `1x1xC`）仍支持按 16 通道组流式切片，无需整张特征图同时驻留片上。
-- **零组合除法器**：AvgPool 的窗口面积倒数由一个 **40 拍 17-bit 串行恢复余数倒数单元** 在层启动阶段一次性算出，全芯片 `$div = 0`、`$mod = 0`。
+- **全芯片零除法器**：Resize Q40 比例因子与 AvgPool 倒数均由工具链/驱动离线预计算（常规 `AvgPool` 直接折叠为 `SumPool + PPU`），全芯片 `$div = 0`、`$mod = 0`、串行除法器 `0` 套。
 
-### 3.3 8-Lane 分时复用后处理单元（`npu_ppu_bank.v` + `npu_ppu.v`）
+### 3.3 16-Lane 分时复用后处理单元（`npu_ppu_bank.v` + `npu_ppu.v`）
 
-64 个累加器结果无需 64 条并行 PPU 同时排空：写回阶段按每拍 8 个通道送入 8 条 4 级流水 `npu_ppu`，8 拍完成 64 路输出并与 512-bit OFM 写出带宽精确匹配。单条 PPU 流水执行：
+64 个累加器结果在 K 循环末拍快照至影子累加器 `racc_sh[0..63]`，后台按每拍 16 个通道送入 16 条 4 级流水 `npu_ppu` 排空并 512-bit 宽写回 OFM。单条 PPU 流水执行：
 
 ```
 acc (44-bit) -> + bias_q (截断对齐) -> * M[ch] + round -> >>> S[ch] -> + zp[ch] -> clamp -> ReLU / ReLU6 -> INT8/INT16
@@ -158,7 +158,7 @@ Elementwise Add 同样采用 **每拍 8 路（16 个乘法器）** 与 PPU 流�
 | `0` | `CONV2D` | 64-lane Row + 影子累加器 + 16-lane PPU | 支持任意卷积核、步长、空洞率（dilation）与四边非对称 padding |
 | `1` | `DW_CONV` | `wrow` + `racc[0..63]` + 16-lane PPU | 支持 64 通道/多像素打包、3x3 横向列滑窗复用与 `1x1` 全局 DW 切片流式执行 |
 | `2` | `FC` | 64-lane Row + 影子累加器 + 16-lane PPU | 等价于 `1x1` 卷积路径 |
-| `3` | `POOLING` | Pooling FSM | MaxPool / AvgPool / GlobalAvgPool（40 拍串行倒数器） |
+| `3` | `POOLING` | Pooling FSM | MaxPool / AvgPool / SumPool（离线倒数折叠入 PPU，零硬件除法器） |
 | `4` | `ELTWISE_ADD` | 16-lane 流水双路缩放 + PPU | 残差双分支 512-bit 宽读与重叠预取，独立 `(M_A, S_A)` / `(M_B, S_B)` 对齐相加 |
 | `5` | `RESIZE` | 512-bit 向量最近邻 / 双线性 FSM | 最近邻按 64B 通道组走 16-lane PPU 宽读写，双线性带全局坐标原点 |
 | `6` | 保留 | — | 历史转置卷积编码已停用，硬件守卫返回错误码拦截 |

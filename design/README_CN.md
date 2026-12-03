@@ -31,7 +31,7 @@ Open-NPU 神经网络加速器的硬件架构、数据通路、二进制格式�
 | 0 | Conv2D | 64-lane K-major 行引擎（支持任意卷积核、步长、空洞率与填充） | 已验证 |
 | 1 | DWConv | 折叠复用 `wrow_b[0..31]` + `racc[0..7]`（8 通道/组，支持全局 DW 切片流式） | 已验证 |
 | 2 | FC | 64-lane K-major 行引擎（复用 1x1 卷积路径） | 已验证 |
-| 3 | Pooling | 流式池化状态机（Max / Avg / Global，内置 40 拍串行恢复余数倒数器） | 已验证 |
+| 3 | Pooling | 流式池化状态机（Max / Avg / SumPool 离线倒数折叠，零硬件除法器） | 已验证 |
 | 4 | Eltwise Add | 8-lane 流水双路重缩放加法 + PPU 钳位 | 已验证 |
 | 5 | Resize | 流式缩放状态机（最近邻 / 双线性） | 已验证 |
 | 6 | Reserved | 已裁撤保留（`OP_DECONV` 已停用，硬件守卫拦截） | — |

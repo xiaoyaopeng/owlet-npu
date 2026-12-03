@@ -152,7 +152,7 @@ npu_status_t st = npu_run_model(model_bin, ext_mem_base, io_buf_base);
 | 0 | Conv2D | 64-lane K-major 行引擎（任意卷积核/步长/空洞率/padding） |
 | 1 | DWConv | 复用 `wrow_b[0..31]` + `racc[0..7]`（含全局 DW 流式切片） |
 | 2 | FC | 64-lane K-major 行引擎（复用 1x1 卷积路径） |
-| 3 | Pooling | Pooling FSM（Max / Avg / Global + 40 拍串行倒数器） |
+| 3 | Pooling | Pooling FSM（Max / Avg / SumPool 离线倒数折叠） |
 | 4 | Eltwise Add | 8-lane 流水双分支缩放加法 + PPU |
 | 5 | Resize | Resize FSM（最近邻 / 双线性） |
 | 7 | Concat | 通道偏移寻址拼接 |

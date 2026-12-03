@@ -108,10 +108,10 @@ CPU 只配置 CSR 并写 `CTRL_START`，层内所有分块与重载均由硬件�
    - 跨层 SRAM 融合时，通过翻转 `act_role_swap` 直接将上一层的 `OFM` 切换为下一层的输入读取库（零拷贝）。
 2. **64-Bank 单写口暂存阵列**：
    - `wrow_b`、`abuf_b`、`avec_b` 全部采用单写口 + 同步读结构，使 Yosys / Vivado / ASIC RAM 编译器能稳定推断为紧凑的分布式或块存储，避免生成数万个异步复位触发器。
-3. **8-Lane PPU（`npu_ppu_bank.v`）舍入一致性**：
+3. **16-Lane PPU（`npu_ppu_bank.v`）与影子累加器排空**：
    - 累加器与偏置均为有符号对齐（44-bit 有效累加），乘法后加 `1 << (S - 1)` 再做算术右移 `>>> S`（round-half-up），与 `csim/src/postproc.c` 及 `tools/model_packer.py` 逐比特完全一致。
-4. **全芯片零组合除法与取模**：
-   - `npu_ctrl.v` 与 `npu_compute.v` 中的通道组对齐全部为 2 的幂移位掩码；AvgPool 均值采用 40 拍 17-bit 串行恢复余数倒数器计算。
+4. **全芯片零除法器（组合与串行除法器 100% 清零）与控制器零乘法器**：
+   - Tile 几何、尾块裁剪、2D DMA 光栅步长、Resize Q40 比例因子及 AvgPool 窗口倒数全部离线预计算并通过 CSR 下发（无 Padding `AvgPool` 直接折叠为 `SumPool + PPU`），`npu_ctrl` 乘法器清零（`0 $mul`），全芯片 `$div = 0`、`$mod = 0`、串行除法器 `0` 套，全芯片 `$mul` 收敛至 `132` 个核心数据通路乘法器。
 
 ---
 

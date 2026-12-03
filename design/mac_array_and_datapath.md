@@ -125,7 +125,7 @@ Depthwise 卷积每个通道独立在 `kernel_h * kernel_w` 窗口上乘加，�
 ### 5.2 512-bit 宽向量 Add / Concat / Nearest-Resize 与 Pooling 通路
 
 - **16-Lane 流水 Add / Concat / Nearest-Resize**：双分支残差 Add、4B 对齐多分支 Concat 以及最近邻上采样 Nearest-Resize 均按 64B 块从 512-bit SRAM 宽读，每拍并行喂入 16 个通道至 PPU 并在末拍重叠预取下一 64B 块，最终以 512-bit 字节掩码单拍宽写回 OFM。
-- **Pooling + 40 拍串行倒数器**：AvgPool 在进入空间循环前，用 40 拍恢复余数状态机算出 `round(2^16 / pool_area)`（17-bit 定点倒数），窗口求和后做单次乘法右移即可得到均值，整芯片无任何组合除法器。
+- **Pooling + 离线倒数折叠**：常规无 Padding / Global `AvgPool` 由工具链直接将 `1 / pool_area` 折叠入 PPU `(M, S)` 重量化参数（`SumPool` 模式，零除法周期）；独立 `AvgPool` 使用离线 Q32 倒数 `POOL_RECIP` 复用共享 `17x17` 向量乘法器，整芯片零组合/串行除法器。
 
 ---
 

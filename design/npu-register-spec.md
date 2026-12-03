@@ -126,7 +126,7 @@
 | `[15:8]` | `IN_ZP` | 有符号 8-bit 输入零点（用于边界 padding 填充） |
 | `[31:16]` | — | 保留 |
 
-### `0x044 - 0x078` 几何尺寸、卷积参数与切块配置 `[RW]`
+### `0x044 - 0x0FC` 几何尺寸、卷积参数、切块与离线预计算步长配置 `[RW]`
 
 | 偏移 | 名称 | 位域定义 |
 |------|------|----------|
@@ -137,13 +137,27 @@
 | `0x054` | `KERNEL_SIZE` | `[7:0]` `KH`，`[15:8]` `KW`，`[23:16]` `DILATION_H`，`[31:24]` `DILATION_W` |
 | `0x058` | `STRIDE` | `[7:0]` `STRIDE_H`，`[15:8]` `STRIDE_W` |
 | `0x05C` | `PADDING` | `[7:0]` `PAD_TOP`，`[15:8]` `PAD_BOTTOM`，`[23:16]` `PAD_LEFT`，`[31:24]` `PAD_RIGHT` |
-| `0x060` | `POOL_CFG` | `[0]` `0=Max/1=Avg`，`[7:4]` `POOL_H`，`[11:8]` `POOL_W`，`[15:12]` `STRIDE_H`，`[19:16]` `STRIDE_W`，`[20]` `GLOBAL_POOL` |
+| `0x060` | `POOL_CFG` | `[1:0]` `0=Max / 1=Avg / 2=SumPool(折入PPU)`，`[7:4]` `POOL_H`，`[11:8]` `POOL_W`，`[15:12]` `STRIDE_H`，`[19:16]` `STRIDE_W`，`[20]` `GLOBAL_POOL` |
 | `0x064` | `RESIZE_CFG` | `[0]` `0=Nearest/1=Bilinear`，`[15:8]` `SCALE_H` (Q4.4)，`[23:16]` `SCALE_W` (Q4.4) |
 | `0x068` | — | 保留（历史 `DECONV_CFG` 已裁撤） |
 | `0x06C` | `CONCAT_CFG` | `[15:0]` `CONCAT_OFFSET`，`[31:16]` `CONCAT_TOTAL_C` |
 | `0x070` | `TILE_CFG` | `[15:0]` `TILE_H`（`0` = 不切块），`[31:16]` `TILE_W` |
 | `0x074` | `TILE_COUNT` | `[15:0]` `TILE_NUM_H`，`[31:16]` `TILE_NUM_W` |
 | `0x078` | `SRAM_BASE` | `[12:0]` `ACT_BASE`（IFM 字偏移），`[28:16]` `OUT_BASE`（OFM 字偏移） |
+| `0x07C` | `KERNEL_EFF` | `[15:0]` `KH_EFF`，`[31:16]` `KW_EFF`（离线有效膨胀卷积核宽高） |
+| `0x080` | `KERNEL_VOL` | `[15:0]` `NTAP = KH * KW`，`[31:16]` `PAD_LEFT_WORDS` |
+| `0x084` | `K_DEPTH` | `KH * KW * IN_C`（归约总深度） |
+| `0x088` | `IN_HW_ELEMS` | `IN_H * IN_W` |
+| `0x08C` | `IN_TOTAL_WORDS` | 输入激活总 32-bit 字数 |
+| `0x090` | `TILE_TAIL_HW` | `[15:0]` `LAST_TILE_H`，`[31:16]` `LAST_TILE_W`（尾块输出高宽） |
+| `0x094 - 0x0A0` | `TILE_VOL_00..11` | 常规块 / 右尾块 / 下尾块 / 右下尾块像素或元素体积 |
+| `0x0A4` | `CTRL_LOAD_CFG` | `[15:0]` `LOAD_ROW_WORDS`，`[31:16]` `PAD_TOP_SRAM_WORDS` |
+| `0x0A8 - 0x0AC` | `CTRL_2D_XFER_0/1` | 2D 输入分块四象限（首行/中间行 x 首列/中间列）DMA 传输字数 |
+| `0x0B0 - 0x0B4` | `CTRL_IN/OUT_STRIDE_B` | NHWC 输入/输出整行字节跨度 |
+| `0x0B8 - 0x0CC` | `CTRL_IN/OUT_STEP` | 光栅扫描 Tile 行/列首块与步进 DDR 字节增量 |
+| `0x0D0 - 0x0E0` | `CTRL_OUT_XFER / WGT / GM` | 输出 Tile 行字数、四象限写出字数、尾组权重字数与组主序尾块字数 |
+| `0x0E4` | `POOL_RECIP` | 独立 `AvgPool` 窗口离线 Q32 倒数 `ceil(2^32 / area)` |
+| `0x0E8 - 0x0FC` | `RSZ_SCALE_H/W`, `RSZ_TSTEP_H` | Resize 离线 64-bit Q40 像素比例步长与计算核纵向 Tile 步进量 |
 
 ---
 
@@ -177,6 +191,7 @@
 | `0x15C` | `PARAM_BANK_STATUS` | RO | `[31:16]` 半库深度（words），`[0]` `NEXT_PARAM_READY` |
 | `0x160` | `SUPER_CTRL` | RW | `[0]` Super-Block 请求，`[2:1]` 启动槽位，`[3]` 启用第 4 槽残差 `Add`，`[4]` 按阶段流式加载参数，`[9:8]` 窗口映射槽位（`0..3`） |
 | `0x164` | `SUPER_STATUS` | RO | `[3:2]` 当前激活槽位，`[1]` 冻结标志，`[0]` 硬件多槽状态机使能标志 |
+| `0x168 - 0x17C` | `RSZ_TSTEP_W / CSTEP_H / CSTEP_W` | RW | Resize 离线 64-bit Q40 横向 Tile 步进与控制器 2D Tile 行/列坐标步进 |
 
 ---
 
@@ -217,6 +232,7 @@ acc(44-bit) -> + bias_q[ch] -> * M[ch] + (1 << (S[ch]-1)) -> >>> S[ch] -> + zp[c
 | `0x1C8` | `PERF_WAIT_DB` | 等待双缓冲 `db_prefetch_done` 细分周期数 |
 | `0x1CC` | `PERF_MAC_IDLE` | 处于 MAC 状态但未发射有效乘加的空拍数 |
 | `0x1D0` | `PERF_WAIT_STORE` | 等待主存写回完成周期数 |
+| `0x1D4 - 0x1E0` | `SUPER_IN_XFER / ROW_W / COL_W` | `[RW]` Super-Block Slot 0 输入 Halo 四象限 2D DMA 传输字数与行/列字跨度 |
 
 ---
 
