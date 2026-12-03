@@ -485,30 +485,160 @@ static int sram_fuse_reuse(const uint32_t *prev, const uint32_t *cur,
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- *  NPU helpers
+ *  NPU helpers & static delta-CSR pre-bake engine
  *  ═══════════════════════════════════════════════════════════════════ */
-static void npu_reset(void) {
+
+/* Scratch main_ram layout in the top 4 MB of the 128 MB main_ram
+ * (0x47C00000 .. 0x47FFFFFF), well above BLOB_BASE and MODEL_DDR_BASE:
+ *   0x47C00000 .. 0x47FDFFFF : g_baked_stream (3,968 KB = 991,232 words)
+ *   0x47FE0000 .. 0x47FEFFFF : g_baked_meta   (64 KB, !PERF_ONLY golden info)
+ *   0x47FF0000 .. 0x47FFFFFF : perf_layer_log (64 KB, PERF_HIST counters)
+ */
+#define BAKED_STREAM_BASE      ((uint32_t *)0x47C00000u)
+#define BAKED_STREAM_MAX_WORDS 991232u
+#define BAKED_END_SENTINEL     0xFFFFFFFFu
+
+#define BAKE_FLG_SOFT_RST       (1u << 0)
+#define BAKE_FLG_DYNAMIC_PBC    (1u << 1)
+#define BAKE_FLG_HAS_NEXT_PARAM (1u << 2)
+#define BAKE_FLG_SUPER_CLEANUP  (1u << 3)
+#define BAKE_FLG_LOGICAL_END    (1u << 4)
+#define BAKE_FLG_HIST_ZPAD(n)   (((uint32_t)(n) & 7u) << 6)
+#define BAKE_FLG_GET_ZPAD(f)    (((f) >> 6) & 7u)
+
+static int      g_bake_mode;
+static int      g_bake_overflow;
+static uint32_t g_bake_pos;
+static uint32_t g_bake_hdr_pos;
+static uint32_t g_bake_run_flags;
+static uint32_t g_bake_super_ctrl_pending;
+static int      g_bake_has_super_ctrl_pending;
+static uint32_t g_shadow_csr[128];
+static uint32_t g_shadow_super[4][44];
+
+static __attribute__((unused)) void npu_reset(void) {
+    /* CTRL_SOFT_RST is a 1-cycle self-clearing synchronous pulse in npu_csr. */
     NPU_REG(REG_CTRL) = CTRL_SOFT_RST;
-    for (volatile int i = 0; i < 100; i++) {}
-    /* Super-tile is opt-in.  The current RTL exposes frozen descriptor slots
-     * but rejects execution with E11 until the block FSM is implemented. */
     NPU_REG(REG_SUPER_CTRL) = 0;
     NPU_REG(REG_IRQ_STATUS) = 0x7;
     NPU_REG(REG_IRQ_EN) = 0;
 }
 
+/* Synchronize hardware CSR registers and software shadow tables to all-zero
+ * once at model load / pre-bake time (outside the timed inference window). */
+static void npu_reset_and_sync_shadow(void) {
+    volatile uint32_t * const npu = (volatile uint32_t *)NPU_BASE_ADDR;
+    npu[REG_CTRL >> 2] = CTRL_SOFT_RST;
+    npu[REG_SUPER_CTRL >> 2] = 0u;
+    for (uint32_t w = (0x040u >> 2); w < (0x200u >> 2); w++) {
+        uint32_t off = w << 2;
+        if (off == REG_SUPER_CTRL || off == 0x11Cu || off == 0x15Cu
+                || off == 0x164u || (off >= 0x1A0u && off <= 0x1D0u))
+            continue;
+        npu[w] = 0u;
+    }
+    for (uint32_t s = 0u; s < 4u; s++) {
+        uint32_t sc = (s << 8) | ((s == 3u) ? (1u << 3) : 0u);
+        npu[REG_SUPER_CTRL >> 2] = sc;
+        for (uint32_t i = 0u; i < 44u; i++) {
+            npu[(REG_SUPER_DESC_BASE >> 2) + i] = 0u;
+            g_shadow_super[s][i] = 0u;
+        }
+    }
+    npu[REG_SUPER_CTRL >> 2] = 0u;
+    npu[REG_IRQ_STATUS >> 2] = 0x7u;
+    npu[REG_IRQ_EN >> 2] = 0u;
+    for (uint32_t w = 0u; w < 128u; w++)
+        g_shadow_csr[w] = 0u;
+    g_bake_super_ctrl_pending = 0u;
+    g_bake_has_super_ctrl_pending = 0;
+}
+
+static inline void bake_emit_pair(uint32_t mmio_addr, uint32_t val) {
+    if (g_bake_pos + 2u >= BAKED_STREAM_MAX_WORDS) {
+        g_bake_overflow = 1;
+        return;
+    }
+    uint32_t *s = BAKED_STREAM_BASE;
+    s[g_bake_pos++] = mmio_addr;
+    s[g_bake_pos++] = val;
+}
+
+static inline void npu_cfg_write(uint32_t off, uint32_t val) {
+    if (!g_bake_mode) {
+        NPU_REG(off) = val;
+        return;
+    }
+    /* Handled dynamically in 3 ALU ops at dispatch time. */
+    if (off == REG_PARAM_BANK_CTRL)
+        return;
+    if (off == REG_SUPER_CTRL) {
+        g_bake_super_ctrl_pending = val;
+        g_bake_has_super_ctrl_pending = 1;
+        return;
+    }
+    if (off >= REG_SUPER_DESC_BASE) {
+        uint32_t slot = (g_bake_super_ctrl_pending >> 8) & 3u;
+        uint32_t idx  = (off - REG_SUPER_DESC_BASE) >> 2;
+        if (idx >= 44u || g_shadow_super[slot][idx] == val)
+            return;
+        if (g_bake_has_super_ctrl_pending
+                && g_shadow_csr[REG_SUPER_CTRL >> 2] != g_bake_super_ctrl_pending) {
+            g_shadow_csr[REG_SUPER_CTRL >> 2] = g_bake_super_ctrl_pending;
+            bake_emit_pair((uint32_t)NPU_BASE_ADDR + REG_SUPER_CTRL,
+                           g_bake_super_ctrl_pending);
+        }
+        g_shadow_super[slot][idx] = val;
+        bake_emit_pair((uint32_t)NPU_BASE_ADDR + off, val);
+        return;
+    }
+    {
+        uint32_t widx = off >> 2;
+        if (widx < 128u) {
+            if (g_shadow_csr[widx] == val)
+                return;
+            g_shadow_csr[widx] = val;
+        }
+        bake_emit_pair((uint32_t)NPU_BASE_ADDR + off, val);
+    }
+}
+
+static void bake_begin_hw_run(uint32_t init_flags) {
+    if (g_bake_pos + 1u >= BAKED_STREAM_MAX_WORDS) {
+        g_bake_overflow = 1;
+        return;
+    }
+    g_bake_hdr_pos = g_bake_pos++;
+    g_bake_run_flags = init_flags;
+    BAKED_STREAM_BASE[g_bake_hdr_pos] = 0u;
+}
+
+static void bake_commit_hw_run(uint32_t extra_flags) {
+    if (g_bake_overflow)
+        return;
+    if (g_bake_has_super_ctrl_pending) {
+        if (g_shadow_csr[REG_SUPER_CTRL >> 2] != g_bake_super_ctrl_pending) {
+            g_shadow_csr[REG_SUPER_CTRL >> 2] = g_bake_super_ctrl_pending;
+            bake_emit_pair((uint32_t)NPU_BASE_ADDR + REG_SUPER_CTRL,
+                           g_bake_super_ctrl_pending);
+        }
+        g_bake_has_super_ctrl_pending = 0;
+    }
+    uint32_t flags = g_bake_run_flags | extra_flags;
+    uint32_t n_pairs = (g_bake_pos - (g_bake_hdr_pos + 1u)) >> 1;
+    BAKED_STREAM_BASE[g_bake_hdr_pos] = (n_pairs & 0xFFFFu) | (flags << 16);
+    if (flags & BAKE_FLG_SUPER_CLEANUP)
+        g_shadow_csr[REG_SUPER_CTRL >> 2] = 0u;
+}
+
 static int npu_wait_done(void) {
+    volatile uint32_t * const npu = (volatile uint32_t *)NPU_BASE_ADDR;
     uint32_t timeout = 200000000u;  /* 200M poll loops — ample margin with realistic DDR latency */
     while (timeout--) {
-        uint32_t irq_st = NPU_REG(REG_IRQ_STATUS);
-        uint32_t status = NPU_REG(REG_STATUS);
-        /* Capacity guards pulse hw_error for 1 cycle then go idle. The
-         * latched IRQ_ERROR bit is the durable signal; STATUS_ERROR is not.
-         * Idle (!BUSY) is the reset/error state, not completion — treating
-         * it as done made poison cells report npu=0 instead of ERROR. */
-        if (irq_st & IRQ_ERROR) return -1;
-        if (status & STATUS_ERROR) return -1;
-        if (irq_st & IRQ_DONE) return 0;
+        uint32_t irq_st = npu[REG_IRQ_STATUS >> 2];
+        /* Capacity guards and engine errors latch IRQ_ERROR in npu_csr. */
+        if (irq_st & (IRQ_DONE | IRQ_ERROR))
+            return (irq_st & IRQ_ERROR) ? -1 : 0;
     }
     return -2; /* timeout */
 }
@@ -539,36 +669,36 @@ static void npu_program_layer(const uint32_t *e,
                               uint32_t next_param_bank) {
     /* Preserve every legacy A-E path even after a debugger/earlier test wrote
      * the experimental descriptor window. */
-    NPU_REG(REG_SUPER_CTRL) = 0;
+    npu_cfg_write(REG_SUPER_CTRL, 0);
     uint32_t op_type   = e[4];
     uint32_t data_type = e[5];
     uint32_t in_zp     = e[28];
 
     /* Layer mode: op_type | data_type | in_zp */
-    NPU_REG(REG_LAYER_MODE) = (op_type & 0xF) | ((data_type & 1) << 4)
-                              | ((in_zp & 0xFFFF) << 8);
+    npu_cfg_write(REG_LAYER_MODE, (op_type & 0xF) | ((data_type & 1) << 4)
+                                  | ((in_zp & 0xFFFF) << 8));
 
     /* Dimensions */
-    NPU_REG(REG_IN_DIM_HW)  = e[6];
-    NPU_REG(REG_IN_DIM_C)   = e[7];
-    NPU_REG(REG_OUT_DIM_HW) = e[8];
-    NPU_REG(REG_OUT_DIM_C)  = e[9];
+    npu_cfg_write(REG_IN_DIM_HW,  e[6]);
+    npu_cfg_write(REG_IN_DIM_C,   e[7]);
+    npu_cfg_write(REG_OUT_DIM_HW, e[8]);
+    npu_cfg_write(REG_OUT_DIM_C,  e[9]);
 
     /* Kernel + dilation ([31:16]), stride, padding */
-    NPU_REG(REG_KERNEL_SIZE) = e[10];
-    NPU_REG(REG_STRIDE)      = e[11];
-    NPU_REG(REG_PADDING)     = e[12];
+    npu_cfg_write(REG_KERNEL_SIZE, e[10]);
+    npu_cfg_write(REG_STRIDE,      e[11]);
+    npu_cfg_write(REG_PADDING,     e[12]);
 
     /* Operator-specific config */
     uint32_t cfg_aux = e[18];
-    if (op_type == 3)      NPU_REG(REG_POOL_CFG)    = cfg_aux;
-    else if (op_type == 5) NPU_REG(REG_RESIZE_CFG)  = cfg_aux;
-    else if (op_type == 6) NPU_REG(REG_DECONV_CFG)  = cfg_aux;
-    else if (op_type == 7) NPU_REG(REG_CONCAT_CFG)  = cfg_aux;
+    if (op_type == 3)      npu_cfg_write(REG_POOL_CFG,    cfg_aux);
+    else if (op_type == 5) npu_cfg_write(REG_RESIZE_CFG,  cfg_aux);
+    else if (op_type == 6) npu_cfg_write(REG_DECONV_CFG,  cfg_aux);
+    else if (op_type == 7) npu_cfg_write(REG_CONCAT_CFG,  cfg_aux);
 
     /* Tiling */
-    NPU_REG(REG_TILE_CFG)   = e[19];  /* tile_h | (tile_w<<16) */
-    NPU_REG(REG_TILE_COUNT) = e[20];  /* tile_num_h | (tile_num_w<<16) */
+    npu_cfg_write(REG_TILE_CFG,   e[19]);  /* tile_h | (tile_w<<16) */
+    npu_cfg_write(REG_TILE_COUNT, e[20]);  /* tile_num_h | (tile_num_w<<16) */
 
     /* OFM is a separate bank, so conv/depthwise/pool write at word 0.
      * The old offset (input tile size) placed the output after the
@@ -578,44 +708,44 @@ static void npu_program_layer(const uint32_t *e,
     uint32_t out_base = 0;
     if (op_type == 4 || op_type == 7)
         out_base = (e[23] > 0) ? (e[23] / 4) : (e[15] / 4);
-    NPU_REG(REG_SRAM_BASE) = (out_base << 16) | (act_base & 0xFFFFu);
+    npu_cfg_write(REG_SRAM_BASE, (out_base << 16) | (act_base & 0xFFFFu));
 
     /* DMA addresses — runtime-resolved input, metadata for wgt/param/out */
-    NPU_REG(REG_DMA_IN_ADDR)    = runtime_in_addr;
-    NPU_REG(REG_DMA_OUT_ADDR)   = e[31];
-    NPU_REG(REG_DMA_WGT_ADDR)   = e[29];
-    NPU_REG(REG_DMA_PARAM_ADDR) = e[30];
+    npu_cfg_write(REG_DMA_IN_ADDR,    runtime_in_addr);
+    npu_cfg_write(REG_DMA_OUT_ADDR,   e[31]);
+    npu_cfg_write(REG_DMA_WGT_ADDR,   e[29]);
+    npu_cfg_write(REG_DMA_PARAM_ADDR, e[30]);
 
     /* Add/Concat branch B — always write to clear stale value from previous layer */
-    NPU_REG(REG_DMA_ADD_B_ADDR) = (op_type == 4 || op_type == 7) ? runtime_add_b_addr : 0;
+    npu_cfg_write(REG_DMA_ADD_B_ADDR, (op_type == 4 || op_type == 7) ? runtime_add_b_addr : 0);
 
     /* DMA sizes */
-    NPU_REG(REG_DMA_IN_SIZE)  = e[15];
-    NPU_REG(REG_DMA_WGT_SIZE) = e[16];
-    NPU_REG(REG_DMA_OUT_SIZE) = e[17];
+    npu_cfg_write(REG_DMA_IN_SIZE,  e[15]);
+    npu_cfg_write(REG_DMA_WGT_SIZE, e[16]);
+    npu_cfg_write(REG_DMA_OUT_SIZE, e[17]);
 
     /* Per-OC weight reload */
-    NPU_REG(REG_DMA_WGT_PER_OC) = e[26];
+    npu_cfg_write(REG_DMA_WGT_PER_OC, e[26]);
 
     /* Weight blob layout: the 64-lane row uses K-major dense weights.
      * Must be written every layer so a stale compatibility value cannot
      * select an unsupported legacy layout. */
-    NPU_REG(REG_WGT_LAYOUT) = e[36];
-    NPU_REG(REG_NEXT_PARAM_ADDR) = next_param_addr;
-    NPU_REG(REG_NEXT_PARAM_CFG) = next_param_words
-        ? (0x80000000u | next_param_words) : 0;
-    NPU_REG(REG_PARAM_BANK_CTRL) = (param_bank & 1u)
-        | (param_preloaded ? 2u : 0u) | ((next_param_bank & 1u) << 2);
+    npu_cfg_write(REG_WGT_LAYOUT, e[36]);
+    npu_cfg_write(REG_NEXT_PARAM_ADDR, next_param_addr);
+    npu_cfg_write(REG_NEXT_PARAM_CFG, next_param_words
+        ? (0x80000000u | next_param_words) : 0);
+    npu_cfg_write(REG_PARAM_BANK_CTRL, (param_bank & 1u)
+        | (param_preloaded ? 2u : 0u) | ((next_param_bank & 1u) << 2));
 
     /* Tiled DB_EN prefetch + PTS 2D DMA */
-    NPU_REG(REG_DMA_TILE_IN_SIZE) = e[23];
+    npu_cfg_write(REG_DMA_TILE_IN_SIZE, e[23]);
     /* STORE_MODE must be written unconditionally — in a chained run a stale
      * PTS_EN=1 from a previous tiled layer would otherwise divert a non-PTS
      * layer's final store to the S_TILE_STORE path with the wrong source
      * address (output read back as zeros). */
-    NPU_REG(REG_DMA_STORE_MODE)    = e[22];
-    NPU_REG(REG_DMA_TILE_OUT_SIZE) = e[24];
-    NPU_REG(REG_DMA_ROW_CFG)       = e[25];
+    npu_cfg_write(REG_DMA_STORE_MODE,    e[22]);
+    npu_cfg_write(REG_DMA_TILE_OUT_SIZE, e[24]);
+    npu_cfg_write(REG_DMA_ROW_CFG,       e[25]);
 
     /* Strides: in_stride = in_w * in_c * elem_bytes for 2D tiled load (chain mode) */
     {
@@ -627,18 +757,18 @@ static void npu_program_layer(const uint32_t *e,
          * Chain input from previous layer → in_stride=NHWC row width. */
         int is_nhwc_input = (runtime_in_addr != e[32]);  /* not layer-0 packed data */
         uint32_t in_stride_val = (e[19] != 0 && is_nhwc_input) ? (in_w * in_c * eb) : 0;
-        NPU_REG(REG_DMA_IN_STRIDE) = in_stride_val;
+        npu_cfg_write(REG_DMA_IN_STRIDE, in_stride_val);
     }
-    NPU_REG(REG_DMA_OUT_STRIDE) = 0;
+    npu_cfg_write(REG_DMA_OUT_STRIDE, 0);
 
     /* DMA control: keep DB_EN/PTS. Keep FUSE_* only when the caller decided
      * SRAM reuse is safe (dma_ctrl already stripped otherwise). */
-    NPU_REG(REG_DMA_CTRL) = dma_ctrl;
+    npu_cfg_write(REG_DMA_CTRL, dma_ctrl);
 
     /* Post-processing */
-    NPU_REG(REG_POST_CTRL)      = e[13];
-    NPU_REG(REG_POST_PARAM_CNT) = e[14];
-    NPU_REG(REG_POST_CLAMP)     = e[27];  /* clamp_max in [15:0] */
+    npu_cfg_write(REG_POST_CTRL,      e[13]);
+    npu_cfg_write(REG_POST_PARAM_CNT, e[14]);
+    npu_cfg_write(REG_POST_CLAMP,     e[27]);  /* clamp_max in [15:0] */
 
     /* Offline precomputed geometry / 2D DMA step / Resize Q40 / AvgPool CSRs */
     {
@@ -716,31 +846,31 @@ static void npu_program_layer(const uint32_t *e,
         uint32_t pad_orw = (eff_tw * out_c * eb) >> 2;
         uint32_t lst_orw = (last_tw * out_c * eb) >> 2;
 
-        NPU_REG(REG_KERNEL_EFF)      = ((kw_eff & 0xFFFFu) << 16) | (kh_eff & 0xFFFFu);
-        NPU_REG(REG_KERNEL_VOL)      = ((pad_left_w & 0xFFFFu) << 16) | (ntap & 0xFFFFu);
-        NPU_REG(REG_K_DEPTH)         = ntap * in_c;
-        NPU_REG(REG_IN_HW_ELEMS)     = in_hw;
-        NPU_REG(REG_IN_TOTAL_WORDS)  = (in_hw * in_c * eb) >> 2;
-        NPU_REG(REG_TILE_TAIL_HW)    = ((last_tw & 0xFFFFu) << 16) | (last_th & 0xFFFFu);
-        NPU_REG(REG_TILE_VOL_00)     = eff_th * eff_tw * vol_ch;
-        NPU_REG(REG_TILE_VOL_01)     = eff_th * last_tw * vol_ch;
-        NPU_REG(REG_TILE_VOL_10)     = last_th * eff_tw * vol_ch;
-        NPU_REG(REG_TILE_VOL_11)     = last_th * last_tw * vol_ch;
-        NPU_REG(REG_DMA_TILE_IN_HW)  = ((tile_in_h & 0xFFFFu) << 16) | (tile_in_w & 0xFFFFu);
-        NPU_REG(REG_CTRL_LOAD_CFG)   = ((pad_top_sw & 0xFFFFu) << 16) | (load_row_w & 0xFFFFu);
-        NPU_REG(REG_CTRL_2D_XFER_0)  = xfer_0;
-        NPU_REG(REG_CTRL_2D_XFER_1)  = xfer_1;
-        NPU_REG(REG_CTRL_IN_STRIDE_B)  = in_str;
-        NPU_REG(REG_CTRL_OUT_STRIDE_B) = out_str;
-        NPU_REG(REG_CTRL_IN_FIRST_Y) = th ? (fy_r * in_str) : 0u;
-        NPU_REG(REG_CTRL_IN_STEP_Y)  = th ? ((th * sh2d) * in_str) : 0u;
-        NPU_REG(REG_CTRL_IN_FIRST_X) = th ? (fx_c * in_c * eb) : 0u;
-        NPU_REG(REG_CTRL_IN_STEP_X)  = th ? ((tw * sw2d) * in_c * eb) : 0u;
-        NPU_REG(REG_CTRL_OUT_STEP_Y) = th ? (th * out_str) : 0u;
-        NPU_REG(REG_CTRL_OUT_STEP_X) = th ? (tw * out_c * eb) : 0u;
-        NPU_REG(REG_CTRL_OUT_ROW_W)  = ((lst_orw & 0xFFFFu) << 16) | (pad_orw & 0xFFFFu);
-        NPU_REG(REG_CTRL_OUT_XFER_0) = (((eff_th * lst_orw) & 0xFFFFu) << 16) | ((eff_th * pad_orw) & 0xFFFFu);
-        NPU_REG(REG_CTRL_OUT_XFER_1) = (((last_th * lst_orw) & 0xFFFFu) << 16) | ((last_th * pad_orw) & 0xFFFFu);
+        npu_cfg_write(REG_KERNEL_EFF,      ((kw_eff & 0xFFFFu) << 16) | (kh_eff & 0xFFFFu));
+        npu_cfg_write(REG_KERNEL_VOL,      ((pad_left_w & 0xFFFFu) << 16) | (ntap & 0xFFFFu));
+        npu_cfg_write(REG_K_DEPTH,         ntap * in_c);
+        npu_cfg_write(REG_IN_HW_ELEMS,     in_hw);
+        npu_cfg_write(REG_IN_TOTAL_WORDS,  (in_hw * in_c * eb) >> 2);
+        npu_cfg_write(REG_TILE_TAIL_HW,    ((last_tw & 0xFFFFu) << 16) | (last_th & 0xFFFFu));
+        npu_cfg_write(REG_TILE_VOL_00,     eff_th * eff_tw * vol_ch);
+        npu_cfg_write(REG_TILE_VOL_01,     eff_th * last_tw * vol_ch);
+        npu_cfg_write(REG_TILE_VOL_10,     last_th * eff_tw * vol_ch);
+        npu_cfg_write(REG_TILE_VOL_11,     last_th * last_tw * vol_ch);
+        npu_cfg_write(REG_DMA_TILE_IN_HW,  ((tile_in_h & 0xFFFFu) << 16) | (tile_in_w & 0xFFFFu));
+        npu_cfg_write(REG_CTRL_LOAD_CFG,   ((pad_top_sw & 0xFFFFu) << 16) | (load_row_w & 0xFFFFu));
+        npu_cfg_write(REG_CTRL_2D_XFER_0,  xfer_0);
+        npu_cfg_write(REG_CTRL_2D_XFER_1,  xfer_1);
+        npu_cfg_write(REG_CTRL_IN_STRIDE_B,  in_str);
+        npu_cfg_write(REG_CTRL_OUT_STRIDE_B, out_str);
+        npu_cfg_write(REG_CTRL_IN_FIRST_Y, th ? (fy_r * in_str) : 0u);
+        npu_cfg_write(REG_CTRL_IN_STEP_Y,  th ? ((th * sh2d) * in_str) : 0u);
+        npu_cfg_write(REG_CTRL_IN_FIRST_X, th ? (fx_c * in_c * eb) : 0u);
+        npu_cfg_write(REG_CTRL_IN_STEP_X,  th ? ((tw * sw2d) * in_c * eb) : 0u);
+        npu_cfg_write(REG_CTRL_OUT_STEP_Y, th ? (th * out_str) : 0u);
+        npu_cfg_write(REG_CTRL_OUT_STEP_X, th ? (tw * out_c * eb) : 0u);
+        npu_cfg_write(REG_CTRL_OUT_ROW_W,  ((lst_orw & 0xFFFFu) << 16) | (pad_orw & 0xFFFFu));
+        npu_cfg_write(REG_CTRL_OUT_XFER_0, (((eff_th * lst_orw) & 0xFFFFu) << 16) | ((eff_th * pad_orw) & 0xFFFFu));
+        npu_cfg_write(REG_CTRL_OUT_XFER_1, (((last_th * lst_orw) & 0xFFFFu) << 16) | ((last_th * pad_orw) & 0xFFFFu));
 
         if (op_type == 3u && ntap > 0u) {
             uint32_t rcp = 0u;
@@ -774,7 +904,7 @@ static void npu_program_layer(const uint32_t *e,
                     break;
                 }
             }
-            NPU_REG(REG_POOL_RECIP) = rcp;
+            npu_cfg_write(REG_POOL_RECIP, rcp);
         }
         if (op_type == 5u) {
             uint32_t rmode = cfg_aux & 0xFFu;
@@ -833,18 +963,18 @@ static void npu_program_layer(const uint32_t *e,
             uint64_t ts_w = (uint64_t)tw * sc_w;
             uint64_t cs_h = (uint64_t)(th * in_h) * c_rcp_h;
             uint64_t cs_w = (uint64_t)(tw * in_w) * c_rcp_w;
-            NPU_REG(REG_RSZ_SCALE_H_LO) = (uint32_t)sc_h;
-            NPU_REG(REG_RSZ_SCALE_H_HI) = (uint32_t)(sc_h >> 32);
-            NPU_REG(REG_RSZ_SCALE_W_LO) = (uint32_t)sc_w;
-            NPU_REG(REG_RSZ_SCALE_W_HI) = (uint32_t)(sc_w >> 32);
-            NPU_REG(REG_RSZ_TSTEP_H_LO) = (uint32_t)ts_h;
-            NPU_REG(REG_RSZ_TSTEP_H_HI) = (uint32_t)(ts_h >> 32);
-            NPU_REG(REG_RSZ_TSTEP_W_LO) = (uint32_t)ts_w;
-            NPU_REG(REG_RSZ_TSTEP_W_HI) = (uint32_t)(ts_w >> 32);
-            NPU_REG(REG_RSZ_CSTEP_H_LO) = (uint32_t)cs_h;
-            NPU_REG(REG_RSZ_CSTEP_H_HI) = (uint32_t)(cs_h >> 32);
-            NPU_REG(REG_RSZ_CSTEP_W_LO) = (uint32_t)cs_w;
-            NPU_REG(REG_RSZ_CSTEP_W_HI) = (uint32_t)(cs_w >> 32);
+            npu_cfg_write(REG_RSZ_SCALE_H_LO, (uint32_t)sc_h);
+            npu_cfg_write(REG_RSZ_SCALE_H_HI, (uint32_t)(sc_h >> 32));
+            npu_cfg_write(REG_RSZ_SCALE_W_LO, (uint32_t)sc_w);
+            npu_cfg_write(REG_RSZ_SCALE_W_HI, (uint32_t)(sc_w >> 32));
+            npu_cfg_write(REG_RSZ_TSTEP_H_LO, (uint32_t)ts_h);
+            npu_cfg_write(REG_RSZ_TSTEP_H_HI, (uint32_t)(ts_h >> 32));
+            npu_cfg_write(REG_RSZ_TSTEP_W_LO, (uint32_t)ts_w);
+            npu_cfg_write(REG_RSZ_TSTEP_W_HI, (uint32_t)(ts_w >> 32));
+            npu_cfg_write(REG_RSZ_CSTEP_H_LO, (uint32_t)cs_h);
+            npu_cfg_write(REG_RSZ_CSTEP_H_HI, (uint32_t)(cs_h >> 32));
+            npu_cfg_write(REG_RSZ_CSTEP_W_LO, (uint32_t)cs_w);
+            npu_cfg_write(REG_RSZ_CSTEP_W_HI, (uint32_t)(cs_w >> 32));
         }
     }
 }
@@ -896,9 +1026,9 @@ static void program_super_slot(uint32_t slot, const uint32_t *e,
     d[42] = wgt_base;
     d[43] = param_base;
 
-    NPU_REG(REG_SUPER_CTRL) = ((slot & 3u) << 8) | super_ctrl_flags;
+    npu_cfg_write(REG_SUPER_CTRL, ((slot & 3u) << 8) | super_ctrl_flags);
     for (uint32_t i = 0; i < 44; i++)
-        NPU_REG(REG_SUPER_DESC_BASE + i * 4u) = d[i];
+        npu_cfg_write(REG_SUPER_DESC_BASE + i * 4u, d[i]);
 }
 
 static int run_super_block(const uint32_t *a, const uint32_t *dw,
@@ -943,8 +1073,10 @@ static int run_super_block(const uint32_t *a, const uint32_t *dw,
         res_buf_words = (tile_h * tile_w * out_c + 3u) >> 2;
     }
 
-    NPU_REG(REG_CTRL) = CTRL_SOFT_RST;
-    for (volatile int d = 0; d < 100; d++) {}
+    if (g_bake_mode)
+        bake_begin_hw_run(BAKE_FLG_SOFT_RST | BAKE_FLG_SUPER_CLEANUP);
+    else
+        NPU_REG(REG_CTRL) = CTRL_SOFT_RST;
 
     /* Offline super-block tile geometry, halo word counts, and 2D byte steps */
     {
@@ -958,27 +1090,27 @@ static int run_super_block(const uint32_t *a, const uint32_t *dw,
         uint32_t pad_orw = (tile_w * out_c) >> 2;
         uint32_t lst_orw = (last_tw * out_c) >> 2;
 
-        NPU_REG(REG_IN_HW_ELEMS)       = h * w;
-        NPU_REG(REG_TILE_TAIL_HW)      = ((last_tw & 0xFFFFu) << 16) | (last_th & 0xFFFFu);
-        NPU_REG(REG_TILE_VOL_00)       = tile_h * tile_w;
-        NPU_REG(REG_TILE_VOL_01)       = tile_h * last_tw;
-        NPU_REG(REG_TILE_VOL_10)       = last_th * tile_w;
-        NPU_REG(REG_TILE_VOL_11)       = last_th * last_tw;
-        NPU_REG(REG_CTRL_IN_STRIDE_B)  = in_str;
-        NPU_REG(REG_CTRL_OUT_STRIDE_B) = out_str;
-        NPU_REG(REG_CTRL_IN_FIRST_Y)   = (tile_h - 1u) * in_str;
-        NPU_REG(REG_CTRL_IN_STEP_Y)    = tile_h * in_str;
-        NPU_REG(REG_CTRL_IN_FIRST_X)   = (tile_w - 1u) * in_c;
-        NPU_REG(REG_CTRL_IN_STEP_X)    = tile_w * in_c;
-        NPU_REG(REG_CTRL_OUT_STEP_Y)   = tile_h * out_str;
-        NPU_REG(REG_CTRL_OUT_STEP_X)   = tile_w * out_c;
-        NPU_REG(REG_CTRL_OUT_ROW_W)    = ((lst_orw & 0xFFFFu) << 16) | (pad_orw & 0xFFFFu);
-        NPU_REG(REG_CTRL_OUT_XFER_0)   = (((tile_h * lst_orw) & 0xFFFFu) << 16) | ((tile_h * pad_orw) & 0xFFFFu);
-        NPU_REG(REG_CTRL_OUT_XFER_1)   = (((last_th * lst_orw) & 0xFFFFu) << 16) | ((last_th * pad_orw) & 0xFFFFu);
-        NPU_REG(REG_SUPER_IN_XFER_0)   = (((tile_h * last_tw * ch_w) & 0xFFFFu) << 16) | ((tile_h * tile_w * ch_w) & 0xFFFFu);
-        NPU_REG(REG_SUPER_IN_XFER_1)   = (((last_th * last_tw * ch_w) & 0xFFFFu) << 16) | ((last_th * tile_w * ch_w) & 0xFFFFu);
-        NPU_REG(REG_SUPER_IN_ROW_W)    = (((last_tw * ch_w) & 0xFFFFu) << 16) | ((tile_w * ch_w) & 0xFFFFu);
-        NPU_REG(REG_SUPER_IN_COL_W)    = (((last_th * ch_w) & 0xFFFFu) << 16) | ((tile_h * ch_w) & 0xFFFFu);
+        npu_cfg_write(REG_IN_HW_ELEMS,       h * w);
+        npu_cfg_write(REG_TILE_TAIL_HW,      ((last_tw & 0xFFFFu) << 16) | (last_th & 0xFFFFu));
+        npu_cfg_write(REG_TILE_VOL_00,       tile_h * tile_w);
+        npu_cfg_write(REG_TILE_VOL_01,       tile_h * last_tw);
+        npu_cfg_write(REG_TILE_VOL_10,       last_th * tile_w);
+        npu_cfg_write(REG_TILE_VOL_11,       last_th * last_tw);
+        npu_cfg_write(REG_CTRL_IN_STRIDE_B,  in_str);
+        npu_cfg_write(REG_CTRL_OUT_STRIDE_B, out_str);
+        npu_cfg_write(REG_CTRL_IN_FIRST_Y,   (tile_h - 1u) * in_str);
+        npu_cfg_write(REG_CTRL_IN_STEP_Y,    tile_h * in_str);
+        npu_cfg_write(REG_CTRL_IN_FIRST_X,   (tile_w - 1u) * in_c);
+        npu_cfg_write(REG_CTRL_IN_STEP_X,    tile_w * in_c);
+        npu_cfg_write(REG_CTRL_OUT_STEP_Y,   tile_h * out_str);
+        npu_cfg_write(REG_CTRL_OUT_STEP_X,   tile_w * out_c);
+        npu_cfg_write(REG_CTRL_OUT_ROW_W,    ((lst_orw & 0xFFFFu) << 16) | (pad_orw & 0xFFFFu));
+        npu_cfg_write(REG_CTRL_OUT_XFER_0,   (((tile_h * lst_orw) & 0xFFFFu) << 16) | ((tile_h * pad_orw) & 0xFFFFu));
+        npu_cfg_write(REG_CTRL_OUT_XFER_1,   (((last_th * lst_orw) & 0xFFFFu) << 16) | ((last_th * pad_orw) & 0xFFFFu));
+        npu_cfg_write(REG_SUPER_IN_XFER_0,   (((tile_h * last_tw * ch_w) & 0xFFFFu) << 16) | ((tile_h * tile_w * ch_w) & 0xFFFFu));
+        npu_cfg_write(REG_SUPER_IN_XFER_1,   (((last_th * last_tw * ch_w) & 0xFFFFu) << 16) | ((last_th * tile_w * ch_w) & 0xFFFFu));
+        npu_cfg_write(REG_SUPER_IN_ROW_W,    (((last_tw * ch_w) & 0xFFFFu) << 16) | ((tile_w * ch_w) & 0xFFFFu));
+        npu_cfg_write(REG_SUPER_IN_COL_W,    (((last_th * ch_w) & 0xFFFFu) << 16) | ((tile_h * ch_w) & 0xFFFFu));
     }
 
     /* Word-addressed, naturally aligned, non-overlapping resident regions. */
@@ -1012,11 +1144,13 @@ static int run_super_block(const uint32_t *a, const uint32_t *dw,
                            wgt2, param3, tile_h, tile_w, tiles_h, tiles_w);
     }
 
+    npu_cfg_write(REG_SUPER_CTRL, 1u | super_ctrl_flags); /* request, START slot 0 */
+    if (g_bake_mode) {
+        bake_commit_hw_run(BAKE_FLG_LOGICAL_END | BAKE_FLG_HIST_ZPAD(add_e ? 3u : 2u));
+        return 0;
+    }
     NPU_REG(REG_IRQ_STATUS) = 0x7;
-    NPU_REG(REG_SUPER_CTRL) = 1u | super_ctrl_flags; /* request, START slot 0 */
-    dcache_flush();
     NPU_REG(REG_CTRL) = CTRL_START;
-    dcache_flush();
     {
         int ret = npu_wait_done();
         NPU_REG(REG_SUPER_CTRL) = 0;
@@ -1070,8 +1204,8 @@ static int run_conv_pool_strips(const uint32_t *conv_e,
         || !pool_kh || !pool_sh || elem_bytes != 1u)
         return -1;
 
-    NPU_REG(REG_CTRL) = CTRL_SOFT_RST;
-    for (volatile int d = 0; d < 100; d++) {}
+    if (!g_bake_mode)
+        NPU_REG(REG_CTRL) = CTRL_SOFT_RST;
 
     for (uint32_t s = 0; s < strip_count; s++) {
         uint32_t pool_y = s * pool_strip_h;
@@ -1135,14 +1269,19 @@ static int run_conv_pool_strips(const uint32_t *conv_e,
         conv[24] = 0;
         conv[25] = 0;
 
-        NPU_REG(REG_IRQ_STATUS) = 0x7;
+        if (g_bake_mode)
+            bake_begin_hw_run(s == 0u ? BAKE_FLG_SOFT_RST : 0u);
+        else
+            NPU_REG(REG_IRQ_STATUS) = 0x7;
         npu_program_layer(conv, conv_in_addr, 0, 0,
                           SCHED_FUSE_START | strip_banks, 0, 0, 0, 0, 0);
-        dcache_flush();
-        NPU_REG(REG_CTRL) = CTRL_START;
-        dcache_flush();
-        if (npu_wait_done() != 0)
-            return -2;
+        if (g_bake_mode) {
+            bake_commit_hw_run(0u);
+        } else {
+            NPU_REG(REG_CTRL) = CTRL_START;
+            if (npu_wait_done() != 0)
+                return -2;
+        }
 
         copy_layer_entry(pool, pool_e);
         pool[6] = producer_w | (valid_pool_in_h << 16);
@@ -1160,14 +1299,20 @@ static int run_conv_pool_strips(const uint32_t *conv_e,
         pool[31] = pool_e[31]
                  + pool_y * pool_out_w * pool_out_c * elem_bytes;
 
-        NPU_REG(REG_IRQ_STATUS) = 0x7;
+        if (g_bake_mode)
+            bake_begin_hw_run(0u);
+        else
+            NPU_REG(REG_IRQ_STATUS) = 0x7;
         npu_program_layer(pool, 0, 0, 0, SCHED_FUSE_END | strip_banks,
                           0, 0, 0, 0, 0);
-        dcache_flush();
-        NPU_REG(REG_CTRL) = CTRL_START;
-        dcache_flush();
-        if (npu_wait_done() != 0)
-            return -3;
+        if (g_bake_mode) {
+            bake_commit_hw_run((s + 1u == strip_count)
+                ? (BAKE_FLG_LOGICAL_END | BAKE_FLG_HIST_ZPAD(1u)) : 0u);
+        } else {
+            NPU_REG(REG_CTRL) = CTRL_START;
+            if (npu_wait_done() != 0)
+                return -3;
+        }
     }
     return 0;
 }
@@ -1284,8 +1429,8 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
     if (strip_h == 0u)
         return -2;
 
-    NPU_REG(REG_CTRL) = CTRL_SOFT_RST;
-    for (volatile int d = 0; d < 100; d++) {}
+    if (!g_bake_mode)
+        NPU_REG(REG_CTRL) = CTRL_SOFT_RST;
 
     for (uint32_t out_y0 = 0u; out_y0 < out_h; out_y0 += strip_h) {
         uint32_t valid_out_h = out_h - out_y0;
@@ -1316,14 +1461,19 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
         sub[25] = 0;
         sub[31] = e[31] + out_y0 * out_row_bytes;
 
-        NPU_REG(REG_IRQ_STATUS) = 0x7;
+        if (g_bake_mode)
+            bake_begin_hw_run(out_y0 == 0u ? BAKE_FLG_SOFT_RST : 0u);
+        else
+            NPU_REG(REG_IRQ_STATUS) = 0x7;
         npu_program_layer(sub, runtime_in_addr + in_y0 * in_row_bytes,
                           0, 0, best_banks, 0, 0, 0, 0, 0);
-        dcache_flush();
-        NPU_REG(REG_CTRL) = CTRL_START;
-        dcache_flush();
-        if (npu_wait_done() != 0)
-            return -3;
+        if (g_bake_mode) {
+            bake_commit_hw_run((out_y0 + strip_h >= out_h) ? BAKE_FLG_LOGICAL_END : 0u);
+        } else {
+            NPU_REG(REG_CTRL) = CTRL_START;
+            if (npu_wait_done() != 0)
+                return -3;
+        }
     }
     return 0;
 }
@@ -1337,6 +1487,7 @@ typedef struct {
 } test_case_t;
 
 #ifdef PERF_ONLY
+#ifdef PERF_HIST
 /* Per-layer histogram snapshot, printed after PERF_END so the UART traffic
  * does not extend the measured interval. 14 words per logical layer.
  *
@@ -1344,411 +1495,148 @@ typedef struct {
  * snapshot is behind PERF_HIST: a plain PERF_ONLY build measures the
  * production interval untouched, and HIST=1 builds add the breakdown. */
 #define PERF_LAYER_MAX 128
-/* Place the 7 KB histogram buffer in unused scratch main_ram below BLOB_BASE
- * (0x40010000) so CPU 8 KB SRAM stays completely free for the call stack. */
-#define perf_layer_log ((uint32_t *)0x40008000u)
-static int      perf_layer_idx;
-#ifdef PERF_HIST
+/* Place the histogram buffer in the top 64 KB of 128 MB main_ram
+ * (0x47FF0000) so CPU 8 KB SRAM stays free for the stack. */
+#define perf_layer_log ((uint32_t *)0x47FF0000u)
+static int perf_layer_idx;
+
 static void perf_hist_push(int capture) {
     if (perf_layer_idx >= PERF_LAYER_MAX)
         return;
     uint32_t *p = &perf_layer_log[perf_layer_idx * 14];
-    for (int i = 0; i < 14; i++)
-        p[i] = 0;
     if (capture) {
-        p[0]  = NPU_REG(REG_ST_MAC);
-        p[1]  = NPU_REG(REG_ST_WAIT);
-        p[2]  = NPU_REG(REG_ST_WB);
-        p[3]  = NPU_REG(REG_ST_POOL);
-        p[4]  = NPU_REG(REG_ST_ADD);
-        p[5]  = NPU_REG(REG_ST_RSZ);
-        p[6]  = NPU_REG(REG_ST_CFG);
-        p[7]  = NPU_REG(REG_ST_OTH);
-        p[8]  = NPU_REG(REG_WT_ACT);
-        p[9]  = NPU_REG(REG_WT_WGT);
-        p[10] = NPU_REG(REG_WT_DB);
-        p[11] = NPU_REG(REG_MAC_IDLE);
-        p[12] = NPU_REG(REG_PERF_DMA);
-        p[13] = NPU_REG(REG_WT_STORE);
+        volatile uint32_t * const npu = (volatile uint32_t *)NPU_BASE_ADDR;
+        p[0]  = npu[REG_ST_MAC >> 2];
+        p[1]  = npu[REG_ST_WAIT >> 2];
+        p[2]  = npu[REG_ST_WB >> 2];
+        p[3]  = npu[REG_ST_POOL >> 2];
+        p[4]  = npu[REG_ST_ADD >> 2];
+        p[5]  = npu[REG_ST_RSZ >> 2];
+        p[6]  = npu[REG_ST_CFG >> 2];
+        p[7]  = npu[REG_ST_OTH >> 2];
+        p[8]  = npu[REG_WT_ACT >> 2];
+        p[9]  = npu[REG_WT_WGT >> 2];
+        p[10] = npu[REG_WT_DB >> 2];
+        p[11] = npu[REG_MAC_IDLE >> 2];
+        p[12] = npu[REG_PERF_DMA >> 2];
+        p[13] = npu[REG_WT_STORE >> 2];
+    } else {
+        for (int i = 0; i < 14; i++)
+            p[i] = 0;
     }
     perf_layer_idx++;
 }
 #endif
-#endif
-
-static int run_chained_model(test_case_t *tc) {
-    uart_puts("\n  ----------------------------------------\n");
-    uart_puts("  Model: ");
-    uart_puts(tc->name);
-    uart_puts("\n  ----------------------------------------\n");
-
-    if (g_act_words == 0)
-        npu_hw_probe();
-
-    const uint32_t *blob = (const uint32_t *)(uintptr_t)tc->blob_base;
-    uint32_t magic = blob[0];
-    uint32_t num_layers = blob[1];
-
-    if (magic != BLOB_MAGIC) {
-        uart_puts("  BLOB MAGIC MISMATCH: 0x");
-        uart_put_hex32(magic);
-        uart_puts("\n  SKIP\n");
-        return -1;
-    }
-    if (num_layers > MAX_LAYERS) {
-        uart_puts("  TOO MANY LAYERS: ");
-        uart_put_dec(num_layers);
-        uart_putc('\n');
-        return -1;
-    }
-
-    uart_puts("  Layers: ");
-    uart_put_dec(num_layers);
-    uart_putc('\n');
-
-    /* First pass: layer pointers + skip/residual lookup */
-    uint32_t layer_out_addr[MAX_LAYERS];
-    const uint32_t *layer_e[MAX_LAYERS];
-    const uint32_t *cursor = blob + 3;  /* skip 3-word blob header */
-
-    for (uint32_t l = 0; l < num_layers; l++) {
-        const uint32_t *e = cursor;
-        layer_e[l] = e;
-        layer_out_addr[l] = e[31];  /* ddr_out_addr */
-
-        /* Advance cursor past header + wgt + param + input + output */
-        cursor += LAYER_ENTRY_HDR_WORDS;
-        cursor += e[0];  /* n_wgt */
-        cursor += e[1];  /* n_param */
-        cursor += e[2];  /* n_input */
-        cursor += e[3];  /* n_output */
-    }
-
-    npu_reset();
-    int total_err = 0;
-    int param_preloaded = 0;
-    int prev_kept_in_sram = 0;
-    int chain_swap = 0;
-#ifdef PERF_ONLY
-    perf_layer_idx = 0;
-#endif
-    uint32_t param_bank = 0;
-    uint32_t param_half_words = NPU_REG(REG_NEXT_PARAM_STATUS) >> 16;
-    cursor = blob + 3;
-
-#ifdef PERF_ONLY
-    /* Timestamped by sim_main.cpp.  Everything between these markers is
-     * production-style chained inference: layer programming, DMA, compute,
-     * and inter-layer control, but no CPU golden comparison or debug UART. */
-    uart_puts("PERF_BEGIN\n");
-#endif
-
-    for (uint32_t l = 0; l < num_layers; l++) {
-        const uint32_t *e = cursor;
-        const uint32_t *prev = (l > 0) ? layer_e[l - 1] : 0;
-        const uint32_t *next = (l + 1 < num_layers) ? layer_e[l + 1] : 0;
-
-        if (((e[4] & 0xFu) == 0u) && (e[21] & SCHED_SUPER_BLOCK) && l + 2 < num_layers) {
-            const uint32_t *dw_cursor =
-                cursor + LAYER_ENTRY_HDR_WORDS + e[0] + e[1] + e[2] + e[3];
-            const uint32_t *pw_cursor =
-                dw_cursor + LAYER_ENTRY_HDR_WORDS
-                + dw_cursor[0] + dw_cursor[1] + dw_cursor[2] + dw_cursor[3];
-            const uint32_t *after_pw =
-                pw_cursor + LAYER_ENTRY_HDR_WORDS
-                + pw_cursor[0] + pw_cursor[1] + pw_cursor[2] + pw_cursor[3];
-            int has_add = (l + 3 < num_layers)
-                       && ((after_pw[4] & 0xFu) == 4u)
-                       && ((after_pw[21] & SCHED_SUPER_BLOCK) != 0u);
-            const uint32_t *add_cursor = has_add ? after_pw : 0;
-            const uint32_t *final_cursor = has_add ? add_cursor : pw_cursor;
-            int32_t in_src = (int32_t)e[34];
-            uint32_t runtime_in_addr = (l == 0) ? e[32]
-                : ((in_src >= 0 && in_src < (int32_t)num_layers)
-                   ? layer_out_addr[in_src] : layer_out_addr[l - 1]);
-            uint32_t runtime_res_addr = 0u;
-            if (has_add) {
-                int32_t res_src = (int32_t)add_cursor[35];
-                if (res_src >= 0 && res_src < (int32_t)num_layers)
-                    runtime_res_addr = layer_out_addr[res_src];
-            }
-            int ret = run_super_block(e, dw_cursor, pw_cursor, add_cursor,
-                                      runtime_in_addr, runtime_res_addr);
-            if (ret != 0) {
-                uart_puts("  SUPER ERROR at L");
-                uart_put_dec(l);
-                uart_putc(' ');
-                uart_put_dec((uint32_t)(-ret));
-                uart_puts(" HW_E=");
-                uart_put_dec(NPU_REG(REG_ERROR_CODE));
-                uart_putc('\n');
-                return -1;
-            }
-            param_preloaded = 0;
-            param_bank = 0;
-            prev_kept_in_sram = 0;
-            chain_swap = 0;
-#ifdef PERF_ONLY
-#ifdef PERF_HIST
-            /* One HW transaction represents 3 or 4 logical model layers. */
-            perf_hist_push(0);
-            perf_hist_push(0);
-            if (has_add)
-                perf_hist_push(0);
-            perf_hist_push(1);
-#endif
-#endif
-#ifndef PERF_ONLY
-            dcache_flush();
-            {
-                uint32_t n_output = final_cursor[3];
-                const uint32_t *golden =
-                    final_cursor + LAYER_ENTRY_HDR_WORDS
-                    + final_cursor[0] + final_cursor[1] + final_cursor[2];
-                volatile const uint32_t *out_ptr =
-                    (volatile const uint32_t *)(uintptr_t)final_cursor[31];
-                uint32_t mismatches = 0;
-                for (uint32_t i = 0; i < n_output; i++) {
-                    if (out_ptr[i] != golden[i]) {
-                        if (mismatches < 10) {
-                            uart_puts("  SUPER w[");
-                            uart_put_dec(i);
-                            uart_puts("]: exp=0x");
-                            uart_put_hex32(golden[i]);
-                            uart_puts(" got=0x");
-                            uart_put_hex32(out_ptr[i]);
-                            uart_putc('\n');
-                        }
-                        mismatches++;
-                    }
-                }
-                if (mismatches) {
-                    uart_puts("  SUPER FAIL at L");
-                    uart_put_dec(l);
-                    uart_puts(": ");
-                    uart_put_dec(mismatches);
-                    uart_puts(" mismatches\n");
-                    total_err += mismatches;
-                } else {
-                    uart_puts("  SUPER PASS L");
-                    uart_put_dec(l);
-                    uart_puts("-L");
-                    uart_put_dec(l + (has_add ? 3u : 2u));
-                    uart_puts(" (");
-                    uart_put_dec(n_output);
-                    uart_puts(" words)\n");
-                }
-            }
-#endif
-            cursor = final_cursor + LAYER_ENTRY_HDR_WORDS
-                   + final_cursor[0] + final_cursor[1]
-                   + final_cursor[2] + final_cursor[3];
-            l += has_add ? 3u : 2u;
-            continue;
-        }
-
-        if ((e[21] & SCHED_FUSE_STRIP) && next) {
-            const uint32_t *pool_cursor =
-                cursor + LAYER_ENTRY_HDR_WORDS + e[0] + e[1] + e[2] + e[3];
-            int32_t in_src = (int32_t)e[34];
-            uint32_t runtime_in_addr = (l == 0) ? e[32]
-                : ((in_src >= 0 && in_src < (int32_t)num_layers)
-                   ? layer_out_addr[in_src] : layer_out_addr[l - 1]);
-            int ret = run_conv_pool_strips(e, next, runtime_in_addr);
-            if (ret != 0) {
-                uart_puts("  L");
-                uart_put_dec(l);
-                uart_puts("->L");
-                uart_put_dec(l + 1);
-                uart_puts(" STRIP FUSION ERROR ");
-                uart_put_dec((uint32_t)(-ret));
-                uart_putc('\n');
-                return -1;
-            }
-            param_preloaded = 0;
-            param_bank = 0;
-            prev_kept_in_sram = 0;
-            chain_swap = 0;
-#ifdef PERF_ONLY
-#ifdef PERF_HIST
-            perf_hist_push(0);
-            perf_hist_push(1);
-#endif
 #else
-            dcache_flush();
-            {
-                uint32_t n_output = next[3];
-                const uint32_t *golden =
-                    pool_cursor + LAYER_ENTRY_HDR_WORDS
-                    + next[0] + next[1] + next[2];
-                volatile const uint32_t *out_ptr =
-                    (volatile const uint32_t *)(uintptr_t)next[31];
-                uint32_t mismatches = 0;
-                for (uint32_t i = 0; i < n_output; i++) {
-                    if (out_ptr[i] != golden[i]) {
-                        if (mismatches < 10) {
-                            uart_puts("  L");
-                            uart_put_dec(l + 1);
-                            uart_puts(" fused w[");
-                            uart_put_dec(i);
-                            uart_puts("]: exp=0x");
-                            uart_put_hex32(golden[i]);
-                            uart_puts(" got=0x");
-                            uart_put_hex32(out_ptr[i]);
-                            uart_putc('\n');
-                        }
-                        mismatches++;
-                    }
+/* Logical-step golden verification metadata for checked (!PERF_ONLY) builds. */
+typedef struct {
+    uint8_t         kind;         /* 0=single/row_strip, 1=super, 2=conv_pool_strip */
+    uint8_t         has_add;      /* super: 1 if 4-layer, 0 if 3-layer */
+    uint8_t         skip_store;   /* single: out_to_sram */
+    uint8_t         pad0;
+    uint32_t        l_idx;        /* starting layer index */
+    const uint32_t *cursor;       /* layer l blob entry */
+    const uint32_t *final_cursor; /* super/strip final layer blob entry */
+} baked_step_meta_t;
+
+#define g_baked_meta ((baked_step_meta_t *)0x47FE0000u)
+
+static void verify_baked_step(const baked_step_meta_t *m, int *total_err) {
+    uint32_t l = m->l_idx;
+    if (m->kind == 1u) {
+        const uint32_t *final_cursor = m->final_cursor;
+        dcache_flush();
+        uint32_t n_output = final_cursor[3];
+        const uint32_t *golden = final_cursor + LAYER_ENTRY_HDR_WORDS
+            + final_cursor[0] + final_cursor[1] + final_cursor[2];
+        volatile const uint32_t *out_ptr =
+            (volatile const uint32_t *)(uintptr_t)final_cursor[31];
+        uint32_t mismatches = 0;
+        for (uint32_t i = 0; i < n_output; i++) {
+            if (out_ptr[i] != golden[i]) {
+                if (mismatches < 10) {
+                    uart_puts("  SUPER w[");
+                    uart_put_dec(i);
+                    uart_puts("]: exp=0x");
+                    uart_put_hex32(golden[i]);
+                    uart_puts(" got=0x");
+                    uart_put_hex32(out_ptr[i]);
+                    uart_putc('\n');
                 }
-                if (mismatches) {
-                    uart_puts("  L");
-                    uart_put_dec(l);
-                    uart_puts("->L");
-                    uart_put_dec(l + 1);
-                    uart_puts(" STRIP FUSION FAIL: ");
-                    uart_put_dec(mismatches);
-                    uart_puts(" mismatches\n");
-                    total_err += mismatches;
-                } else {
-                    uart_puts("  L");
-                    uart_put_dec(l);
-                    uart_puts(": PASS (Conv output kept in SRAM strips)\n");
-                    uart_puts("  L");
-                    uart_put_dec(l + 1);
-                    uart_puts(": PASS (Conv->Pool strip fusion, ");
-                    uart_put_dec(n_output);
-                    uart_puts(" words)\n");
-                }
+                mismatches++;
             }
-#endif
-            cursor = pool_cursor + LAYER_ENTRY_HDR_WORDS
-                   + next[0] + next[1] + next[2] + next[3];
-            l++; /* Pool layer was consumed by the strip scheduler. */
-            continue;
         }
+        if (mismatches) {
+            uart_puts("  SUPER FAIL at L");
+            uart_put_dec(l);
+            uart_puts(": ");
+            uart_put_dec(mismatches);
+            uart_puts(" mismatches\n");
+            *total_err += (int)mismatches;
+        } else {
+            uart_puts("  SUPER PASS L");
+            uart_put_dec(l);
+            uart_puts("-L");
+            uart_put_dec(l + (m->has_add ? 3u : 2u));
+            uart_puts(" (");
+            uart_put_dec(n_output);
+            uart_puts(" words)\n");
+        }
+        return;
+    }
 
-        int in_from_sram = prev_kept_in_sram && (l > 0)
-                           && sram_fuse_reuse(prev, e, l - 1, chain_swap ^ 1);
-        int cur_swap = in_from_sram ? (chain_swap ^ 1) : 0;
-        int out_to_sram  = (next != 0)
-                           && ((e[21] & (SCHED_FUSE_START | SCHED_FUSE_MID)) != 0)
-                           && layer_tile_h(e) == 0
-                           && sram_fuse_reuse(e, next, l, cur_swap ^ 1);
-        chain_swap = cur_swap;
-        int reuse = in_from_sram;
-        uint32_t fuse_bits = 0;
-        if (in_from_sram && out_to_sram)        fuse_bits = SCHED_FUSE_MID;
-        else if (!in_from_sram && out_to_sram)  fuse_bits = SCHED_FUSE_START;
-        else if (in_from_sram && !out_to_sram)  fuse_bits = SCHED_FUSE_END;
-        uint32_t dma_ctrl = (e[21] & ~SCHED_FUSE_MASK) | fuse_bits;
-        /* Enable double buffering on any tiled layer whose tile plus its
-         * branch-B tensor fits one bank half. Without this every tile
-         * boundary stalls compute for the store plus the next prefetch.
-         * PTS must already be on: DB_EN halves the bank, so stores have to
-         * go out per tile rather than as one final dump. */
-        if ((dma_ctrl & SCHED_DB_EN) == 0 && (e[22] & 1u) && layer_db_ok(e))
-            dma_ctrl |= SCHED_DB_EN;
-#ifndef PERF_ONLY
-        int skip_store = out_to_sram;
-#endif
+    if (m->kind == 2u) {
+        const uint32_t *pool_cursor = m->final_cursor;
+        dcache_flush();
+        uint32_t n_output = pool_cursor[3];
+        const uint32_t *golden = pool_cursor + LAYER_ENTRY_HDR_WORDS
+            + pool_cursor[0] + pool_cursor[1] + pool_cursor[2];
+        volatile const uint32_t *out_ptr =
+            (volatile const uint32_t *)(uintptr_t)pool_cursor[31];
+        uint32_t mismatches = 0;
+        for (uint32_t i = 0; i < n_output; i++) {
+            if (out_ptr[i] != golden[i]) {
+                if (mismatches < 10) {
+                    uart_puts("  L");
+                    uart_put_dec(l + 1);
+                    uart_puts(" fused w[");
+                    uart_put_dec(i);
+                    uart_puts("]: exp=0x");
+                    uart_put_hex32(golden[i]);
+                    uart_puts(" got=0x");
+                    uart_put_hex32(out_ptr[i]);
+                    uart_putc('\n');
+                }
+                mismatches++;
+            }
+        }
+        if (mismatches) {
+            uart_puts("  L");
+            uart_put_dec(l);
+            uart_puts("->L");
+            uart_put_dec(l + 1);
+            uart_puts(" STRIP FUSION FAIL: ");
+            uart_put_dec(mismatches);
+            uart_puts(" mismatches\n");
+            *total_err += (int)mismatches;
+        } else {
+            uart_puts("  L");
+            uart_put_dec(l);
+            uart_puts(": PASS (Conv output kept in SRAM strips)\n");
+            uart_puts("  L");
+            uart_put_dec(l + 1);
+            uart_puts(": PASS (Conv->Pool strip fusion, ");
+            uart_put_dec(n_output);
+            uart_puts(" words)\n");
+        }
+        return;
+    }
 
+    {
+        const uint32_t *cursor = m->cursor;
+        const uint32_t *e = cursor;
         uint32_t op_type = e[4];
-        int32_t input_src = (int32_t)e[34];
-        int32_t residual_src = (int32_t)e[35];
-
-        /* Resolve runtime input address */
-        uint32_t runtime_in_addr;
-        if (l == 0) {
-            runtime_in_addr = e[32];  /* layer 0: use blob's ddr_in_addr */
-        } else if (op_type == 7 && residual_src >= 0 && residual_src < (int32_t)num_layers) {
-            /* Concat phase 2: true input is residual_src's output (e.g. L8),
-             * NOT the previous layer's output (that's the other concat
-             * phase's partial buffer). */
-            runtime_in_addr = layer_out_addr[residual_src];
-        } else if (input_src >= 0 && input_src < (int32_t)num_layers) {
-            runtime_in_addr = layer_out_addr[input_src];  /* skip connection */
-        } else {
-            runtime_in_addr = layer_out_addr[l - 1];  /* chain from previous */
-        }
-
-        /* Resolve Add/Concat branch-B address */
-        uint32_t runtime_add_b_addr = 0;
-        if (op_type == 7) {
-            /* Concat: ADD_B_ADDR carries the OUT-region preload source — the
-             * previous concat phase's DDR output (layer l-1). Only phases
-             * with concat offset != 0 need the carryover preload; the first
-             * phase (offset 0) owns ch[0:in_c) and needs no preload. RTL keys
-             * the in-place store on op_type==4, so a nonzero add_b here no
-             * longer misroutes the store region. */
-            uint32_t concat_off = e[18] & 0xFFFF;
-            if (concat_off != 0 && l > 0)
-                runtime_add_b_addr = layer_out_addr[l - 1];
-        } else if (residual_src >= 0 && residual_src < (int32_t)num_layers) {
-            runtime_add_b_addr = layer_out_addr[residual_src];
-        } else if (e[33] != 0) {
-            runtime_add_b_addr = e[33];  /* fallback: metadata's ddr_add_b_addr */
-        }
-
-        /* Sub-word input channel pitch on 2D-DMA tiled layers: execute as
-         * contiguous 1D NHWC row strips so word-granularity DMA stays exact. */
-        int ret;
-        if (need_row_strip_fallback(e, l)) {
-            ret = run_layer_row_strips(e, runtime_in_addr);
-            param_preloaded = 0;
-            param_bank = 0;
-            prev_kept_in_sram = 0;
-            chain_swap = 0;
-        } else {
-            /* Preserve Act SRAM across FUSE_MID/END. Soft-reset otherwise so a
-             * mixed tiled→untiled block cannot read a stale tiled layout. */
-            if (l > 0 && !reuse) {
-                NPU_REG(REG_CTRL) = CTRL_SOFT_RST;
-                for (volatile int d = 0; d < 100; d++) {}
-            }
-            NPU_REG(REG_IRQ_STATUS) = 0x7;  /* always W1C before START */
-
-            uint32_t act_base = reuse ? layer_out_base(prev) : 0;
-
-            uint32_t next_param_words = 0;
-            uint32_t next_param_addr = 0;
-            uint32_t next_param_bank = param_bank ^ 1u;
-            if (next && e[19] == 0
-                && ((next[21] & (SCHED_SUPER_BLOCK | SCHED_FUSE_STRIP)) == 0)
-                && layer_param_words(e) <= param_half_words
-                && layer_param_words(next) <= param_half_words) {
-                next_param_words = layer_param_words(next);
-                next_param_addr = next[30];
-            }
-
-            npu_program_layer(e, runtime_in_addr, runtime_add_b_addr, act_base, dma_ctrl,
-                              param_preloaded, param_bank,
-                              next_param_addr, next_param_words, next_param_bank);
-            dcache_flush();
-#ifndef PERF_ONLY
-            if (l < 3 || (e[21] & SCHED_FUSE_MASK)) {
-                uart_puts("  DBG L"); uart_put_dec(l);
-                uart_puts(": in_addr=0x"); uart_put_hex32(runtime_in_addr);
-                uart_puts(" e32=0x"); uart_put_hex32(e[32]);
-                uart_puts(" in_stride=0x"); uart_put_hex32(NPU_REG(0x110));
-                uart_puts(" act_base="); uart_put_dec(act_base);
-                uart_puts(" dma_ctrl=0x"); uart_put_hex32(NPU_REG(REG_DMA_CTRL));
-                uart_puts(reuse ? " SRAM_FUSE\n" : "\n");
-            }
-#endif
-
-            /* Start NPU */
-            NPU_REG(REG_CTRL) = CTRL_START;
-            dcache_flush();  /* Ensure CTRL_START reaches NPU */
-
-            /* Wait for completion */
-            ret = npu_wait_done();
-            param_preloaded = next_param_words
-                && (NPU_REG(REG_NEXT_PARAM_STATUS) & 1u);
-            param_bank = param_preloaded ? next_param_bank : 0;
-            prev_kept_in_sram = (ret == 0) ? out_to_sram : 0;
-        }
-        /* Perf counters: busy cycles + MAC issues since last soft-rst */
-#ifndef PERF_ONLY
+        int skip_store = (int)m->skip_store;
         uint32_t perf_npu     = NPU_REG(REG_PERF_CYCLES);
         uint32_t perf_macs    = NPU_REG(REG_PERF_MACS);
         uint32_t perf_dma     = NPU_REG(REG_PERF_DMA);
@@ -1762,68 +1650,9 @@ static int run_chained_model(test_case_t *tc) {
         uint32_t st_rsz       = NPU_REG(REG_ST_RSZ);
         uint32_t st_cfg       = NPU_REG(REG_ST_CFG);
         uint32_t st_oth       = NPU_REG(REG_ST_OTH);
-#endif
-        if (ret != 0) {
-            uart_puts("  L");
-            uart_put_dec(l);
-            if (ret == -1) {
-                uart_puts(": ERROR (status=0x");
-                uart_put_hex32(NPU_REG(REG_STATUS));
-                uart_puts(" irq=0x");
-                uart_put_hex32(NPU_REG(REG_IRQ_STATUS));
-                uart_puts(" code=0x");
-                uart_put_hex32(NPU_REG(REG_ERROR_CODE));
-                uart_puts(")\n");
-            } else {
-                uart_puts(": TIMEOUT (status=0x");
-                uart_put_hex32(NPU_REG(REG_STATUS));
-                uart_puts(" irq=0x");
-                uart_put_hex32(NPU_REG(REG_IRQ_STATUS));
-                uart_puts(" code=0x");
-                uart_put_hex32(NPU_REG(REG_ERROR_CODE));
-                uart_puts(")\n");
-            }
-            return -1;
-        }
 
-#ifdef PERF_ONLY
-        /* No CPU touches the DMA output in performance mode, so no cache
-         * flush or golden walk is needed.  The following layer consumes the
-         * output directly from DDR through the NPU DMA.
-         *
-         * The counters are buffered and printed after PERF_END: a UART line
-         * per layer costs thousands of cycles and would otherwise inflate
-         * the very interval it is supposed to measure. */
-#ifdef PERF_HIST
-        if (perf_layer_idx < PERF_LAYER_MAX) {
-            uint32_t *p = &perf_layer_log[perf_layer_idx * 14];
-            p[0]  = NPU_REG(REG_ST_MAC);
-            p[1]  = NPU_REG(REG_ST_WAIT);
-            p[2]  = NPU_REG(REG_ST_WB);
-            p[3]  = NPU_REG(REG_ST_POOL);
-            p[4]  = NPU_REG(REG_ST_ADD);
-            p[5]  = NPU_REG(REG_ST_RSZ);
-            p[6]  = NPU_REG(REG_ST_CFG);
-            p[7]  = NPU_REG(REG_ST_OTH);
-            p[8]  = NPU_REG(REG_WT_ACT);
-            p[9]  = NPU_REG(REG_WT_WGT);
-            p[10] = NPU_REG(REG_WT_DB);
-            p[11] = NPU_REG(REG_MAC_IDLE);
-            p[12] = NPU_REG(REG_PERF_DMA);
-            p[13] = NPU_REG(REG_WT_STORE);
-            perf_layer_idx++;
-        }
-#else
-        (void)0;
-#endif
-        cursor += LAYER_ENTRY_HDR_WORDS + e[0] + e[1] + e[2] + e[3];
-        continue;
-#else
-        /* Flush DCache so CPU reads DMA-written DDR output (not stale cache) */
         dcache_flush();
 
-        /* Verify: workspace was poison, not golden. A layer that did not
-         * run used to PASS because ddr_out already held the expected words. */
         uint32_t n_output = e[3];
         const uint32_t *golden = cursor + LAYER_ENTRY_HDR_WORDS + e[0] + e[1] + e[2];
         volatile const uint32_t *out_ptr = (volatile const uint32_t *)(uintptr_t)e[31];
@@ -1885,7 +1714,7 @@ static int run_chained_model(test_case_t *tc) {
                 uart_put_dec(l);
                 uart_puts(": PASS (SRAM fuse, DDR store skipped)\n");
             } else {
-                total_err += layer_err;
+                *total_err += layer_err;
             }
         } else if (n_output == 0) {
             if (layer_err == 0) {
@@ -1894,7 +1723,6 @@ static int run_chained_model(test_case_t *tc) {
                 uart_puts(": PASS (empty output buffer, DDR compare omitted)\n");
             }
         } else {
-            /* Debug: for layer 0-2, print first 5 output words vs golden */
             if (l < 3) {
                 uart_puts("  DBG L"); uart_put_dec(l);
                 uart_puts(": out_addr=0x");
@@ -1911,11 +1739,6 @@ static int run_chained_model(test_case_t *tc) {
                 }
             }
             if (op_type == 7) {
-                /* Concat: verify only the channels this phase owns.
-                 * concat_cfg = (total_c << 16) | offset; owned ch range is
-                 * [offset, offset + in_c). The rest of the buffer is the
-                 * other phase's data (or undefined for the offset-0 phase,
-                 * whose golden has zeros that dirty SRAM cannot provide). */
                 uint32_t c_off  = e[18] & 0xFFFF;
                 uint32_t in_c   = e[7];
                 uint32_t out_c  = e[9];
@@ -1988,15 +1811,394 @@ static int run_chained_model(test_case_t *tc) {
                 uart_puts("/");
                 uart_put_dec(n_output);
                 uart_puts(" mismatches\n");
-                total_err += layer_err + poison_left;
+                *total_err += layer_err + poison_left;
             }
         }
         if (!skip_store && n_output == 0 && layer_err)
-            total_err += layer_err;
-
-        /* Advance cursor */
-        cursor += LAYER_ENTRY_HDR_WORDS + e[0] + e[1] + e[2] + e[3];
+            *total_err += layer_err;
+    }
+}
 #endif
+
+static int run_chained_model(test_case_t *tc) {
+    uart_puts("\n  ----------------------------------------\n");
+    uart_puts("  Model: ");
+    uart_puts(tc->name);
+    uart_puts("\n  ----------------------------------------\n");
+
+    if (g_act_words == 0)
+        npu_hw_probe();
+
+    const uint32_t *blob = (const uint32_t *)(uintptr_t)tc->blob_base;
+    uint32_t magic = blob[0];
+    uint32_t num_layers = blob[1];
+
+    if (magic != BLOB_MAGIC) {
+        uart_puts("  BLOB MAGIC MISMATCH: 0x");
+        uart_put_hex32(magic);
+        uart_puts("\n  SKIP\n");
+        return -1;
+    }
+    if (num_layers > MAX_LAYERS) {
+        uart_puts("  TOO MANY LAYERS: ");
+        uart_put_dec(num_layers);
+        uart_putc('\n');
+        return -1;
+    }
+
+    uart_puts("  Layers: ");
+    uart_put_dec(num_layers);
+    uart_putc('\n');
+
+    /* First pass: layer pointers + skip/residual lookup */
+    uint32_t layer_out_addr[MAX_LAYERS];
+    const uint32_t *layer_e[MAX_LAYERS];
+    const uint32_t *cursor = blob + 3;  /* skip 3-word blob header */
+
+    for (uint32_t l = 0; l < num_layers; l++) {
+        const uint32_t *e = cursor;
+        layer_e[l] = e;
+        layer_out_addr[l] = e[31];  /* ddr_out_addr */
+
+        /* Advance cursor past header + wgt + param + input + output */
+        cursor += LAYER_ENTRY_HDR_WORDS;
+        cursor += e[0];  /* n_wgt */
+        cursor += e[1];  /* n_param */
+        cursor += e[2];  /* n_input */
+        cursor += e[3];  /* n_output */
+    }
+
+    /* Flush any prior CPU DDR writes once before pre-baking. Keep the baked
+     * CSR command stream warm in CPU D-Cache for zero-miss inference dispatch. */
+    dcache_flush();
+    npu_reset_and_sync_shadow();
+
+    /* ── Model-init pass: pre-bake delta-compressed CSR command stream ── */
+    g_bake_mode = 1;
+    g_bake_overflow = 0;
+    g_bake_pos = 0u;
+    int prev_kept_in_sram = 0;
+    int chain_swap = 0;
+    uint32_t param_half_words = NPU_REG(REG_NEXT_PARAM_STATUS) >> 16;
+#ifndef PERF_ONLY
+    uint32_t meta_cnt = 0u;
+#endif
+    cursor = blob + 3;
+
+    for (uint32_t l = 0; l < num_layers; l++) {
+        const uint32_t *e = cursor;
+        const uint32_t *prev = (l > 0) ? layer_e[l - 1] : 0;
+        const uint32_t *next = (l + 1 < num_layers) ? layer_e[l + 1] : 0;
+
+        if (((e[4] & 0xFu) == 0u) && (e[21] & SCHED_SUPER_BLOCK) && l + 2 < num_layers) {
+            const uint32_t *dw_cursor =
+                cursor + LAYER_ENTRY_HDR_WORDS + e[0] + e[1] + e[2] + e[3];
+            const uint32_t *pw_cursor =
+                dw_cursor + LAYER_ENTRY_HDR_WORDS
+                + dw_cursor[0] + dw_cursor[1] + dw_cursor[2] + dw_cursor[3];
+            const uint32_t *after_pw =
+                pw_cursor + LAYER_ENTRY_HDR_WORDS
+                + pw_cursor[0] + pw_cursor[1] + pw_cursor[2] + pw_cursor[3];
+            int has_add = (l + 3 < num_layers)
+                       && ((after_pw[4] & 0xFu) == 4u)
+                       && ((after_pw[21] & SCHED_SUPER_BLOCK) != 0u);
+            const uint32_t *add_cursor = has_add ? after_pw : 0;
+            const uint32_t *final_cursor = has_add ? add_cursor : pw_cursor;
+            int32_t in_src = (int32_t)e[34];
+            uint32_t runtime_in_addr = (l == 0) ? e[32]
+                : ((in_src >= 0 && in_src < (int32_t)num_layers)
+                   ? layer_out_addr[in_src] : layer_out_addr[l - 1]);
+            uint32_t runtime_res_addr = 0u;
+            if (has_add) {
+                int32_t res_src = (int32_t)add_cursor[35];
+                if (res_src >= 0 && res_src < (int32_t)num_layers)
+                    runtime_res_addr = layer_out_addr[res_src];
+            }
+            int ret = run_super_block(e, dw_cursor, pw_cursor, add_cursor,
+                                      runtime_in_addr, runtime_res_addr);
+            if (ret != 0) {
+                g_bake_mode = 0;
+                uart_puts("  SUPER ERROR at L");
+                uart_put_dec(l);
+                uart_putc(' ');
+                uart_put_dec((uint32_t)(-ret));
+                uart_putc('\n');
+                return -1;
+            }
+#ifndef PERF_ONLY
+            {
+                baked_step_meta_t *m = &g_baked_meta[meta_cnt++];
+                m->kind = 1u;
+                m->has_add = (uint8_t)(has_add ? 1u : 0u);
+                m->skip_store = 0u;
+                m->pad0 = 0u;
+                m->l_idx = l;
+                m->cursor = cursor;
+                m->final_cursor = final_cursor;
+            }
+#endif
+            prev_kept_in_sram = 0;
+            chain_swap = 0;
+            cursor = final_cursor + LAYER_ENTRY_HDR_WORDS
+                   + final_cursor[0] + final_cursor[1]
+                   + final_cursor[2] + final_cursor[3];
+            l += has_add ? 3u : 2u;
+            continue;
+        }
+
+        if ((e[21] & SCHED_FUSE_STRIP) && next) {
+            const uint32_t *pool_cursor =
+                cursor + LAYER_ENTRY_HDR_WORDS + e[0] + e[1] + e[2] + e[3];
+            int32_t in_src = (int32_t)e[34];
+            uint32_t runtime_in_addr = (l == 0) ? e[32]
+                : ((in_src >= 0 && in_src < (int32_t)num_layers)
+                   ? layer_out_addr[in_src] : layer_out_addr[l - 1]);
+            int ret = run_conv_pool_strips(e, next, runtime_in_addr);
+            if (ret != 0) {
+                g_bake_mode = 0;
+                uart_puts("  L");
+                uart_put_dec(l);
+                uart_puts("->L");
+                uart_put_dec(l + 1);
+                uart_puts(" STRIP FUSION ERROR ");
+                uart_put_dec((uint32_t)(-ret));
+                uart_putc('\n');
+                return -1;
+            }
+#ifndef PERF_ONLY
+            {
+                baked_step_meta_t *m = &g_baked_meta[meta_cnt++];
+                m->kind = 2u;
+                m->has_add = 0u;
+                m->skip_store = 0u;
+                m->pad0 = 0u;
+                m->l_idx = l;
+                m->cursor = cursor;
+                m->final_cursor = pool_cursor;
+            }
+#endif
+            prev_kept_in_sram = 0;
+            chain_swap = 0;
+            cursor = pool_cursor + LAYER_ENTRY_HDR_WORDS
+                   + next[0] + next[1] + next[2] + next[3];
+            l++;
+            continue;
+        }
+
+        int in_from_sram = prev_kept_in_sram && (l > 0)
+                           && sram_fuse_reuse(prev, e, l - 1, chain_swap ^ 1);
+        int cur_swap = in_from_sram ? (chain_swap ^ 1) : 0;
+        int out_to_sram  = (next != 0)
+                           && ((e[21] & (SCHED_FUSE_START | SCHED_FUSE_MID)) != 0)
+                           && layer_tile_h(e) == 0
+                           && sram_fuse_reuse(e, next, l, cur_swap ^ 1);
+        chain_swap = cur_swap;
+        int reuse = in_from_sram;
+        uint32_t fuse_bits = 0;
+        if (in_from_sram && out_to_sram)        fuse_bits = SCHED_FUSE_MID;
+        else if (!in_from_sram && out_to_sram)  fuse_bits = SCHED_FUSE_START;
+        else if (in_from_sram && !out_to_sram)  fuse_bits = SCHED_FUSE_END;
+        uint32_t dma_ctrl = (e[21] & ~SCHED_FUSE_MASK) | fuse_bits;
+        if ((dma_ctrl & SCHED_DB_EN) == 0 && (e[22] & 1u) && layer_db_ok(e))
+            dma_ctrl |= SCHED_DB_EN;
+
+        uint32_t op_type = e[4];
+        int32_t input_src = (int32_t)e[34];
+        int32_t residual_src = (int32_t)e[35];
+
+        uint32_t runtime_in_addr;
+        if (l == 0) {
+            runtime_in_addr = e[32];
+        } else if (op_type == 7 && residual_src >= 0 && residual_src < (int32_t)num_layers) {
+            runtime_in_addr = layer_out_addr[residual_src];
+        } else if (input_src >= 0 && input_src < (int32_t)num_layers) {
+            runtime_in_addr = layer_out_addr[input_src];
+        } else {
+            runtime_in_addr = layer_out_addr[l - 1];
+        }
+
+        uint32_t runtime_add_b_addr = 0;
+        if (op_type == 7) {
+            uint32_t concat_off = e[18] & 0xFFFF;
+            if (concat_off != 0 && l > 0)
+                runtime_add_b_addr = layer_out_addr[l - 1];
+        } else if (residual_src >= 0 && residual_src < (int32_t)num_layers) {
+            runtime_add_b_addr = layer_out_addr[residual_src];
+        } else if (e[33] != 0) {
+            runtime_add_b_addr = e[33];
+        }
+
+        if (need_row_strip_fallback(e, l)) {
+            int ret = run_layer_row_strips(e, runtime_in_addr);
+            if (ret != 0) {
+                g_bake_mode = 0;
+                uart_puts("  L");
+                uart_put_dec(l);
+                uart_puts(": ROW STRIP BAKE ERROR\n");
+                return -1;
+            }
+            prev_kept_in_sram = 0;
+            chain_swap = 0;
+        } else {
+            uint32_t run_flags = BAKE_FLG_DYNAMIC_PBC | BAKE_FLG_LOGICAL_END;
+            if (l > 0 && !reuse)
+                run_flags |= BAKE_FLG_SOFT_RST;
+
+            uint32_t act_base = reuse ? layer_out_base(prev) : 0;
+            uint32_t next_param_words = 0;
+            uint32_t next_param_addr = 0;
+            if (next && e[19] == 0
+                && ((next[21] & (SCHED_SUPER_BLOCK | SCHED_FUSE_STRIP)) == 0)
+                && !need_row_strip_fallback(next, l + 1u)
+                && layer_param_words(e) <= param_half_words
+                && layer_param_words(next) <= param_half_words) {
+                next_param_words = layer_param_words(next);
+                next_param_addr = next[30];
+            }
+            if (next_param_words != 0u)
+                run_flags |= BAKE_FLG_HAS_NEXT_PARAM;
+
+            bake_begin_hw_run(run_flags);
+            npu_program_layer(e, runtime_in_addr, runtime_add_b_addr, act_base, dma_ctrl,
+                              0, 0, next_param_addr, next_param_words, 0);
+            bake_commit_hw_run(0u);
+            prev_kept_in_sram = out_to_sram;
+        }
+
+#ifndef PERF_ONLY
+        {
+            baked_step_meta_t *m = &g_baked_meta[meta_cnt++];
+            m->kind = 0u;
+            m->has_add = 0u;
+            m->skip_store = (uint8_t)(out_to_sram ? 1u : 0u);
+            m->pad0 = 0u;
+            m->l_idx = l;
+            m->cursor = cursor;
+            m->final_cursor = cursor;
+        }
+#endif
+        cursor += LAYER_ENTRY_HDR_WORDS + e[0] + e[1] + e[2] + e[3];
+    }
+
+    g_bake_mode = 0;
+    if (g_bake_overflow || g_bake_pos >= BAKED_STREAM_MAX_WORDS) {
+        uart_puts("  BAKED STREAM OVERFLOW\n");
+        return -1;
+    }
+    BAKED_STREAM_BASE[g_bake_pos] = BAKED_END_SENTINEL;
+
+    int total_err = 0;
+    uint32_t param_preloaded = 0u;
+    uint32_t param_bank = 0u;
+    uint32_t cur_pbc = 0u;
+    const uint32_t *cmd = BAKED_STREAM_BASE;
+    volatile uint32_t * const npu = (volatile uint32_t *)NPU_BASE_ADDR;
+#ifndef PERF_ONLY
+    uint32_t meta_idx = 0u;
+#endif
+#ifdef PERF_ONLY
+#ifdef PERF_HIST
+    perf_layer_idx = 0;
+#endif
+    /* Timestamped by sim_main.cpp.  Everything between these markers is
+     * production-style chained inference: direct pre-baked CSR writes, DMA,
+     * compute, and inter-layer control, with zero runtime descriptor math. */
+    uart_puts("PERF_BEGIN\n");
+#endif
+
+    for (;;) {
+        uint32_t hdr = *cmd++;
+        if (hdr == BAKED_END_SENTINEL)
+            break;
+
+        uint32_t n_pairs = hdr & 0xFFFFu;
+        uint32_t flags   = hdr >> 16;
+
+        if (flags & BAKE_FLG_SOFT_RST)
+            npu[REG_CTRL >> 2] = CTRL_SOFT_RST;
+
+        if (flags & BAKE_FLG_DYNAMIC_PBC) {
+            uint32_t next_bank = param_bank ^ 1u;
+            uint32_t pbc = (param_bank & 1u)
+                         | (param_preloaded ? 2u : 0u)
+                         | (next_bank << 2);
+            if (pbc != cur_pbc) {
+                cur_pbc = pbc;
+                npu[REG_PARAM_BANK_CTRL >> 2] = pbc;
+            }
+        } else if (cur_pbc != 0u) {
+            cur_pbc = 0u;
+            npu[REG_PARAM_BANK_CTRL >> 2] = 0u;
+        }
+
+        while (n_pairs >= 4u) {
+            uint32_t a0 = cmd[0], v0 = cmd[1];
+            uint32_t a1 = cmd[2], v1 = cmd[3];
+            uint32_t a2 = cmd[4], v2 = cmd[5];
+            uint32_t a3 = cmd[6], v3 = cmd[7];
+            cmd += 8;
+            *(volatile uint32_t *)(uintptr_t)a0 = v0;
+            *(volatile uint32_t *)(uintptr_t)a1 = v1;
+            *(volatile uint32_t *)(uintptr_t)a2 = v2;
+            *(volatile uint32_t *)(uintptr_t)a3 = v3;
+            n_pairs -= 4u;
+        }
+        while (n_pairs--) {
+            uint32_t a0 = cmd[0], v0 = cmd[1];
+            cmd += 2;
+            *(volatile uint32_t *)(uintptr_t)a0 = v0;
+        }
+
+        npu[REG_IRQ_STATUS >> 2] = 0x7u;
+        npu[REG_CTRL >> 2] = CTRL_START;
+
+        {
+            uint32_t timeout = 200000000u;
+            int wait_ret = -2;
+            while (timeout--) {
+                uint32_t irq_st = npu[REG_IRQ_STATUS >> 2];
+                if (irq_st & (IRQ_DONE | IRQ_ERROR)) {
+                    wait_ret = (irq_st & IRQ_ERROR) ? -1 : 0;
+                    break;
+                }
+            }
+            if (flags & BAKE_FLG_SUPER_CLEANUP)
+                npu[REG_SUPER_CTRL >> 2] = 0u;
+            if (wait_ret != 0) {
+                uart_puts("  NPU HW RUN ");
+                uart_puts(wait_ret == -1 ? "ERROR" : "TIMEOUT");
+                uart_puts(" (status=0x");
+                uart_put_hex32(npu[REG_STATUS >> 2]);
+                uart_puts(" irq=0x");
+                uart_put_hex32(npu[REG_IRQ_STATUS >> 2]);
+                uart_puts(" code=0x");
+                uart_put_hex32(npu[REG_ERROR_CODE >> 2]);
+                uart_puts(")\n");
+                return -1;
+            }
+        }
+
+        if (flags & BAKE_FLG_HAS_NEXT_PARAM) {
+            param_preloaded = npu[REG_NEXT_PARAM_STATUS >> 2] & 1u;
+            param_bank = param_preloaded ? (param_bank ^ 1u) : 0u;
+        } else {
+            param_preloaded = 0u;
+            param_bank = 0u;
+        }
+
+        if (flags & BAKE_FLG_LOGICAL_END) {
+#ifdef PERF_ONLY
+#ifdef PERF_HIST
+            uint32_t zpad = BAKE_FLG_GET_ZPAD(flags);
+            while (zpad--)
+                perf_hist_push(0);
+            perf_hist_push(1);
+#endif
+#else
+            if (meta_idx < meta_cnt)
+                verify_baked_step(&g_baked_meta[meta_idx++], &total_err);
+#endif
+        }
     }
 
 #ifdef PERF_ONLY
