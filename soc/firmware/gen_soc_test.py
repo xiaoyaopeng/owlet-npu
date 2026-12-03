@@ -241,26 +241,42 @@ def enable_conv_pool_strip_fusion(meta, data):
     return True
 
 
+def _conv_mac_passes(oh, ow, th, tw, grp):
+    rp = max(1, ROW_LANES // max(1, grp))
+    if th <= 0 or tw <= 0:
+        return (oh * ow + rp - 1) // rp
+    nh = (oh + th - 1) // th
+    nw = (ow + tw - 1) // tw
+    total = 0
+    for ty in range(nh):
+        hc = min(th, oh - ty * th)
+        for tx in range(nw):
+            wc = min(tw, ow - tx * tw)
+            total += (hc * wc + rp - 1) // rp
+    return total
+
+
 def untile_sram_resident_layers(meta, standalone_layer=-1):
     """Untile layers whose full input and output tensors fit an elastic IFM/OFM split.
 
     Checked-in legacy metadata spatially tiled layers under fixed 32KB/48KB banks
-    or whenever weights exceeded 80 KB. With the 5x16KB (80 KB) elastic pool,
-    asymmetric layers (e.g. 56KB->14KB stride-2 downsample or 14KB->56KB expand)
-    fit completely on-chip in a single untiled pass with zero halo/weight reloads.
+    or whenever weights exceeded 80 KB. With the 5x16KB (80 KB) elastic pool and
+    dual-bank weight+param ping-pong, layers whose activations fit on-chip run in
+    a single untiled pass with zero halo or tile-major weight reloads.
     """
     changed = []
     max_param_ch = (PARAM_KB * 1024) // 16
+    eff_bw = max(2.0, _profile().ext_bw_bytes * 0.55)
     for i, m in enumerate(meta):
         op = m.get('op_type')
         if i == 0 or i == standalone_layer or op not in (0, 1, 3, 4, 5):
             continue
         if m.get('tile_h', 0) == 0 or (m.get('sched_ctrl', 0) & 0xAE):
             continue
-        if m.get('store_mode', 0) & 2:
+        if op != 0 and (m.get('store_mode', 0) & 2):
             continue
         eb = 2 if m.get('data_type', 0) else 1
-        if op in (0, 1) and m.get('out_c', 0) > max_param_ch:
+        if op == 1 and m.get('out_c', 0) > max_param_ch:
             continue
         if op == 1:
             if (m['out_h'] == 1 and m['out_w'] == 1
@@ -293,7 +309,36 @@ def untile_sram_resident_layers(meta, standalone_layer=-1):
         for wb in wb_cands:
             wgt_cap = _profile().resolve_wgt_bytes(wb) if _pool_aligned() else WGT_SRAM_BYTES
             if raw_wgt > wgt_cap:
-                continue
+                if op != 0 or wgt_cap < WGT_SRAM_BYTES:
+                    continue
+                kd = m['kernel_h'] * m['kernel_w'] * m['in_c']
+                cur_grp = _row_group_channels(kd, eb, wgt_cap)
+                if cur_grp <= 0:
+                    continue
+                oc = m['out_c']
+                oh, ow = m['out_h'], m['out_w']
+                th, tw = m['tile_h'], m['tile_w']
+                ntiles = max(1, m.get('tile_num_h', 1)) * max(1, m.get('tile_num_w', 1))
+                u_half = _row_group_channels(kd, eb, wgt_cap // 2)
+                lanes_goal = (ROW_LANES // 2) if eb == 2 else ROW_LANES
+                u_grp = (u_half if (0 < u_half < cur_grp and u_half < oc
+                                    and oh * ow * u_half >= lanes_goal)
+                         else cur_grp)
+                u_grps = (oc + u_grp - 1) // u_grp
+                u_mac = _conv_mac_passes(oh, ow, 0, 0, u_grp) * u_grps * kd
+                u_wpp = (u_grp * kd * eb <= wgt_cap // 2)
+                u_stall = (0 if u_wpp else (u_grps - 1) * (u_grp * kd * eb) / eff_bw)
+                c_grps = (oc + cur_grp - 1) // cur_grp
+                c_mac = _conv_mac_passes(oh, ow, th, tw, cur_grp) * c_grps * kd
+                c_wpp = (cur_grp * kd * eb <= wgt_cap // 2)
+                if m.get('store_mode', 0) & 2:
+                    c_stall = ((0 if c_wpp else (c_grps - 1) * (cur_grp * kd * eb) / eff_bw)
+                               + (c_grps - 1) * (raw_in / max(1, ntiles)) / eff_bw)
+                else:
+                    c_stall = ((ntiles - 1) * (raw_wgt / eff_bw)
+                               + (0 if c_wpp else (c_grps - 1) * (cur_grp * kd * eb) / eff_bw))
+                if u_mac + u_stall > c_mac + c_stall:
+                    continue
             for b_code, ib, ob in _act_pool_splits(wb):
                 if need_in <= ib and full_out <= ob:
                     picked_b = b_code
@@ -493,6 +538,124 @@ def retile_for_double_buffer(meta, model_name):
         changed.append((i, old, (th, tw), f"b={b_code}/w={w_code}"))
     if changed:
         print(f"  {model_name} DB/elastic re-tiles: {changed}")
+
+
+def optimize_group_major_db(meta, model_name):
+    """Jointly optimize (tile_h, tile_w, ifm_banks, wgt_pp) on multi-tile group-major convs."""
+    profile = _profile()
+    eff_bw = max(2.0, profile.ext_bw_bytes * 0.55)
+
+    def _eval(oh, ow, ic, oc, kh_e, kw_e, sh, sw, kd, eb, wcap, grp, th, tw, db_flag):
+        rp = max(1, ROW_LANES // max(1, grp))
+        grps = (oc + grp - 1) // grp
+        nh = (oh + th - 1) // th
+        nw = (ow + tw - 1) // tw
+        nt = nh * nw
+        mac_passes = 0
+        total_in_b = 0
+        intra_unhidden = 0.0
+        t0_in_b = (((min(th, oh) - 1) * sh + kh_e)
+                   * ((min(tw, ow) - 1) * sw + kw_e) * ic * eb)
+        for ty in range(nh):
+            hc = min(th, oh - ty * th)
+            ihc = (hc - 1) * sh + kh_e
+            for tx in range(nw):
+                wc = min(tw, ow - tx * tw)
+                iwc = (wc - 1) * sw + kw_e
+                p = (hc * wc + rp - 1) // rp
+                mac_passes += p
+                ib_t = ihc * iwc * ic * eb
+                total_in_b += ib_t
+                if not (ty == 0 and tx == 0):
+                    ld_c = ib_t / eff_bw + 80.0
+                    mc_c = p * kd
+                    intra_unhidden += max(0.0, ld_c - mc_c) if db_flag else ld_c
+        mac_cyc = mac_passes * grps * kd
+        wgt_pp = (grp * kd * eb <= wcap // 2)
+        wgt_stall = 0.0 if wgt_pp else (grps - 1) * (grp * kd * eb) / eff_bw
+        t0_stall = (grps - 1) * (t0_in_b / eff_bw + 100.0) + (t0_in_b / eff_bw)
+        ovh = nt * grps * (55.0 if db_flag else 90.0) + (total_in_b * grps) / (eff_bw * 32.0)
+        return mac_cyc + wgt_stall + t0_stall + grps * intra_unhidden + ovh
+
+    changed = []
+    for i, m in enumerate(meta):
+        if i == 0 or m.get('op_type') != 0 or m.get('tile_h', 0) == 0:
+            continue
+        if (m.get('sched_ctrl', 0) & 0xAE) or not (m.get('store_mode', 0) & 2):
+            continue
+        nt0 = max(1, m.get('tile_num_h', 1)) * max(1, m.get('tile_num_w', 1))
+        if nt0 <= 1 or m.get('wgt_per_oc_words', 0) == 0:
+            continue
+        eb = 2 if m.get('data_type', 0) else 1
+        ic, oc = m['in_c'], m['out_c']
+        oh, ow = m['out_h'], m['out_w']
+        kh, kw = m['kernel_h'], m['kernel_w']
+        sh, sw = m['stride_h'], m['stride_w']
+        dh, dw = max(1, m.get('dilation_h', 1)), max(1, m.get('dilation_w', 1))
+        kh_e, kw_e = (kh - 1) * dh + 1, (kw - 1) * dw + 1
+        kd = kh * kw * ic
+        wcap = _resolve_wgt_bytes(m)
+        if oc * kd * eb <= wcap:
+            continue
+        cur_grp = m.get('_wgt_lanes') or _row_group_channels(kd, eb, wcap)
+        if cur_grp <= 0:
+            continue
+        cur_ib, cur_ob = _resolve_split_bytes(m)
+        cur_th, cur_tw = m['tile_h'], m['tile_w']
+        cur_in_b = m.get('tile_in_size', 0)
+        cur_out_b = ((cur_th * cur_tw * oc * eb + 3) // 4) * 4
+        cur_db = (not (m.get('sched_ctrl', 0) & 0x40)
+                  and cur_in_b <= cur_ib // 2 and cur_out_b <= cur_ob // 2)
+        cur_sc = _eval(oh, ow, ic, oc, kh_e, kw_e, sh, sw, kd, eb, wcap,
+                       cur_grp, cur_th, cur_tw, cur_db)
+
+        h_grp = _row_group_channels(kd, eb, wcap // 2)
+        lanes_goal = (ROW_LANES // 2) if eb == 2 else ROW_LANES
+        cands = [cur_grp]
+        if 0 < h_grp < cur_grp and h_grp < oc and (h_grp * eb) % 4 == 0:
+            cands.append(h_grp)
+
+        wb = _wgt_code_of(m)
+        best = None
+        for cg in cands:
+            for b_code, ib, ob in _act_pool_splits(wb):
+                for th in range(1, oh + 1):
+                    in_th = (th - 1) * sh + kh_e
+                    for tw in range(1, ow + 1):
+                        if th == oh and tw == ow:
+                            continue
+                        if cg == h_grp and th * tw * cg < lanes_goal:
+                            continue
+                        in_tw = (tw - 1) * sw + kw_e
+                        in_b = ((in_th * in_tw * ic * eb + 3) // 4) * 4
+                        out_b = ((th * tw * oc * eb + 3) // 4) * 4
+                        if in_b > ib // 2 or out_b > ob // 2:
+                            continue
+                        sc = _eval(oh, ow, ic, oc, kh_e, kw_e, sh, sw, kd, eb,
+                                   wcap, cg, th, tw, True)
+                        nh = (oh + th - 1) // th
+                        nw = (ow + tw - 1) // tw
+                        key = (sc, 0 if b_code == 0 else 1, nh * nw, -(th * tw))
+                        if best is None or key < best[0]:
+                            best = (key, sc, cg, b_code, th, tw, nh, nw, in_b, out_b)
+        if best is None or best[1] + 2000.0 >= cur_sc:
+            continue
+        _, _, cg, b_code, th, tw, nh, nw, in_b, out_b = best
+        old = (cur_th, cur_tw)
+        m['tile_h'], m['tile_w'] = th, tw
+        m['tile_num_h'], m['tile_num_w'] = nh, nw
+        m['tile_in_size'] = in_b
+        m['dma_in_size'] = in_b * nh * nw
+        m['tile_out_size'] = out_b
+        m['row_cfg'] = (th << 16) | ((tw * oc * eb + 3) // 4)
+        m['store_mode'] = m.get('store_mode', 0) | 3
+        _stamp_banks(m, ifm=b_code, wgt=wb, clear_mask=0x40, set_bits=0x11)
+        if cg != cur_grp:
+            m['_gm_force_half_wgt'] = True
+            m.pop('_wgt_aligned_cap', None)
+        changed.append((i, old, (th, tw), f"b={b_code}/w={wb}/grp={cg}"))
+    if changed:
+        print(f"  {model_name} GM DB+wgt_pp re-tiles: {changed}")
 
 
 def retile_isolated_untiled_for_db(meta, model_name):
@@ -814,7 +977,8 @@ def _try_half_wgt_pingpong(m, k_depth, es, cur_group_ch, wgt_bytes=None):
     if m.get('op_type') != 0:
         return 0
     ntiles = max(1, m.get('tile_num_h', 1)) * max(1, m.get('tile_num_w', 1))
-    if m.get('tile_h', 0) > 0 and (m.get('store_mode', 0) & 2) and ntiles > 1:
+    if (m.get('tile_h', 0) > 0 and (m.get('store_mode', 0) & 2)
+            and ntiles > 1 and not m.get('_gm_force_half_wgt')):
         return 0
     if wgt_bytes is None:
         wgt_bytes = _resolve_wgt_bytes(m)
@@ -918,8 +1082,11 @@ def _kmajor_plan(m, cap, k_elems, es, old_grp, wpo):
     oc = m['out_c']
     expect = oc * k_elems * es
     new_grp = _row_group_channels(k_elems, es, cap)
-    one_px = m.get('tile_h', 0) > 0 and m.get('tile_h', 0) * m.get('tile_w', 0) <= 1
-    kslice = expect > cap and one_px and 0 < new_grp < ROW_LANES
+    one_px = ((m.get('tile_h', 0) * m.get('tile_w', 0) <= 1)
+              if m.get('tile_h', 0) > 0
+              else (m.get('out_h', 1) * m.get('out_w', 1) <= 1))
+    kslice = (expect > cap and one_px and 0 < new_grp <= ROW_LANES
+              and (ROW_LANES * k_elems * es > cap // 2))
     half_ch = 0 if (expect <= cap or kslice) else _try_half_wgt_pingpong(
         m, k_elems, es, new_grp, cap)
     target = ROW_LANES if kslice else (half_ch if half_ch else new_grp)
@@ -1099,10 +1266,13 @@ def prepare_row_weights(meta, data):
             # A one-pixel tile cannot fill spare row lanes with more pixels.
             # Keep 64 output channels and stream its K-major weights in SRAM-
             # sized K slices instead. Bit 31 marks this interpretation of wpo.
+            one_px = ((m.get('tile_h', 0) * m.get('tile_w', 0) <= 1)
+                      if m.get('tile_h', 0) > 0
+                      else (m.get('out_h', 1) * m.get('out_w', 1) <= 1))
             kslice = (len(raw) > cap
-                      and m.get('tile_h', 0) * m.get('tile_w', 0) <= 1
-                      and m.get('tile_h', 0) > 0
-                      and auto_group_ch < ROW_LANES)
+                      and one_px
+                      and 0 < auto_group_ch <= ROW_LANES
+                      and (ROW_LANES * k_depth * es > cap // 2))
             half_ch = (0 if (len(raw) <= cap or kslice)
                        else _try_half_wgt_pingpong(m, k_depth, es, auto_group_ch, cap))
             group_ch = ROW_LANES if kslice else (half_ch if half_ch > 0 else auto_group_ch)
@@ -1480,6 +1650,7 @@ def main():
     retile_oversize_untiled_adds(meta)
     if args.model.startswith('model_'):
         retile_for_double_buffer(meta, args.model)
+        optimize_group_major_db(meta, args.model)
     if args.standalone_layer < 0 and not args.no_fuse:
         apply_general_fusions(meta, data, args.model)
     if args.standalone_layer < 0 and args.model.startswith('model_'):
