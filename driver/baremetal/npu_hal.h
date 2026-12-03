@@ -103,6 +103,37 @@ static inline uint32_t npu_reg_read(uint32_t offset) {
 #define NPU_REG_TILE_CFG        0x070
 #define NPU_REG_TILE_COUNT      0x074
 #define NPU_REG_SRAM_BASE       0x078
+#define NPU_REG_KERNEL_EFF      0x07C
+#define NPU_REG_KERNEL_VOL      0x080
+#define NPU_REG_K_DEPTH         0x084
+#define NPU_REG_IN_HW_ELEMS     0x088
+#define NPU_REG_IN_TOTAL_WORDS  0x08C
+#define NPU_REG_TILE_TAIL_HW    0x090
+#define NPU_REG_TILE_VOL_00     0x094
+#define NPU_REG_TILE_VOL_01     0x098
+#define NPU_REG_TILE_VOL_10     0x09C
+#define NPU_REG_TILE_VOL_11     0x0A0
+#define NPU_REG_CTRL_LOAD_CFG   0x0A4
+#define NPU_REG_CTRL_2D_XFER_0  0x0A8
+#define NPU_REG_CTRL_2D_XFER_1  0x0AC
+#define NPU_REG_CTRL_IN_STRIDE_B  0x0B0
+#define NPU_REG_CTRL_OUT_STRIDE_B 0x0B4
+#define NPU_REG_CTRL_IN_FIRST_Y 0x0B8
+#define NPU_REG_CTRL_IN_STEP_Y  0x0BC
+#define NPU_REG_CTRL_IN_FIRST_X 0x0C0
+#define NPU_REG_CTRL_IN_STEP_X  0x0C4
+#define NPU_REG_CTRL_OUT_STEP_Y 0x0C8
+#define NPU_REG_CTRL_OUT_STEP_X 0x0CC
+#define NPU_REG_CTRL_OUT_ROW_W  0x0D0
+#define NPU_REG_CTRL_OUT_XFER_0 0x0D4
+#define NPU_REG_CTRL_OUT_XFER_1 0x0D8
+#define NPU_REG_POOL_RECIP      0x0E4
+#define NPU_REG_RSZ_SCALE_H_LO  0x0E8
+#define NPU_REG_RSZ_SCALE_H_HI  0x0EC
+#define NPU_REG_RSZ_SCALE_W_LO  0x0F0
+#define NPU_REG_RSZ_SCALE_W_HI  0x0F4
+#define NPU_REG_RSZ_TSTEP_H_LO  0x0F8
+#define NPU_REG_RSZ_TSTEP_H_HI  0x0FC
 
 /* LAYER_MODE field packing */
 #define LAYER_MODE(op, dtype, in_zp) \
@@ -181,6 +212,16 @@ static inline uint32_t npu_reg_read(uint32_t offset) {
 #define NPU_REG_DMA_ROW_CFG         0x144
 #define NPU_REG_DMA_WGT_PER_OC      0x148
 #define NPU_REG_WGT_LAYOUT          0x14C
+#define NPU_REG_RSZ_TSTEP_W_LO      0x168
+#define NPU_REG_RSZ_TSTEP_W_HI      0x16C
+#define NPU_REG_RSZ_CSTEP_H_LO      0x170
+#define NPU_REG_RSZ_CSTEP_H_HI      0x174
+#define NPU_REG_RSZ_CSTEP_W_LO      0x178
+#define NPU_REG_RSZ_CSTEP_W_HI      0x17C
+#define NPU_REG_SUPER_IN_XFER_0     0x1D4
+#define NPU_REG_SUPER_IN_XFER_1     0x1D8
+#define NPU_REG_SUPER_IN_ROW_W      0x1DC
+#define NPU_REG_SUPER_IN_COL_W      0x1E0
 
 /* ═══════════════════════════════════════════════════════════════════
  *  Group 3: Post-processing (0x180 - 0x1FF)

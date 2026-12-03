@@ -192,6 +192,212 @@ npu_status_t npu_program_layer(const npu_layer_desc_t *d,
     npu_reg_write(NPU_REG_POST_CLAMP,
                   POST_CLAMP_PACK(d->clamp_min, d->clamp_max));
 
+    /* ── Offline precomputed geometry / 2D DMA step / Resize / AvgPool CSRs ── */
+    {
+        uint32_t eb = (d->data_type == NPU_DTYPE_INT16) ? 2U : 1U;
+        uint32_t in_h = d->in_h, in_w = d->in_w, in_c = d->in_c;
+        uint32_t out_h = d->out_h, out_w = d->out_w, out_c = d->out_c;
+        uint32_t kh = d->kernel_h, kw = d->kernel_w;
+        uint32_t dh = d->dilation_h ? d->dilation_h : 1U;
+        uint32_t dw = d->dilation_w ? d->dilation_w : 1U;
+        uint32_t sh = d->stride_h, sw = d->stride_w;
+        uint32_t pt = d->pad_top, pl = d->pad_left;
+        uint32_t th = d->tile_h, tw = d->tile_w;
+        uint32_t nh = d->tile_num_h, nw = d->tile_num_w;
+        uint32_t kh_eff, kw_eff, ntap, t_sh, t_sw;
+        if (d->op_type == NPU_OP_POOLING) {
+            uint32_t ph = d->global_pool ? in_h : d->pool_h;
+            uint32_t pw = d->global_pool ? in_w : d->pool_w;
+            t_sh = d->global_pool ? in_h : d->pool_stride_h;
+            t_sw = d->global_pool ? in_w : d->pool_stride_w;
+            kh_eff = ph; kw_eff = pw; ntap = ph * pw;
+        } else {
+            kh_eff = kh ? ((kh - 1U) * dh + 1U) : 0U;
+            kw_eff = kw ? ((kw - 1U) * dw + 1U) : 0U;
+            ntap = kh * kw;
+            t_sh = sh; t_sw = sw;
+        }
+        uint32_t in_hw = in_h * in_w;
+        uint32_t in_str = in_w * in_c * eb;
+        uint32_t out_str = out_w * out_c * eb;
+        uint32_t eff_th = th ? th : out_h, eff_tw = th ? tw : out_w;
+        uint32_t eff_nh = (th && nh) ? nh : 1U, eff_nw = (th && nw) ? nw : 1U;
+        uint32_t last_th = th ? (out_h - (eff_nh - 1U) * th) : out_h;
+        uint32_t last_tw = th ? (out_w - (eff_nw - 1U) * tw) : out_w;
+        if (last_th == 0U || last_th > eff_th) last_th = eff_th;
+        if (last_tw == 0U || last_tw > eff_tw) last_tw = eff_tw;
+        uint32_t vol_ch = (d->op_type == NPU_OP_ELTWISE_ADD) ? out_c
+                        : ((d->op_type == NPU_OP_CONCAT) ? in_c : 1U);
+        uint32_t tile_in_h, tile_in_w;
+        if (th == 0U) {
+            tile_in_h = in_h; tile_in_w = in_w;
+        } else if (d->op_type == NPU_OP_ELTWISE_ADD || d->op_type == NPU_OP_CONCAT) {
+            tile_in_h = th; tile_in_w = tw;
+        } else if (d->op_type == NPU_OP_RESIZE) {
+            uint32_t rsh = d->scale_h ? d->scale_h : 1U;
+            uint32_t rsw = d->scale_w ? d->scale_w : 1U;
+            if (in_h && out_h > in_h * rsh) rsh = (out_h + in_h - 1U) / in_h;
+            if (in_w && out_w > in_w * rsw) rsw = (out_w + in_w - 1U) / in_w;
+            uint32_t halo = d->resize_mode ? 2U : 1U;
+            tile_in_h = (th + rsh - 1U) / rsh + halo;
+            tile_in_w = (tw + rsw - 1U) / rsw + halo;
+        } else {
+            tile_in_h = (th - 1U) * t_sh + kh_eff;
+            tile_in_w = (tw - 1U) * t_sw + kw_eff;
+        }
+        uint32_t is_ac = (d->op_type == NPU_OP_ELTWISE_ADD || d->op_type == NPU_OP_CONCAT) ? 1U : 0U;
+        uint32_t pl_eff = is_ac ? 0U : pl, pt_eff = is_ac ? 0U : pt;
+        uint32_t pad_left_w = (pl_eff * in_c * eb) >> 2;
+        uint32_t load_row_w = (tile_in_w * in_c * eb) >> 2;
+        uint32_t pad_top_sw = pt_eff * load_row_w;
+        uint32_t xfer_0 = 0U, xfer_1 = 0U;
+        if (d->op_type == NPU_OP_RESIZE) {
+            uint32_t cih = (in_h < tile_in_h) ? in_h : tile_in_h;
+            xfer_0 = (cih * load_row_w) & 0xFFFFU;
+        } else {
+            uint32_t r0 = (tile_in_h > pt_eff) ? (tile_in_h - pt_eff) : 0U;
+            uint32_t c0 = (load_row_w > pad_left_w) ? (load_row_w - pad_left_w) : 0U;
+            xfer_0 = (((r0 * load_row_w) & 0xFFFFU) << 16) | ((r0 * c0) & 0xFFFFU);
+            xfer_1 = (((tile_in_h * load_row_w) & 0xFFFFU) << 16) | ((tile_in_h * c0) & 0xFFFFU);
+        }
+        uint32_t sh2d = is_ac ? 1U : t_sh, sw2d = is_ac ? 1U : t_sw;
+        uint32_t fy_r = (th * sh2d > pt_eff) ? (th * sh2d - pt_eff) : 0U;
+        uint32_t fx_c = (tw * sw2d > pl_eff) ? (tw * sw2d - pl_eff) : 0U;
+        uint32_t pad_orw = (eff_tw * out_c * eb) >> 2;
+        uint32_t lst_orw = (last_tw * out_c * eb) >> 2;
+
+        npu_reg_write(NPU_REG_KERNEL_EFF,     ((kw_eff & 0xFFFFU) << 16) | (kh_eff & 0xFFFFU));
+        npu_reg_write(NPU_REG_KERNEL_VOL,     ((pad_left_w & 0xFFFFU) << 16) | (ntap & 0xFFFFU));
+        npu_reg_write(NPU_REG_K_DEPTH,        ntap * in_c);
+        npu_reg_write(NPU_REG_IN_HW_ELEMS,    in_hw);
+        npu_reg_write(NPU_REG_IN_TOTAL_WORDS, (in_hw * in_c * eb) >> 2);
+        npu_reg_write(NPU_REG_TILE_TAIL_HW,   ((last_tw & 0xFFFFU) << 16) | (last_th & 0xFFFFU));
+        npu_reg_write(NPU_REG_TILE_VOL_00,    eff_th * eff_tw * vol_ch);
+        npu_reg_write(NPU_REG_TILE_VOL_01,    eff_th * last_tw * vol_ch);
+        npu_reg_write(NPU_REG_TILE_VOL_10,    last_th * eff_tw * vol_ch);
+        npu_reg_write(NPU_REG_TILE_VOL_11,    last_th * last_tw * vol_ch);
+        npu_reg_write(NPU_REG_DMA_TILE_IN_HW, ((tile_in_h & 0xFFFFU) << 16) | (tile_in_w & 0xFFFFU));
+        npu_reg_write(NPU_REG_CTRL_LOAD_CFG,  ((pad_top_sw & 0xFFFFU) << 16) | (load_row_w & 0xFFFFU));
+        npu_reg_write(NPU_REG_CTRL_2D_XFER_0, xfer_0);
+        npu_reg_write(NPU_REG_CTRL_2D_XFER_1, xfer_1);
+        npu_reg_write(NPU_REG_CTRL_IN_STRIDE_B,  in_str);
+        npu_reg_write(NPU_REG_CTRL_OUT_STRIDE_B, out_str);
+        npu_reg_write(NPU_REG_CTRL_IN_FIRST_Y, th ? (fy_r * in_str) : 0U);
+        npu_reg_write(NPU_REG_CTRL_IN_STEP_Y,  th ? ((th * sh2d) * in_str) : 0U);
+        npu_reg_write(NPU_REG_CTRL_IN_FIRST_X, th ? (fx_c * in_c * eb) : 0U);
+        npu_reg_write(NPU_REG_CTRL_IN_STEP_X,  th ? ((tw * sw2d) * in_c * eb) : 0U);
+        npu_reg_write(NPU_REG_CTRL_OUT_STEP_Y, th ? (th * out_str) : 0U);
+        npu_reg_write(NPU_REG_CTRL_OUT_STEP_X, th ? (tw * out_c * eb) : 0U);
+        npu_reg_write(NPU_REG_CTRL_OUT_ROW_W,  ((lst_orw & 0xFFFFU) << 16) | (pad_orw & 0xFFFFU));
+        npu_reg_write(NPU_REG_CTRL_OUT_XFER_0, (((eff_th * lst_orw) & 0xFFFFU) << 16) | ((eff_th * pad_orw) & 0xFFFFU));
+        npu_reg_write(NPU_REG_CTRL_OUT_XFER_1, (((last_th * lst_orw) & 0xFFFFU) << 16) | ((last_th * pad_orw) & 0xFFFFU));
+
+        if (d->op_type == NPU_OP_POOLING && ntap > 0U) {
+            uint32_t rcp = 0U;
+            switch (ntap) {
+                case 1U: case 2U: case 4U: rcp = 0x40000000U; break;
+                case 3U:  rcp = 0x55555556U; break;
+                case 5U:  rcp = 0x33333333U; break;
+                case 6U:  rcp = 0x2AAAAAABU; break;
+                case 7U:  rcp = 0x24924925U; break;
+                case 8U:  rcp = 0x20000000U; break;
+                case 9U:  rcp = 0x1C71C71CU; break;
+                case 10U: rcp = 0x1999999AU; break;
+                case 11U: rcp = 0x1745D174U; break;
+                case 12U: rcp = 0x15555555U; break;
+                case 13U: rcp = 0x13B13B14U; break;
+                case 14U: rcp = 0x12492492U; break;
+                case 15U: rcp = 0x11111111U; break;
+                case 16U: rcp = 0x10000000U; break;
+                case 25U: rcp = 0x0A3D70A4U; break;
+                case 36U: rcp = 0x071C71C7U; break;
+                case 49U: rcp = 0x05405405U; break;
+                case 64U: rcp = 0x04000000U; break;
+                default: {
+                    uint32_t rem = 1U;
+                    for (int b = 0; b < 32; b++) {
+                        uint32_t rn = rem << 1;
+                        uint32_t ge = (rn >= ntap) ? 1U : 0U;
+                        rem = ge ? (rn - ntap) : rn;
+                        rcp = (rcp << 1) | ge;
+                    }
+                    break;
+                }
+            }
+            npu_reg_write(NPU_REG_POOL_RECIP, rcp);
+        }
+        if (d->op_type == NPU_OP_RESIZE) {
+            uint32_t rmode = d->resize_mode;
+            uint32_t dh_div = rmode ? (out_h > 1U ? out_h - 1U : 0U) : out_h;
+            uint32_t dw_div = rmode ? (out_w > 1U ? out_w - 1U : 0U) : out_w;
+            uint64_t rcp_h = 0ULL, rcp_w = 0ULL, c_rcp_h = 0ULL, c_rcp_w = 0ULL;
+            if (dh_div) {
+                uint32_t rem = 0U; uint64_t q = 0ULL;
+                for (int b = 0; b < 40; b++) {
+                    uint32_t rn = (rem << 1) | 1U;
+                    uint32_t ge = (rn >= dh_div) ? 1U : 0U;
+                    rem = ge ? (rn - dh_div) : rn;
+                    q = (q << 1) | (uint64_t)ge;
+                }
+                rcp_h = q + 1ULL;
+            }
+            if (dw_div) {
+                uint32_t rem = 0U; uint64_t q = 0ULL;
+                for (int b = 0; b < 40; b++) {
+                    uint32_t rn = (rem << 1) | 1U;
+                    uint32_t ge = (rn >= dw_div) ? 1U : 0U;
+                    rem = ge ? (rn - dw_div) : rn;
+                    q = (q << 1) | (uint64_t)ge;
+                }
+                rcp_w = q + 1ULL;
+            }
+            if (out_h) {
+                if (!rmode) c_rcp_h = rcp_h;
+                else {
+                    uint32_t rem = 0U; uint64_t q = 0ULL;
+                    for (int b = 0; b < 40; b++) {
+                        uint32_t rn = (rem << 1) | 1U;
+                        uint32_t ge = (rn >= out_h) ? 1U : 0U;
+                        rem = ge ? (rn - out_h) : rn;
+                        q = (q << 1) | (uint64_t)ge;
+                    }
+                    c_rcp_h = q + 1ULL;
+                }
+            }
+            if (out_w) {
+                if (!rmode) c_rcp_w = rcp_w;
+                else {
+                    uint32_t rem = 0U; uint64_t q = 0ULL;
+                    for (int b = 0; b < 40; b++) {
+                        uint32_t rn = (rem << 1) | 1U;
+                        uint32_t ge = (rn >= out_w) ? 1U : 0U;
+                        rem = ge ? (rn - out_w) : rn;
+                        q = (q << 1) | (uint64_t)ge;
+                    }
+                    c_rcp_w = q + 1ULL;
+                }
+            }
+            uint64_t sc_h = rmode ? ((uint64_t)((in_h - 1U) << 8) * rcp_h) : ((uint64_t)in_h * rcp_h);
+            uint64_t sc_w = rmode ? ((uint64_t)((in_w - 1U) << 8) * rcp_w) : ((uint64_t)in_w * rcp_w);
+            uint64_t ts_h = (uint64_t)th * sc_h;
+            uint64_t ts_w = (uint64_t)tw * sc_w;
+            uint64_t cs_h = (uint64_t)(th * in_h) * c_rcp_h;
+            uint64_t cs_w = (uint64_t)(tw * in_w) * c_rcp_w;
+            npu_reg_write(NPU_REG_RSZ_SCALE_H_LO, (uint32_t)sc_h);
+            npu_reg_write(NPU_REG_RSZ_SCALE_H_HI, (uint32_t)(sc_h >> 32));
+            npu_reg_write(NPU_REG_RSZ_SCALE_W_LO, (uint32_t)sc_w);
+            npu_reg_write(NPU_REG_RSZ_SCALE_W_HI, (uint32_t)(sc_w >> 32));
+            npu_reg_write(NPU_REG_RSZ_TSTEP_H_LO, (uint32_t)ts_h);
+            npu_reg_write(NPU_REG_RSZ_TSTEP_H_HI, (uint32_t)(ts_h >> 32));
+            npu_reg_write(NPU_REG_RSZ_TSTEP_W_LO, (uint32_t)ts_w);
+            npu_reg_write(NPU_REG_RSZ_TSTEP_W_HI, (uint32_t)(ts_w >> 32));
+            npu_reg_write(NPU_REG_RSZ_CSTEP_H_LO, (uint32_t)cs_h);
+            npu_reg_write(NPU_REG_RSZ_CSTEP_H_HI, (uint32_t)(cs_h >> 32));
+            npu_reg_write(NPU_REG_RSZ_CSTEP_W_LO, (uint32_t)cs_w);
+            npu_reg_write(NPU_REG_RSZ_CSTEP_W_HI, (uint32_t)(cs_w >> 32));
+        }
+    }
+
     return NPU_OK;
 }
 
