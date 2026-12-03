@@ -165,7 +165,32 @@ void          npu_reset(void);
 npu_version_t npu_get_version(void);
 void          npu_get_hw_config(npu_hw_config_t *cfg);
 
+/* ═══════════════════════════════════════════════════════════════════
+ *  Pre-baked CSR image for zero-math runtime layer dispatch
+ * ═══════════════════════════════════════════════════════════════════ */
+#define NPU_BAKED_MAX_PAIRS 64U
+
+typedef struct {
+    uint32_t count;
+    uint32_t mmio_addr[NPU_BAKED_MAX_PAIRS];
+    uint32_t value[NPU_BAKED_MAX_PAIRS];
+} npu_baked_layer_t;
+
 /* ── Single-layer programming & execution ── */
+npu_status_t  npu_bake_layer_csr(npu_baked_layer_t *out,
+                                 uint32_t *shadow_csr,
+                                 const npu_layer_desc_t *desc,
+                                 uint32_t ddr_in_addr,
+                                 uint32_t ddr_out_addr,
+                                 uint32_t ddr_wgt_addr,
+                                 uint32_t ddr_param_addr,
+                                 uint32_t dma_in_size,
+                                 uint32_t dma_wgt_size,
+                                 uint32_t dma_out_size,
+                                 uint32_t sram_out_base);
+void          npu_apply_baked_layer(const npu_baked_layer_t *baked);
+npu_status_t  npu_dispatch_baked_layer(const npu_baked_layer_t *baked,
+                                       int soft_reset);
 npu_status_t  npu_program_layer(const npu_layer_desc_t *desc,
                                 uint32_t ddr_in_addr,
                                 uint32_t ddr_out_addr,

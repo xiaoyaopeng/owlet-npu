@@ -70,24 +70,44 @@ void npu_get_hw_config(npu_hw_config_t *cfg)
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- *  Single-layer programming & execution
+ *  Single-layer pre-bake & execution
  * ═══════════════════════════════════════════════════════════════════ */
 
-npu_status_t npu_program_layer(const npu_layer_desc_t *d,
-                               uint32_t ddr_in_addr,
-                               uint32_t ddr_out_addr,
-                               uint32_t ddr_wgt_addr,
-                               uint32_t ddr_param_addr,
-                               uint32_t dma_in_size,
-                               uint32_t dma_wgt_size,
-                               uint32_t dma_out_size,
-                               uint32_t sram_out_base)
+static inline void npu_bake_emit(npu_baked_layer_t *out,
+                                 uint32_t *shadow_csr,
+                                 uint32_t offset,
+                                 uint32_t val)
+{
+    uint32_t widx = offset >> 2;
+    if (shadow_csr != NULL && widx < 128U) {
+        if (shadow_csr[widx] == val)
+            return;
+        shadow_csr[widx] = val;
+    }
+    if (out->count < NPU_BAKED_MAX_PAIRS) {
+        uint32_t idx = out->count++;
+        out->mmio_addr[idx] = (uint32_t)NPU_BASE_ADDR + offset;
+        out->value[idx]     = val;
+    }
+}
+
+npu_status_t npu_bake_layer_csr(npu_baked_layer_t *out,
+                                uint32_t *shadow_csr,
+                                const npu_layer_desc_t *d,
+                                uint32_t ddr_in_addr,
+                                uint32_t ddr_out_addr,
+                                uint32_t ddr_wgt_addr,
+                                uint32_t ddr_param_addr,
+                                uint32_t dma_in_size,
+                                uint32_t dma_wgt_size,
+                                uint32_t dma_out_size,
+                                uint32_t sram_out_base)
 {
     uint32_t wgt_per_group = 0;
 
-    /* Check NPU is not busy */
-    if (npu_reg_read(NPU_REG_STATUS) & STATUS_BUSY)
-        return NPU_ERR_BUSY;
+    if (out == NULL || d == NULL)
+        return NPU_ERR_BAD_MODEL;
+    out->count = 0U;
 
     if (d->wgt_layout == 1 &&
         (d->op_type == NPU_OP_CONV2D || d->op_type == NPU_OP_FC) &&
@@ -105,45 +125,44 @@ npu_status_t npu_program_layer(const npu_layer_desc_t *d,
     }
 
     /* ── Group 1: Layer parameters ── */
-
-    npu_reg_write(NPU_REG_LAYER_MODE,
+    npu_bake_emit(out, shadow_csr, NPU_REG_LAYER_MODE,
                   LAYER_MODE(d->op_type, d->data_type, d->in_zp));
 
-    npu_reg_write(NPU_REG_IN_DIM_HW,  DIM_HW(d->in_h, d->in_w));
-    npu_reg_write(NPU_REG_IN_DIM_C,   d->in_c);
-    npu_reg_write(NPU_REG_OUT_DIM_HW, DIM_HW(d->out_h, d->out_w));
-    npu_reg_write(NPU_REG_OUT_DIM_C,  d->out_c);
+    npu_bake_emit(out, shadow_csr, NPU_REG_IN_DIM_HW,  DIM_HW(d->in_h, d->in_w));
+    npu_bake_emit(out, shadow_csr, NPU_REG_IN_DIM_C,   d->in_c);
+    npu_bake_emit(out, shadow_csr, NPU_REG_OUT_DIM_HW, DIM_HW(d->out_h, d->out_w));
+    npu_bake_emit(out, shadow_csr, NPU_REG_OUT_DIM_C,  d->out_c);
 
-    npu_reg_write(NPU_REG_KERNEL_SIZE,
+    npu_bake_emit(out, shadow_csr, NPU_REG_KERNEL_SIZE,
                   KERNEL_PACK(d->kernel_h, d->kernel_w,
                               d->dilation_h, d->dilation_w));
 
-    npu_reg_write(NPU_REG_STRIDE,
+    npu_bake_emit(out, shadow_csr, NPU_REG_STRIDE,
                   STRIDE_PACK(d->stride_h, d->stride_w));
 
-    npu_reg_write(NPU_REG_PADDING,
+    npu_bake_emit(out, shadow_csr, NPU_REG_PADDING,
                   PADDING_PACK(d->pad_top, d->pad_bottom,
                                d->pad_left, d->pad_right));
 
     /* ── Op-specific registers ── */
     switch (d->op_type) {
     case NPU_OP_POOLING:
-        npu_reg_write(NPU_REG_POOL_CFG,
+        npu_bake_emit(out, shadow_csr, NPU_REG_POOL_CFG,
                       POOL_CFG_PACK(d->pool_mode, d->pool_h, d->pool_w,
                                     d->pool_stride_h, d->pool_stride_w,
                                     d->global_pool));
         break;
     case NPU_OP_RESIZE:
-        npu_reg_write(NPU_REG_RESIZE_CFG,
+        npu_bake_emit(out, shadow_csr, NPU_REG_RESIZE_CFG,
                       RESIZE_CFG_PACK(d->resize_mode,
                                       d->scale_h, d->scale_w));
         break;
     case NPU_OP_DECONV:
-        npu_reg_write(NPU_REG_DECONV_CFG,
+        npu_bake_emit(out, shadow_csr, NPU_REG_DECONV_CFG,
                       DECONV_CFG_PACK(d->insert_h, d->insert_w));
         break;
     case NPU_OP_CONCAT:
-        npu_reg_write(NPU_REG_CONCAT_CFG,
+        npu_bake_emit(out, shadow_csr, NPU_REG_CONCAT_CFG,
                       CONCAT_CFG_PACK(d->concat_offset, d->concat_total_c));
         break;
     default:
@@ -151,24 +170,24 @@ npu_status_t npu_program_layer(const npu_layer_desc_t *d,
     }
 
     /* ── Tiling ── */
-    npu_reg_write(NPU_REG_TILE_CFG,
+    npu_bake_emit(out, shadow_csr, NPU_REG_TILE_CFG,
                   TILE_CFG_PACK(d->tile_h, d->tile_w));
-    npu_reg_write(NPU_REG_TILE_COUNT,
+    npu_bake_emit(out, shadow_csr, NPU_REG_TILE_COUNT,
                   TILE_COUNT_PACK(d->tile_num_h, d->tile_num_w));
 
     /* ── SRAM base ── */
-    npu_reg_write(NPU_REG_SRAM_BASE,
+    npu_bake_emit(out, shadow_csr, NPU_REG_SRAM_BASE,
                   SRAM_BASE_PACK(0, sram_out_base));
 
     /* ── Group 2: DMA configuration ── */
-    npu_reg_write(NPU_REG_DMA_IN_ADDR,   ddr_in_addr);
-    npu_reg_write(NPU_REG_DMA_OUT_ADDR,  ddr_out_addr);
-    npu_reg_write(NPU_REG_DMA_WGT_ADDR,  ddr_wgt_addr);
-    npu_reg_write(NPU_REG_DMA_PARAM_ADDR, ddr_param_addr);
+    npu_bake_emit(out, shadow_csr, NPU_REG_DMA_IN_ADDR,    ddr_in_addr);
+    npu_bake_emit(out, shadow_csr, NPU_REG_DMA_OUT_ADDR,   ddr_out_addr);
+    npu_bake_emit(out, shadow_csr, NPU_REG_DMA_WGT_ADDR,   ddr_wgt_addr);
+    npu_bake_emit(out, shadow_csr, NPU_REG_DMA_PARAM_ADDR, ddr_param_addr);
 
-    npu_reg_write(NPU_REG_DMA_IN_SIZE,   dma_in_size);
-    npu_reg_write(NPU_REG_DMA_WGT_SIZE,  dma_wgt_size);
-    npu_reg_write(NPU_REG_DMA_OUT_SIZE,  dma_out_size);
+    npu_bake_emit(out, shadow_csr, NPU_REG_DMA_IN_SIZE,   dma_in_size);
+    npu_bake_emit(out, shadow_csr, NPU_REG_DMA_WGT_SIZE,  dma_wgt_size);
+    npu_bake_emit(out, shadow_csr, NPU_REG_DMA_OUT_SIZE,  dma_out_size);
 
     {
         uint32_t ctrl = (uint32_t)d->sched_ctrl
@@ -176,20 +195,19 @@ npu_status_t npu_program_layer(const npu_layer_desc_t *d,
         uint32_t wgt_code = ((uint32_t)d->has_lut >> 1) & 7u;
         if (wgt_code)
             ctrl = (ctrl & ~0xF000u) | DMA_CTRL_WGT_BANKS(DMA_CTRL_WGT_FROM_CODE(wgt_code));
-        npu_reg_write(NPU_REG_DMA_CTRL, ctrl);
+        npu_bake_emit(out, shadow_csr, NPU_REG_DMA_CTRL, ctrl);
     }
-    npu_reg_write(NPU_REG_DMA_TILE_IN_SIZE, 0);
-    npu_reg_write(NPU_REG_DMA_TILE_OUT_SIZE, 0);
-    npu_reg_write(NPU_REG_DMA_WGT_PER_OC, wgt_per_group);
-    npu_reg_write(NPU_REG_DMA_STORE_MODE, 0);
-    npu_reg_write(NPU_REG_DMA_ROW_CFG, 0);
-    npu_reg_write(NPU_REG_DMA_TILE_IN_HW, 0);
-    npu_reg_write(NPU_REG_WGT_LAYOUT, d->wgt_layout);
+    npu_bake_emit(out, shadow_csr, NPU_REG_DMA_TILE_IN_SIZE, 0);
+    npu_bake_emit(out, shadow_csr, NPU_REG_DMA_TILE_OUT_SIZE, 0);
+    npu_bake_emit(out, shadow_csr, NPU_REG_DMA_WGT_PER_OC, wgt_per_group);
+    npu_bake_emit(out, shadow_csr, NPU_REG_DMA_STORE_MODE, 0);
+    npu_bake_emit(out, shadow_csr, NPU_REG_DMA_ROW_CFG, 0);
+    npu_bake_emit(out, shadow_csr, NPU_REG_WGT_LAYOUT, d->wgt_layout);
 
     /* ── Group 3: Post-processing ── */
-    npu_reg_write(NPU_REG_POST_CTRL, d->post_ctrl);
-    npu_reg_write(NPU_REG_POST_PARAM_COUNT, d->param_ch_count);
-    npu_reg_write(NPU_REG_POST_CLAMP,
+    npu_bake_emit(out, shadow_csr, NPU_REG_POST_CTRL, d->post_ctrl);
+    npu_bake_emit(out, shadow_csr, NPU_REG_POST_PARAM_COUNT, d->param_ch_count);
+    npu_bake_emit(out, shadow_csr, NPU_REG_POST_CLAMP,
                   POST_CLAMP_PACK(d->clamp_min, d->clamp_max));
 
     /* ── Offline precomputed geometry / 2D DMA step / Resize / AvgPool CSRs ── */
@@ -266,31 +284,31 @@ npu_status_t npu_program_layer(const npu_layer_desc_t *d,
         uint32_t pad_orw = (eff_tw * out_c * eb) >> 2;
         uint32_t lst_orw = (last_tw * out_c * eb) >> 2;
 
-        npu_reg_write(NPU_REG_KERNEL_EFF,     ((kw_eff & 0xFFFFU) << 16) | (kh_eff & 0xFFFFU));
-        npu_reg_write(NPU_REG_KERNEL_VOL,     ((pad_left_w & 0xFFFFU) << 16) | (ntap & 0xFFFFU));
-        npu_reg_write(NPU_REG_K_DEPTH,        ntap * in_c);
-        npu_reg_write(NPU_REG_IN_HW_ELEMS,    in_hw);
-        npu_reg_write(NPU_REG_IN_TOTAL_WORDS, (in_hw * in_c * eb) >> 2);
-        npu_reg_write(NPU_REG_TILE_TAIL_HW,   ((last_tw & 0xFFFFU) << 16) | (last_th & 0xFFFFU));
-        npu_reg_write(NPU_REG_TILE_VOL_00,    eff_th * eff_tw * vol_ch);
-        npu_reg_write(NPU_REG_TILE_VOL_01,    eff_th * last_tw * vol_ch);
-        npu_reg_write(NPU_REG_TILE_VOL_10,    last_th * eff_tw * vol_ch);
-        npu_reg_write(NPU_REG_TILE_VOL_11,    last_th * last_tw * vol_ch);
-        npu_reg_write(NPU_REG_DMA_TILE_IN_HW, ((tile_in_h & 0xFFFFU) << 16) | (tile_in_w & 0xFFFFU));
-        npu_reg_write(NPU_REG_CTRL_LOAD_CFG,  ((pad_top_sw & 0xFFFFU) << 16) | (load_row_w & 0xFFFFU));
-        npu_reg_write(NPU_REG_CTRL_2D_XFER_0, xfer_0);
-        npu_reg_write(NPU_REG_CTRL_2D_XFER_1, xfer_1);
-        npu_reg_write(NPU_REG_CTRL_IN_STRIDE_B,  in_str);
-        npu_reg_write(NPU_REG_CTRL_OUT_STRIDE_B, out_str);
-        npu_reg_write(NPU_REG_CTRL_IN_FIRST_Y, th ? (fy_r * in_str) : 0U);
-        npu_reg_write(NPU_REG_CTRL_IN_STEP_Y,  th ? ((th * sh2d) * in_str) : 0U);
-        npu_reg_write(NPU_REG_CTRL_IN_FIRST_X, th ? (fx_c * in_c * eb) : 0U);
-        npu_reg_write(NPU_REG_CTRL_IN_STEP_X,  th ? ((tw * sw2d) * in_c * eb) : 0U);
-        npu_reg_write(NPU_REG_CTRL_OUT_STEP_Y, th ? (th * out_str) : 0U);
-        npu_reg_write(NPU_REG_CTRL_OUT_STEP_X, th ? (tw * out_c * eb) : 0U);
-        npu_reg_write(NPU_REG_CTRL_OUT_ROW_W,  ((lst_orw & 0xFFFFU) << 16) | (pad_orw & 0xFFFFU));
-        npu_reg_write(NPU_REG_CTRL_OUT_XFER_0, (((eff_th * lst_orw) & 0xFFFFU) << 16) | ((eff_th * pad_orw) & 0xFFFFU));
-        npu_reg_write(NPU_REG_CTRL_OUT_XFER_1, (((last_th * lst_orw) & 0xFFFFU) << 16) | ((last_th * pad_orw) & 0xFFFFU));
+        npu_bake_emit(out, shadow_csr, NPU_REG_KERNEL_EFF,     ((kw_eff & 0xFFFFU) << 16) | (kh_eff & 0xFFFFU));
+        npu_bake_emit(out, shadow_csr, NPU_REG_KERNEL_VOL,     ((pad_left_w & 0xFFFFU) << 16) | (ntap & 0xFFFFU));
+        npu_bake_emit(out, shadow_csr, NPU_REG_K_DEPTH,        ntap * in_c);
+        npu_bake_emit(out, shadow_csr, NPU_REG_IN_HW_ELEMS,    in_hw);
+        npu_bake_emit(out, shadow_csr, NPU_REG_IN_TOTAL_WORDS, (in_hw * in_c * eb) >> 2);
+        npu_bake_emit(out, shadow_csr, NPU_REG_TILE_TAIL_HW,   ((last_tw & 0xFFFFU) << 16) | (last_th & 0xFFFFU));
+        npu_bake_emit(out, shadow_csr, NPU_REG_TILE_VOL_00,    eff_th * eff_tw * vol_ch);
+        npu_bake_emit(out, shadow_csr, NPU_REG_TILE_VOL_01,    eff_th * last_tw * vol_ch);
+        npu_bake_emit(out, shadow_csr, NPU_REG_TILE_VOL_10,    last_th * eff_tw * vol_ch);
+        npu_bake_emit(out, shadow_csr, NPU_REG_TILE_VOL_11,    last_th * last_tw * vol_ch);
+        npu_bake_emit(out, shadow_csr, NPU_REG_DMA_TILE_IN_HW, ((tile_in_h & 0xFFFFU) << 16) | (tile_in_w & 0xFFFFU));
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_LOAD_CFG,  ((pad_top_sw & 0xFFFFU) << 16) | (load_row_w & 0xFFFFU));
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_2D_XFER_0, xfer_0);
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_2D_XFER_1, xfer_1);
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_IN_STRIDE_B,  in_str);
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_OUT_STRIDE_B, out_str);
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_IN_FIRST_Y, th ? (fy_r * in_str) : 0U);
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_IN_STEP_Y,  th ? ((th * sh2d) * in_str) : 0U);
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_IN_FIRST_X, th ? (fx_c * in_c * eb) : 0U);
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_IN_STEP_X,  th ? ((tw * sw2d) * in_c * eb) : 0U);
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_OUT_STEP_Y, th ? (th * out_str) : 0U);
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_OUT_STEP_X, th ? (tw * out_c * eb) : 0U);
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_OUT_ROW_W,  ((lst_orw & 0xFFFFU) << 16) | (pad_orw & 0xFFFFU));
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_OUT_XFER_0, (((eff_th * lst_orw) & 0xFFFFU) << 16) | ((eff_th * pad_orw) & 0xFFFFU));
+        npu_bake_emit(out, shadow_csr, NPU_REG_CTRL_OUT_XFER_1, (((last_th * lst_orw) & 0xFFFFU) << 16) | ((last_th * pad_orw) & 0xFFFFU));
 
         if (d->op_type == NPU_OP_POOLING && ntap > 0U) {
             uint32_t rcp = 0U;
@@ -324,7 +342,7 @@ npu_status_t npu_program_layer(const npu_layer_desc_t *d,
                     break;
                 }
             }
-            npu_reg_write(NPU_REG_POOL_RECIP, rcp);
+            npu_bake_emit(out, shadow_csr, NPU_REG_POOL_RECIP, rcp);
         }
         if (d->op_type == NPU_OP_RESIZE) {
             uint32_t rmode = d->resize_mode;
@@ -383,21 +401,86 @@ npu_status_t npu_program_layer(const npu_layer_desc_t *d,
             uint64_t ts_w = (uint64_t)tw * sc_w;
             uint64_t cs_h = (uint64_t)(th * in_h) * c_rcp_h;
             uint64_t cs_w = (uint64_t)(tw * in_w) * c_rcp_w;
-            npu_reg_write(NPU_REG_RSZ_SCALE_H_LO, (uint32_t)sc_h);
-            npu_reg_write(NPU_REG_RSZ_SCALE_H_HI, (uint32_t)(sc_h >> 32));
-            npu_reg_write(NPU_REG_RSZ_SCALE_W_LO, (uint32_t)sc_w);
-            npu_reg_write(NPU_REG_RSZ_SCALE_W_HI, (uint32_t)(sc_w >> 32));
-            npu_reg_write(NPU_REG_RSZ_TSTEP_H_LO, (uint32_t)ts_h);
-            npu_reg_write(NPU_REG_RSZ_TSTEP_H_HI, (uint32_t)(ts_h >> 32));
-            npu_reg_write(NPU_REG_RSZ_TSTEP_W_LO, (uint32_t)ts_w);
-            npu_reg_write(NPU_REG_RSZ_TSTEP_W_HI, (uint32_t)(ts_w >> 32));
-            npu_reg_write(NPU_REG_RSZ_CSTEP_H_LO, (uint32_t)cs_h);
-            npu_reg_write(NPU_REG_RSZ_CSTEP_H_HI, (uint32_t)(cs_h >> 32));
-            npu_reg_write(NPU_REG_RSZ_CSTEP_W_LO, (uint32_t)cs_w);
-            npu_reg_write(NPU_REG_RSZ_CSTEP_W_HI, (uint32_t)(cs_w >> 32));
+            npu_bake_emit(out, shadow_csr, NPU_REG_RSZ_SCALE_H_LO, (uint32_t)sc_h);
+            npu_bake_emit(out, shadow_csr, NPU_REG_RSZ_SCALE_H_HI, (uint32_t)(sc_h >> 32));
+            npu_bake_emit(out, shadow_csr, NPU_REG_RSZ_SCALE_W_LO, (uint32_t)sc_w);
+            npu_bake_emit(out, shadow_csr, NPU_REG_RSZ_SCALE_W_HI, (uint32_t)(sc_w >> 32));
+            npu_bake_emit(out, shadow_csr, NPU_REG_RSZ_TSTEP_H_LO, (uint32_t)ts_h);
+            npu_bake_emit(out, shadow_csr, NPU_REG_RSZ_TSTEP_H_HI, (uint32_t)(ts_h >> 32));
+            npu_bake_emit(out, shadow_csr, NPU_REG_RSZ_TSTEP_W_LO, (uint32_t)ts_w);
+            npu_bake_emit(out, shadow_csr, NPU_REG_RSZ_TSTEP_W_HI, (uint32_t)(ts_w >> 32));
+            npu_bake_emit(out, shadow_csr, NPU_REG_RSZ_CSTEP_H_LO, (uint32_t)cs_h);
+            npu_bake_emit(out, shadow_csr, NPU_REG_RSZ_CSTEP_H_HI, (uint32_t)(cs_h >> 32));
+            npu_bake_emit(out, shadow_csr, NPU_REG_RSZ_CSTEP_W_LO, (uint32_t)cs_w);
+            npu_bake_emit(out, shadow_csr, NPU_REG_RSZ_CSTEP_W_HI, (uint32_t)(cs_w >> 32));
         }
     }
 
+    return NPU_OK;
+}
+
+void npu_apply_baked_layer(const npu_baked_layer_t *baked)
+{
+    uint32_t i = 0U;
+    uint32_t n = baked->count;
+    while (i + 4U <= n) {
+        uint32_t a0 = baked->mmio_addr[i],      v0 = baked->value[i];
+        uint32_t a1 = baked->mmio_addr[i + 1U], v1 = baked->value[i + 1U];
+        uint32_t a2 = baked->mmio_addr[i + 2U], v2 = baked->value[i + 2U];
+        uint32_t a3 = baked->mmio_addr[i + 3U], v3 = baked->value[i + 3U];
+        *(volatile uint32_t *)(uintptr_t)a0 = v0;
+        *(volatile uint32_t *)(uintptr_t)a1 = v1;
+        *(volatile uint32_t *)(uintptr_t)a2 = v2;
+        *(volatile uint32_t *)(uintptr_t)a3 = v3;
+        i += 4U;
+    }
+    while (i < n) {
+        *(volatile uint32_t *)(uintptr_t)baked->mmio_addr[i] = baked->value[i];
+        i++;
+    }
+}
+
+npu_status_t npu_dispatch_baked_layer(const npu_baked_layer_t *baked,
+                                      int soft_reset)
+{
+    volatile uint32_t * const npu = (volatile uint32_t *)(uintptr_t)NPU_BASE_ADDR;
+    if (baked == NULL)
+        return NPU_ERR_BAD_MODEL;
+    if (soft_reset)
+        npu[NPU_REG_CTRL >> 2] = CTRL_SOFT_RST;
+    else if (npu[NPU_REG_STATUS >> 2] & STATUS_BUSY)
+        return NPU_ERR_BUSY;
+    npu_apply_baked_layer(baked);
+    npu[NPU_REG_IRQ_STATUS >> 2] = IRQ_DONE_EN | IRQ_ERROR_EN | IRQ_DMA_DONE_EN;
+    npu[NPU_REG_CTRL >> 2] = CTRL_START;
+    return NPU_OK;
+}
+
+npu_status_t npu_program_layer(const npu_layer_desc_t *d,
+                               uint32_t ddr_in_addr,
+                               uint32_t ddr_out_addr,
+                               uint32_t ddr_wgt_addr,
+                               uint32_t ddr_param_addr,
+                               uint32_t dma_in_size,
+                               uint32_t dma_wgt_size,
+                               uint32_t dma_out_size,
+                               uint32_t sram_out_base)
+{
+    npu_baked_layer_t baked;
+    npu_status_t st;
+
+    if (npu_reg_read(NPU_REG_STATUS) & STATUS_BUSY)
+        return NPU_ERR_BUSY;
+
+    st = npu_bake_layer_csr(&baked, NULL, d,
+                            ddr_in_addr, ddr_out_addr,
+                            ddr_wgt_addr, ddr_param_addr,
+                            dma_in_size, dma_wgt_size,
+                            dma_out_size, sram_out_base);
+    if (st != NPU_OK)
+        return st;
+
+    npu_apply_baked_layer(&baked);
     return NPU_OK;
 }
 
