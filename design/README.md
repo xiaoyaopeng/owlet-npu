@@ -47,13 +47,13 @@ Hardware architecture, datapath, binary format, and CSR specifications for the O
 | SoC Verilator full-network E2E | Public coded models (`model_c`, `model_e`, `model_s` across `32/64/128-bit` DMA) | Layer-by-layer bit-exact PASS (`87.5%` peak MAC util on `model_e`, `50.2%` on 64-layer `model_s` @ `128-bit`) |
 | Full-chip Yosys synthesis (`synth -top npu_top`, 0 black boxes) | All synthesizable RTL modules (`$div = 0`, `$mod = 0`) | **`44,626` cells** (`32b WB`) / **`45,441` cells** (`128b AXI4`, `+1.83%`) |
 
-## Related Repositories
+## Related Modules
 
-- [open-npu/rtl](https://github.com/open-npu/rtl) — Synthesizable Verilog-2005 RTL & cocotb verification suite
-- [open-npu/soc](https://github.com/open-npu/soc) — LiteX + VexRiscv SoC integration & Verilator simulation
-- [open-npu/csim](https://github.com/open-npu/csim) — Bit-exact C reference simulator
-- [open-npu/tools](https://github.com/open-npu/tools) — ONNX converter, INT8/INT16 PTQ, K-major packer & tiler
-- [open-npu/driver](https://github.com/open-npu/driver) — Bare-metal & FreeRTOS C driver SDK
+- [`rtl/`](../rtl/) — Synthesizable Verilog-2005 RTL & cocotb verification suite
+- [`soc/`](../soc/) — LiteX + VexRiscv SoC integration & Verilator simulation
+- [`csim/`](../csim/) — Bit-exact C reference simulator
+- [`tools/`](../tools/) — ONNX converter, INT8/INT16 PTQ, K-major packer & tiler
+- [`driver/`](../driver/) — Bare-metal & FreeRTOS C driver SDK
 
 ## License
 

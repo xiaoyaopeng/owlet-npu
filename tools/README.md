@@ -39,11 +39,11 @@ python3 model_packer.py test
 - Python 3.8+
 - numpy, onnx, onnxruntime
 
-## Related Repositories
+## Related Modules
 
-- [open-npu/rtl](https://github.com/open-npu/rtl) — Synthesizable Verilog implementation
-- [open-npu/csim](https://github.com/open-npu/csim) — C cycle-approximate simulator
-- [open-npu/design](https://github.com/open-npu/design) — Architecture specifications
+- [`rtl/`](../rtl/) — Synthesizable Verilog implementation
+- [`csim/`](../csim/) — C cycle-approximate simulator
+- [`design/`](../design/) — Architecture specifications
 
 ## License
 

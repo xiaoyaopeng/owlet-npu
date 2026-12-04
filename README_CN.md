@@ -1,0 +1,123 @@
+# Owlet NPU
+
+[English](README.md)
+
+**Owlet** 是一款完全开源、可综合的边缘 AI 神经网络处理器（NPU），涵盖 Verilog-2005 硬件 RTL、逐比特一致 C 参考仿真器、ONNX INT8/INT16 量化与自动切块工具链、裸机 / FreeRTOS 驱动 SDK、LiteX + VexRiscv SoC 整机仿真平台与完整硬件架构规格文档。
+
+---
+
+## 核心特性
+
+- **64-Lane 广播 K 向量行引擎（Row Engine）** — 统一 INT8/INT16 MAC 数据通路（`64 MACs/cycle`，`200 MHz` 下 `12.8 GMAC/s` / `25.6 GOPS`），支持 Conv2D、FC、Depthwise Conv2D（多像素打包 + 3x3 列滑动窗口复用，复用主阵乘法器）以及原生 K-major 反卷积（`OP_DECONV`）。
+- **16-Lane 分时复用 PPU + 影子累加器** — `racc_sh[0:63]` 后台零气泡排空，支持 INT64 偏置累加、逐通道乘移舍入重量化，以及向量化 Elementwise Add / Mul / Concat / Resize。
+- **硬件自治命令队列引擎（`npu_cmdq`）** — 支持单次 `CMDQ_START` 零 CPU 干预整网连续执行（CSR `0x1E4-0x1EC`，`IRQ_CMDQ_DONE`），并支持 `CMDQ_STEP_EN` 逻辑层单步调试校验。
+- **4-Outstanding 双通道解耦 DMA（`32 / 64 / 128-bit`，Wishbone-B4 / AXI4）** — 编译期可选总线位宽与协议（`npu_dma` + `npu_wb_to_axi4`），支持 1D/2D 跨步搬运、4-Outstanding 前瞻突发流水以及多 Bank DDR4 时序仿真。
+- **172 KB 16-Subbank 物理双端口 Scratchpad SRAM** — `160 KB` 弹性 `10 x 16 KB` 统一 `IFM / OFM / WGT` 内存池（逐层动态分区，默认 `32 / 48 / 80 KB`）+ `12 KB PARAM`（支持 `>768ch` 常驻权重层参数半区双缓冲预取）；`SYNTHESIS` 模式下无黑盒拆分为 16 个标准双端口 SRAM 子库，可直接对接 FPGA BRAM 或 ASIC SRAM Compiler。
+- **全芯片零黑盒 Yosys 真综合** — 12 个可综合 Verilog 模块，`0 problems`，`$div = 0`、`$mod = 0`、`$dlatch = 0`：
+  - `32-bit Wishbone`：`47,315` cells（`$mul = 124`）
+  - `128-bit AXI4`：`48,628` cells（`$mul = 124`）
+
+---
+
+## 目录结构
+
+| 目录 | 说明 |
+|------|------|
+| [`rtl/`](rtl/) | 可综合 Verilog-2005 RTL（12 个模块）、cocotb 单元/集成/E2E 测试套件、6 组合总线矩阵与 Yosys 综合脚本 |
+| [`soc/`](soc/) | LiteX + VexRiscv SoC 集成、DDR4 时序桥、Verilator 整网仿真与 FPGA Bring-up 工程框架 |
+| [`csim/`](csim/) | 逐比特一致 C 参考仿真器（`npu_sim`）与算子单元测试 |
+| [`driver/`](driver/) | 裸机与 FreeRTOS C 驱动库（含硬件命令队列 `CMDQ` 接口） |
+| [`tools/`](tools/) | ONNX 转换器、INT8/INT16 PTQ（MSE/ADMM）、K-major 权重重排、空间/通道切块、跨层融合与性能分析工具 |
+| [`design/`](design/) | 整机架构、微架构数据通路、`NPU1` 二进制格式、CSR 寄存器手册与快速上手指南 |
+
+---
+
+## 架构概览
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                              npu_top                                 │
+│  ┌────────────┐  ┌────────────┐  ┌────────────┐  ┌────────────────┐  │
+│  │  npu_cmdq  │─▶│  npu_ctrl  │  │  npu_csr   │  │   npu_dma      │  │
+│  │ (自治队列)  │  │ (主控 FSM) │  │ (WB 从口)  │  │ 4-Outstanding  │  │
+│  └────────────┘  └─────┬──────┘  └────────────┘  │ 32/64/128b     │  │
+│                        │                         │ WB-B4 / AXI4   │  │
+│  ┌─────────────────────▼──────────────────────┐  └────────────────┘  │
+│  │           npu_compute 计算微定序器          │                      │
+│  │  ┌────────────────────┐ ┌───────────────┐  │                      │
+│  │  │ 64-Lane Row 引擎   │ │ 16-Lane PPU   │  │                      │
+│  │  │ Conv / FC / DW /   │ │ + 影子累加器   │  │                      │
+│  │  │ Deconv (INT8/16)   │ │ + Add/Mul 等  │  │                      │
+│  │  └────────────────────┘ └───────────────┘  │                      │
+│  └────────────────────────────────────────────┘                      │
+│                                                                      │
+│  ┌──────────────────────────────────────────┐  ┌──────────────────┐  │
+│  │   160 KB 弹性片上缓冲池 (10 x 16 KB)      │  │  12 KB PARAM     │  │
+│  │  IFM / OFM / WGT (16-Subbank 双端口)     │  │  16-Subbank SRAM │  │
+│  └──────────────────────────────────────────┘  └──────────────────┘  │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 支持的算子
+
+| `op_type` | 算子 | 硬件执行路径 |
+|-----------|------|--------------|
+| `0` | Conv2D | 64-Lane K-major 行引擎（任意卷积核/步长/空洞率/填充，空间与通道自动切块） |
+| `1` | Depthwise Conv2D | 64-Lane 多像素打包 + 3x3 列滑窗复用 + 宽通道 SRAM 直连长链融合 |
+| `2` | Fully Connected | 64-Lane K-major 行引擎（GEMV / GEMM） |
+| `3` | Pooling | 流式 MaxPool / AvgPool / SumPool（离线倒数折叠，零硬件除法器） |
+| `4` | Elementwise Add | 向量化双分支独立缩放残差相加 + PPU 截断 |
+| `5` | Resize | 流式最近邻 / 双线性插值 |
+| `6` | Deconv2D | 原生 K-major 反卷积 |
+| `7` | Concat | 通道偏移 SRAM / DMA 拼接（可选重量化） |
+| `8` | Elementwise Mul | 向量化 / 逐通道广播乘法 + 重量化 |
+
+后处理支持：INT64 偏置累加、逐通道乘移舍入、零点偏移以及 ReLU / ReLU6 / LeakyReLU 激活截断。
+
+---
+
+## 公开基准整网实测（128-bit DDR4 Verilator SoC）
+
+全部公开基准模型（`model_c`、`model_e`、`model_s` 的 INT8 与 INT16）在 `csim` 与 VexRiscv SoC Verilator 整机仿真（开启 `+define+SYNTHESIS` 16-Subbank 物理 SRAM、`CMDQ_START` 零 CPU 自治执行、4-Outstanding 128-bit DDR4）之间达到逐层 **100% Bit-Exact 一致**：
+
+| 匿名基准模型 | 层数 | 精度 | 整网纯墙钟周期 (`CMDQ_START`, 128-bit DDR4) | Bit-Exact |
+|--------------|-----:|:----:|--------------------------------------------:|:---------:|
+| `model_c` | 17 | INT8 | `15,082,275` | PASS |
+| `model_c` | 17 | INT16 | `37,521,111` | PASS |
+| `model_e` | 31 | INT8 | `29,997,777` | PASS |
+| `model_e` | 31 | INT16 | `42,343,565` | PASS |
+| `model_s` | 64 | INT8 | `6,705,375` | PASS |
+| `model_s` | 64 | INT16 | `8,369,863` | PASS |
+
+---
+
+## 快速开始
+
+```bash
+# 1. 编译并运行逐比特一致 C 参考仿真器自测
+make -C csim test
+
+# 2. 运行 RTL 6 组合总线矩阵测试（32/64/128-bit x Wishbone-B4/AXI4）
+make -C rtl test-bus-cfg
+
+# 3. 运行 RTL cocotb 单元 / 集成 / E2E 测试
+cd rtl/tb && make DUT=npu_compute_tb MODULE=integration.test_npu_compute_tb SIM=icarus
+
+# 4. 运行全芯片零黑盒 Yosys 综合
+make -C rtl syn
+
+# 5. 将 ONNX 模型转换为 NPU1 二进制
+cd tools && python3 onnx_converter.py \
+    --model model.onnx --calib-dir calib/ --input sample.png \
+    --output model.npu1.bin --bits 8
+```
+
+完整端到端流程（含 VexRiscv SoC Verilator 仿真）请参阅 [`design/QUICK_START.md`](design/QUICK_START.md)。
+
+---
+
+## 许可证
+
+[Apache-2.0](LICENSE)

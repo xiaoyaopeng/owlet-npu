@@ -6,11 +6,11 @@ set -euo pipefail
 MODEL="${1:?usage: $0 model_e_int8}"
 DMA_BUS_WIDTH="${DMA_BUS_WIDTH:-32}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-GEN="$ROOT/tools/internal/gen/${MODEL}_golden.py"
+GEN="${GOLDEN_GEN:-}"
 GOLDEN_DIR="$ROOT/rtl/tb/golden/golden_dma_e2e/${MODEL}"
 LOG="$ROOT/soc/sim/sim_${MODEL}_w${DMA_BUS_WIDTH}_accept.log"
 
-if [[ -f "$GEN" ]]; then
+if [[ -n "$GEN" && -f "$GEN" ]]; then
   echo "=== 0/4 wipe cached converter/golden for $MODEL ==="
   rm -rf "/tmp/${MODEL}_golden"
   rm -rf "$GOLDEN_DIR"

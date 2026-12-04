@@ -47,13 +47,13 @@ Open-NPU 神经网络加速器的硬件架构、数据通路、二进制格式�
 | SoC Verilator 整网链式 E2E | 公开代号模型（`model_c`、`model_e`、`model_s` 在 `32/64/128-bit` 总线下验证） | 逐层逐 word bit-exact 通过（`128-bit` 下端到端峰值 MAC 利用率：`model_e` `87.5%`，64 层 `model_s` `50.2%`） |
 | Yosys 全芯片真综合（`synth -top npu_top`，0 黑盒） | 全部可综合 RTL 模块（`$div = 0`，`$mod = 0`） | **`44,626` cells**（`32b WB`）/ **`45,441` cells**（`128b AXI4`，仅 `+1.83%`） |
 
-## 相关仓库
+## 相关模块
 
-- [open-npu/rtl](https://github.com/open-npu/rtl) — 可综合 Verilog-2005 实现与 cocotb 验证套件
-- [open-npu/soc](https://github.com/open-npu/soc) — LiteX + VexRiscv SoC 集成与 Verilator 整机仿真
-- [open-npu/csim](https://github.com/open-npu/csim) — 逐比特一致 C 参考仿真器
-- [open-npu/tools](https://github.com/open-npu/tools) — ONNX 转换、INT8/INT16 量化、K-major 打包与切块工具链
-- [open-npu/driver](https://github.com/open-npu/driver) — Bare-metal 与 FreeRTOS C 驱动 SDK
+- [`rtl/`](../rtl/) — 可综合 Verilog-2005 实现与 cocotb 验证套件
+- [`soc/`](../soc/) — LiteX + VexRiscv SoC 集成与 Verilator 整机仿真
+- [`csim/`](../csim/) — 逐比特一致 C 参考仿真器
+- [`tools/`](../tools/) — ONNX 转换、INT8/INT16 量化、K-major 打包与切块工具链
+- [`driver/`](../driver/) — Bare-metal 与 FreeRTOS C 驱动 SDK
 
 ## 许可证
 

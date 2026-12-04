@@ -1,0 +1,25 @@
+# Local scratch & private staging
+_local/
+tools/internal/
+*.log
+*.vcd
+*.fst
+*.ghw
+core.*
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Build & editor artifacts
+build/
+*.o
+*.d
+*.a
+*.so
+*.swp
+*.swo
+*~
+.DS_Store

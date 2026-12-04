@@ -49,11 +49,11 @@ make DUT=npu_ppu SIM=icarus
 
 The compute integration suite currently contains 29 tests.
 
-## Related Repositories
+## Related Modules
 
-- [open-npu/csim](https://github.com/open-npu/csim) — C cycle-approximate simulator
-- [open-npu/tools](https://github.com/open-npu/tools) — ONNX converter & quantization toolchain
-- [open-npu/design](https://github.com/open-npu/design) — Architecture specifications
+- [`csim/`](../csim/) — C cycle-approximate simulator
+- [`tools/`](../tools/) — ONNX converter & quantization toolchain
+- [`design/`](../design/) — Architecture specifications
 
 ## License
 

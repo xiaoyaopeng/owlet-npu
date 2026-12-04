@@ -1,0 +1,123 @@
+# Owlet NPU
+
+[中文版](README_CN.md)
+
+**Owlet** is an open-source, synthesizable edge AI neural processing unit (NPU) — spanning Verilog-2005 RTL, a bit-exact C reference simulator, an ONNX INT8/INT16 quantization and tiling toolchain, a bare-metal/FreeRTOS driver SDK, a LiteX + VexRiscv SoC simulation platform, and hardware architecture specifications.
+
+---
+
+## Highlights
+
+- **64-Lane Broadcast-K-Vector Row Engine** — unified INT8/INT16 MAC datapath (`64 MACs/cycle`, `12.8 GMAC/s` / `25.6 GOPS` @ `200 MHz`) executing Conv2D, FC, Depthwise Conv2D (multi-pixel packing + 3x3 sliding window reuse, sharing multiplier resources across engines), and native K-major Transposed Conv2D (`OP_DECONV`).
+- **16-Lane Time-Multiplexed PPU + Shadow Accumulators** — `racc_sh[0:63]` background zero-bubble drain with INT64 bias accumulation, per-channel multiply-shift-clamp requantization, and vectorized Elementwise Add / Mul / Concat / Resize.
+- **Autonomous Hardware Command Queue (`npu_cmdq`)** — single-shot `CMDQ_START` whole-network execution with zero per-layer CPU intervention (`0x1E4-0x1EC`, `IRQ_CMDQ_DONE`), plus optional `CMDQ_STEP_EN` layer-by-layer verification mode.
+- **4-Outstanding Decoupled DMA (`32 / 64 / 128-bit`, Wishbone-B4 or AXI4)** — compile-time selectable bus width and protocol (`npu_dma` + `npu_wb_to_axi4`) with 1D/2D strided transfers, 4-outstanding burst pipelining, and DDR4 multi-bank timing simulation.
+- **172 KB Physical 16-Subbank Scratchpad SRAM** — `160 KB` elastic `10 x 16 KB` unified `IFM / OFM / WGT` pool (dynamically re-partitionable per layer, default `32 / 48 / 80 KB`) + `12 KB PARAM` with `>768ch` parameter-only ping-pong prefetch, decomposing cleanly into 16 independent standard dual-port SRAM sub-banks under `SYNTHESIS`.
+- **Full-Chip Zero-Black-Box Yosys Synthesis** — 12 synthesizable Verilog modules, `0` problems, `$div = 0`, `$mod = 0`, `$dlatch = 0`:
+  - `32-bit Wishbone`: `47,315` cells (`$mul = 124`)
+  - `128-bit AXI4`: `48,628` cells (`$mul = 124`)
+
+---
+
+## Repository Layout
+
+| Directory | Description |
+|-----------|-------------|
+| [`rtl/`](rtl/) | Synthesizable Verilog-2005 RTL (12 modules), cocotb unit/integration/E2E suites, bus-config matrix, and Yosys synthesis scripts |
+| [`soc/`](soc/) | LiteX + VexRiscv RISC-V SoC integration, DDR4 timing bridge, Verilator full-network simulation, and FPGA bring-up scaffolding |
+| [`csim/`](csim/) | Bit-exact C reference simulator (`npu_sim`) and operator unit tests |
+| [`driver/`](driver/) | Bare-metal and FreeRTOS C driver SDK (including autonomous CMDQ API) |
+| [`tools/`](tools/) | ONNX converter, INT8/INT16 PTQ (MSE/ADMM), K-major weight packer, spatial/channel tiler, super-block fuser, and profiler |
+| [`design/`](design/) | Architecture overview, datapath, binary format (`NPU1`), CSR register map, and quick-start guides |
+
+---
+
+## Architecture Overview
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                              npu_top                                 │
+│  ┌────────────┐  ┌────────────┐  ┌────────────┐  ┌────────────────┐  │
+│  │  npu_cmdq  │─▶│  npu_ctrl  │  │  npu_csr   │  │   npu_dma      │  │
+│  │ (Auton. Q) │  │  (Top FSM) │  │ (WB Slave) │  │ 4-Outstanding  │  │
+│  └────────────┘  └─────┬──────┘  └────────────┘  │ 32/64/128b     │  │
+│                        │                         │ WB-B4 / AXI4   │  │
+│  ┌─────────────────────▼──────────────────────┐  └────────────────┘  │
+│  │           npu_compute Micro-Sequencer      │                      │
+│  │  ┌────────────────────┐ ┌───────────────┐  │                      │
+│  │  │ 64-Lane Row Engine │ │ 16-Lane PPU   │  │                      │
+│  │  │ Conv / FC / DW /   │ │ + Shadow Acc  │  │                      │
+│  │  │ Deconv (INT8/16)   │ │ + Add/Mul/Ops │  │                      │
+│  │  └────────────────────┘ └───────────────┘  │                      │
+│  └────────────────────────────────────────────┘                      │
+│                                                                      │
+│  ┌──────────────────────────────────────────┐  ┌──────────────────┐  │
+│  │  160 KB Elastic Scratchpad (10 x 16 KB)  │  │  12 KB PARAM     │  │
+│  │  IFM / OFM / WGT (16-Subbank Dual-Port)  │  │  16-Subbank SRAM │  │
+│  └──────────────────────────────────────────┘  └──────────────────┘  │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Supported Operators
+
+| `op_type` | Operator | Hardware Path |
+|-----------|----------|---------------|
+| `0` | Conv2D | 64-lane K-major Row Engine (arbitrary kernel, stride, dilation, padding, spatial/channel tiling) |
+| `1` | Depthwise Conv2D | 64-lane multi-pixel packed DWConv with 3x3 column-sliding window reuse & wide-channel SRAM chain fusion |
+| `2` | Fully Connected | 64-lane K-major Row Engine (GEMV / GEMM) |
+| `3` | Pooling | Streaming MaxPool / AvgPool / SumPool with offline reciprocal folding (zero hardware dividers) |
+| `4` | Elementwise Add | Vectorized dual-branch rescaled Add + PPU clamp |
+| `5` | Resize | Streaming Nearest-Neighbor / Bilinear Resize |
+| `6` | Deconv2D | Native K-major Transposed Conv2D |
+| `7` | Concat | Channel-offset SRAM / DMA concatenation with optional rescale |
+| `8` | Elementwise Mul | Vectorized / channel-broadcast Elementwise Multiply + requantization |
+
+Post-processing: INT64 bias accumulation, per-channel multiply-shift-round, zero-point offset, and ReLU / ReLU6 / LeakyReLU clamp.
+
+---
+
+## Public Benchmark Verification (128-bit DDR4 Verilator SoC)
+
+All public benchmark models (`model_c`, `model_e`, `model_s` in both INT8 and INT16) pass layer-by-layer **100% bit-exact** verification between `csim` and full-system VexRiscv SoC Verilator simulation (`+define+SYNTHESIS`, 16-subbank physical SRAM, autonomous `CMDQ_START`, 4-outstanding 128-bit DDR4):
+
+| Coded Model | Layers | Precision | Total Wall Cycles (`CMDQ_START`, 128-bit DDR4) | Bit-Exact |
+|-------------|-------:|:---------:|-----------------------------------------------:|:---------:|
+| `model_c` | 17 | INT8 | `15,082,275` | PASS |
+| `model_c` | 17 | INT16 | `37,521,111` | PASS |
+| `model_e` | 31 | INT8 | `29,997,777` | PASS |
+| `model_e` | 31 | INT16 | `42,343,565` | PASS |
+| `model_s` | 64 | INT8 | `6,705,375` | PASS |
+| `model_s` | 64 | INT16 | `8,369,863` | PASS |
+
+---
+
+## Quick Start
+
+```bash
+# 1. Build and test the bit-exact C reference simulator
+make -C csim test
+
+# 2. Run RTL 6-combination DMA bus matrix (32/64/128-bit x Wishbone-B4/AXI4)
+make -C rtl test-bus-cfg
+
+# 3. Run RTL cocotb unit / integration / E2E tests
+cd rtl/tb && make DUT=npu_compute_tb MODULE=integration.test_npu_compute_tb SIM=icarus
+
+# 4. Run full-chip zero-black-box Yosys synthesis
+make -C rtl syn
+
+# 5. Convert an ONNX model to NPU1 binary
+cd tools && python3 onnx_converter.py \
+    --model model.onnx --calib-dir calib/ --input sample.png \
+    --output model.npu1.bin --bits 8
+```
+
+See [`design/QUICK_START.md`](design/QUICK_START.md) for the complete end-to-end workflow including VexRiscv SoC Verilator simulation.
+
+---
+
+## License
+
+[Apache-2.0](LICENSE)

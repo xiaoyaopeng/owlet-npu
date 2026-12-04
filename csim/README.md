@@ -45,11 +45,11 @@ make CFLAGS_HW="-DNPU_MAC_LANES=64 -DNPU_DW_CHANNELS=8 \
   -DNPU_ACT_BANK_SIZE=24576 -DNPU_WEIGHT_BUF_SIZE=81920"
 ```
 
-## Related Repositories
+## Related Modules
 
-- [open-npu/rtl](https://github.com/open-npu/rtl) — Synthesizable Verilog implementation
-- [open-npu/tools](https://github.com/open-npu/tools) — ONNX converter & quantization toolchain
-- [open-npu/design](https://github.com/open-npu/design) — Architecture specifications
+- [`rtl/`](../rtl/) — Synthesizable Verilog implementation
+- [`tools/`](../tools/) — ONNX converter & quantization toolchain
+- [`design/`](../design/) — Architecture specifications
 
 ## License
 

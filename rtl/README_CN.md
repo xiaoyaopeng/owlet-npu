@@ -49,11 +49,11 @@ make DUT=npu_ppu SIM=icarus
 
 计算集成测试当前包含 29 个用例。
 
-## 相关仓库
+## 相关模块
 
-- [open-npu/csim](https://github.com/open-npu/csim) — C 周期近似模拟器
-- [open-npu/tools](https://github.com/open-npu/tools) — ONNX 转换器与量化工具链
-- [open-npu/design](https://github.com/open-npu/design) — 架构设计文档
+- [`csim/`](../csim/) — C 周期近似模拟器
+- [`tools/`](../tools/) — ONNX 转换器与量化工具链
+- [`design/`](../design/) — 架构设计文档
 
 ## 许可证
 

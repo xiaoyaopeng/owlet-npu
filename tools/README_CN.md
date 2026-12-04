@@ -4,7 +4,7 @@
 
 用于 Open-NPU 加速器的神经网络模型转换、量化和打包的 Python 工具链。
 
-整机地图：[open-npu/design — open_npu_overview.md](https://github.com/open-npu/design/blob/main/open_npu_overview.md)。
+整机地图：[`design/open_npu_overview.md`](../design/open_npu_overview.md)。
 
 ## 组件
 
@@ -41,11 +41,11 @@ python3 model_packer.py test
 - Python 3.8+
 - numpy, onnx, onnxruntime
 
-## 相关仓库
+## 相关模块
 
-- [open-npu/rtl](https://github.com/open-npu/rtl) — 可综合 Verilog 实现
-- [open-npu/csim](https://github.com/open-npu/csim) — C 周期近似模拟器
-- [open-npu/design](https://github.com/open-npu/design) — 架构设计文档
+- [`rtl/`](../rtl/) — 可综合 Verilog 实现
+- [`csim/`](../csim/) — C 周期近似模拟器
+- [`design/`](../design/) — 架构设计文档
 
 ## 许可证
 

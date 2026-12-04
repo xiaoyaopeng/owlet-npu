@@ -134,6 +134,7 @@ module npu_sram_wide #(
                 reg [31:0] r_qa;
                 reg [31:0] r_qb;
 
+                // synopsys translate_off
                 integer si;
                 initial begin
                     r_qa = 32'd0;
@@ -141,6 +142,7 @@ module npu_sram_wide #(
                     for (si = 0; si < SUB_DEPTH; si = si + 1)
                         sub_mem[si] = 32'd0;
                 end
+                // synopsys translate_on
 
                 always @(posedge clk) begin
                     if (a_en) begin

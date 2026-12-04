@@ -45,11 +45,11 @@ make CFLAGS_HW="-DNPU_MAC_LANES=64 -DNPU_DW_CHANNELS=8 \
   -DNPU_ACT_BANK_SIZE=24576 -DNPU_WEIGHT_BUF_SIZE=81920"
 ```
 
-## 相关仓库
+## 相关模块
 
-- [open-npu/rtl](https://github.com/open-npu/rtl) — 可综合 Verilog 实现
-- [open-npu/tools](https://github.com/open-npu/tools) — ONNX 转换器与量化工具链
-- [open-npu/design](https://github.com/open-npu/design) — 架构设计文档
+- [`rtl/`](../rtl/) — 可综合 Verilog 实现
+- [`tools/`](../tools/) — ONNX 转换器与量化工具链
+- [`design/`](../design/) — 架构设计文档
 
 ## 许可证
 

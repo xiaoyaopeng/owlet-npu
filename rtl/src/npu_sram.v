@@ -119,6 +119,7 @@ module npu_sram #(
                 reg [DATA_W-1:0] r_qa;
                 reg [DATA_W-1:0] r_qb;
 
+                // synopsys translate_off
                 integer si;
                 initial begin
                     r_qa = {DATA_W{1'b0}};
@@ -126,6 +127,7 @@ module npu_sram #(
                     for (si = 0; si < SUB_DEPTH; si = si + 1)
                         sub_mem[si] = {DATA_W{1'b0}};
                 end
+                // synopsys translate_on
 
                 always @(posedge clk) begin
                     if (a_en) begin
