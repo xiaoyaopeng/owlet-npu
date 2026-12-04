@@ -38,7 +38,7 @@ void npu_reset(void)
 
     /* Clear any pending IRQs */
     npu_reg_write(NPU_REG_IRQ_STATUS,
-                  IRQ_DONE_EN | IRQ_ERROR_EN | IRQ_DMA_DONE_EN);
+                  IRQ_DONE_EN | IRQ_ERROR_EN | IRQ_DMA_DONE_EN | IRQ_CMDQ_DONE_EN);
 
     /* Disable all IRQs */
     npu_reg_write(NPU_REG_IRQ_EN, 0);
@@ -733,3 +733,35 @@ npu_status_t npu_run_model(const void *model_bin,
 
     return NPU_OK;
 }
+
+/* ═══════════════════════════════════════════════════════════════════
+ *  Autonomous Hardware Command Queue (CMDQ) Execution
+ * ═══════════════════════════════════════════════════════════════════ */
+
+void npu_cmdq_start(uint32_t stream_phys_addr, int step_logical)
+{
+    npu_reg_write(NPU_REG_IRQ_STATUS,
+                  IRQ_DONE_EN | IRQ_ERROR_EN | IRQ_DMA_DONE_EN | IRQ_CMDQ_DONE_EN);
+    npu_reg_write(NPU_REG_CMDQ_ADDR, stream_phys_addr);
+    npu_reg_write(NPU_REG_CMDQ_CTRL,
+                  CMDQ_CTRL_START | (step_logical ? CMDQ_CTRL_STEP_LOGICAL : CMDQ_CTRL_STATE_RST));
+}
+
+npu_status_t npu_cmdq_wait_poll(uint32_t timeout_cycles)
+{
+    while (timeout_cycles--) {
+        uint32_t st = npu_reg_read(NPU_REG_CMDQ_STATUS);
+        if (st & CMDQ_STATUS_ERROR)
+            return NPU_ERR_HW_FAULT;
+        if (st & CMDQ_STATUS_DONE)
+            return NPU_OK;
+    }
+    return NPU_ERR_TIMEOUT;
+}
+
+npu_status_t npu_run_cmdq(uint32_t stream_phys_addr, uint32_t timeout_cycles)
+{
+    npu_cmdq_start(stream_phys_addr, 0);
+    return npu_cmdq_wait_poll(timeout_cycles);
+}
+

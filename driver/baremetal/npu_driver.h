@@ -203,6 +203,11 @@ npu_status_t  npu_program_layer(const npu_layer_desc_t *desc,
 npu_status_t  npu_start(void);
 npu_status_t  npu_wait_done_poll(uint32_t timeout_cycles);
 
+/* ── Autonomous hardware command queue (CMDQ) execution ── */
+void          npu_cmdq_start(uint32_t stream_phys_addr, int step_logical);
+npu_status_t  npu_cmdq_wait_poll(uint32_t timeout_cycles);
+npu_status_t  npu_run_cmdq(uint32_t stream_phys_addr, uint32_t timeout_cycles);
+
 /* ── IRQ control ── */
 void     npu_irq_enable(uint32_t mask);
 void     npu_irq_disable(uint32_t mask);

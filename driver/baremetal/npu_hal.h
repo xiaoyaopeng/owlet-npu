@@ -67,9 +67,10 @@ static inline uint32_t npu_reg_read(uint32_t offset) {
 #define STATUS_CURR_LAYER_MASK   0xFF
 
 /* IRQ_EN / IRQ_STATUS bit definitions */
-#define IRQ_DONE_EN     (1U << 0)
-#define IRQ_ERROR_EN    (1U << 1)
-#define IRQ_DMA_DONE_EN (1U << 2)
+#define IRQ_DONE_EN      (1U << 0)
+#define IRQ_ERROR_EN     (1U << 1)
+#define IRQ_DMA_DONE_EN  (1U << 2)
+#define IRQ_CMDQ_DONE_EN (1U << 3)
 
 /* HW_CONFIG field extraction helpers */
 #define HW_CFG_ARRAY_SIZE(v)   ((v) & 0xFF)
@@ -136,6 +137,16 @@ static inline uint32_t npu_reg_read(uint32_t offset) {
 #define NPU_REG_RSZ_TSTEP_H_HI  0x0FC
 
 /* LAYER_MODE field packing */
+#define NPU_OP_CONV2D       0U
+#define NPU_OP_DW_CONV      1U
+#define NPU_OP_FC           2U
+#define NPU_OP_POOLING      3U
+#define NPU_OP_ELTWISE_ADD  4U
+#define NPU_OP_RESIZE       5U
+#define NPU_OP_DECONV       6U
+#define NPU_OP_CONCAT       7U
+#define NPU_OP_ELTWISE_MUL  8U
+
 #define LAYER_MODE(op, dtype, in_zp) \
     ((uint32_t)(op) | ((uint32_t)(dtype) << 4) | \
      (((uint32_t)(uint16_t)(int16_t)(in_zp)) << 8))
@@ -222,6 +233,18 @@ static inline uint32_t npu_reg_read(uint32_t offset) {
 #define NPU_REG_SUPER_IN_XFER_1     0x1D8
 #define NPU_REG_SUPER_IN_ROW_W      0x1DC
 #define NPU_REG_SUPER_IN_COL_W      0x1E0
+#define NPU_REG_CMDQ_ADDR           0x1E4
+#define NPU_REG_CMDQ_CTRL           0x1E8
+#define NPU_REG_CMDQ_STATUS         0x1EC
+
+/* CMDQ_CTRL / CMDQ_STATUS bit definitions */
+#define CMDQ_CTRL_START             (1U << 0)
+#define CMDQ_CTRL_STEP_LOGICAL      (1U << 1)
+#define CMDQ_CTRL_STATE_RST         (1U << 2)
+#define CMDQ_STATUS_BUSY            (1U << 0)
+#define CMDQ_STATUS_DONE            (1U << 1)
+#define CMDQ_STATUS_ERROR           (1U << 2)
+#define CMDQ_END_SENTINEL           0xFFFFFFFFU
 
 /* ═══════════════════════════════════════════════════════════════════
  *  Group 3: Post-processing (0x180 - 0x1FF)
