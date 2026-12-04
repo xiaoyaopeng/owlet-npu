@@ -1,6 +1,6 @@
-# Open-NPU 快速上手
+# Owlet NPU 快速上手
 
-本文档提供从 ONNX 模型量化打包、CSIM 参考仿真到 RTL cocotb 与 RISC-V SoC 端到端验证的完整流程。
+本文档提供从一键端到端 Demo、ONNX 模型量化打包、CSIM 参考仿真到 RTL cocotb、RISC-V SoC Verilator 仿真、Visual Profiler 性能分析及 FPGA 综合的完整流程。
 
 ---
 
@@ -15,33 +15,50 @@
 | gcc (C99) + make | CSIM 编译 | `apt install gcc make` |
 | Icarus Verilog / Verilator | RTL 与 SoC 仿真 | `apt install iverilog verilator` |
 | cocotb | RTL 验证平台 | `pip install cocotb` |
+| Yosys (可选) | 通用综合与 Xilinx FPGA 综合 | `apt install yosys`（推荐 >= 0.40） |
 
-### 编译 C 参考仿真器（CSIM）
+### 编译 C 参考仿真器（CSIM）与自检
 
 ```bash
-cd csim
-make clean all test    # 默认配置: 64-lane MAC Row, 44-bit 累加器, INT8+INT16
+# 编译并运行 CSIM 算子单元测试（64-lane MAC Row, 44-bit 累加器, INT8+INT16）
+make -C csim clean all test
+
+# 无需外部数据文件，验证 NPU1 打包器与 CSIM 逐比特一致性
+python3 tools/model_packer.py test
 ```
 
 ---
 
-## 2. 快速自检（打包器与 CSIM 一致性）
+## 2. 一键运行端到端 Demo（推荐入门）
 
-无需外部数据文件，直接验证 `NPU1` 二进制打包器与 CSIM 逐比特一致性：
+`examples/` 提供两个开箱即用的完整示例，覆盖 `ONNX -> PTQ 量化 -> NPU1 -> CSIM -> VexRiscv SoC Verilator (100% Bit-Exact) -> Visual Profiler HTML` 全链路：
+
+### 2.1 纯离线 Quickstart Tiny CNN（无需联网与 PyTorch）
 
 ```bash
-cd tools
-python3 model_packer.py test
+# 仅跑 ONNX -> PTQ -> CSIM（约 1 秒）
+python3 examples/quickstart_tiny_cnn/run_demo.py
+
+# 启用 128-bit DDR4 RISC-V SoC Verilator 逐层 Bit-Exact 仿真 + Visual Profiler 报告
+python3 examples/quickstart_tiny_cnn/run_demo.py --soc --profile
 ```
 
-预期输出：
+### 2.2 预训练 ImageNet-1K 图像分类（MobileNetV2 / ResNet-18）
+
+```bash
+# 导出预训练 MobileNetV2、INT8 量化并在 CSIM 中对比 Top-5 分类结果
+python3 examples/imagenet_classification/run_demo.py --model mobilenetv2 --bits 8
+
+# 跑 ResNet-18（或加 --soc --profile 生成 64 层 / 31 层逐周期硬件时间线 HTML）
+python3 examples/imagenet_classification/run_demo.py --model resnet18 --bits 8
+python3 examples/imagenet_classification/run_demo.py --model mobilenetv2 --bits 8 --soc --profile
 ```
-ALL TESTS PASSED
-```
+
+更多选项请参阅 [`examples/README_CN.md`](../examples/README_CN.md) 与 [`profiler/README.md`](../profiler/README.md)。
 
 ---
 
-## 3. 完整工作流：ONNX -> NPU1 -> CSIM 推理
+## 3. 自定义 ONNX 模型转换：ONNX -> NPU1 -> CSIM -> SoC Golden
 
 ### 3.1 模型转换与训练后量化（PTQ）
 
@@ -50,19 +67,19 @@ cd tools
 
 # INT8 量化
 python3 onnx_converter.py \
-    --model ./model_e.onnx \
+    --model ./my_model.onnx \
     --calib ./calib_images/ \
     --input ./sample_input.bin \
-    --output model_e_int8.npu1.bin \
+    --output my_model_int8.npu1.bin \
     --bits 8 \
     --num-calib 50
 
 # INT16 量化
 python3 onnx_converter.py \
-    --model ./model_e.onnx \
+    --model ./my_model.onnx \
     --calib ./calib_images/ \
     --input ./sample_input.bin \
-    --output model_e_int16.npu1.bin \
+    --output my_model_int16.npu1.bin \
     --bits 16 \
     --num-calib 50
 ```
@@ -80,62 +97,74 @@ python3 onnx_converter.py \
 | `--mean` | 无 | 可选逐通道归一化均值（3 个浮点数，如 `0.485 0.456 0.406`） |
 | `--std` | 无 | 可选逐通道归一化标准差（3 个浮点数，如 `0.229 0.224 0.225`） |
 
-**转换产物：**
-- `model_e_int8.npu1.bin` — 编译后的 `NPU1` 模型（文件头 + 逐层描述符 + 权重 blob）
-- `model_e_int8.npu1_input.bin` — 量化后的输入张量
-- `model_e_int8.npu1_meta.npz` — 量化元数据（输入/输出 scale、形状等）
-
-### 3.2 CSIM 仿真推理
+### 3.2 CSIM 仿真与一键导出 SoC 逐层 Golden
 
 ```bash
-../csim/npu_sim \
-    model_e_int8.npu1.bin \
-    model_e_int8.npu1_input.bin \
-    output.bin
+# 运行 CSIM 推理
+./csim/npu_sim my_model_int8.npu1.bin my_model_int8.npu1_input.bin output.bin
+
+# 通过 bin2golden.py 桥接为 SoC 验证目录（metadata.json + layer_XX_*.npy）
+python3 tools/bin2golden.py \
+    --bin my_model_int8.npu1.bin \
+    --input my_model_int8.npu1_input.bin \
+    --csim csim/npu_sim \
+    --out-dir rtl/tb/golden/golden_dma_e2e/my_model_int8
 ```
 
 ---
 
-## 4. RTL 与 RISC-V SoC 端到端验证
+## 4. RTL、SoC 仿真与 FPGA 综合验证
 
 ### 4.1 公开基准模型一键 SoC 端到端验证
 
-公开回归覆盖 `model_c`、`model_e`、`model_s` 三个代号模型（各含 INT8 与 INT16 两种精度）：
+公开基准覆盖 **MobileNetV2** (`model_s`)、**YOLO-Tiny** (`model_c`)、**ResNet-18** (`model_e`) 三个模型的 INT8 / INT16 精度（默认使用硬件自治命令队列 `CMDQ_START`）：
 
 ```bash
-# 打包固件并运行 Verilator SoC 整网链式比对（默认 32-bit，可通过 DMA_BUS_WIDTH=64|128 切换宽口总线）
-./soc/run_model_e2e.sh model_c_int8
-./soc/run_model_e2e.sh model_e_int8
+# 打包固件并运行 Verilator SoC 整网链式比对（支持 DMA_BUS_WIDTH=32|64|128 与 OWLET_TRACE=1）
 DMA_BUS_WIDTH=128 ./soc/run_model_e2e.sh model_s_int8
+DMA_BUS_WIDTH=128 ./soc/run_model_e2e.sh model_c_int8
+DMA_BUS_WIDTH=128 ./soc/run_model_e2e.sh model_e_int8
 ```
 
-### 4.2 RTL cocotb 模块与集成回归
+### 4.2 RTL Lint、6 组合总线矩阵与 cocotb 回归
 
 ```bash
-cd rtl/tb
+# Verilator Lint + 6 种外部总线配置矩阵自检 (32/64/128-bit x Wishbone-B4/AXI4)
+make -C rtl lint
+make -C rtl test-bus-cfg
 
-# 单模块测试
-make unit_csr
-make unit_ppu
-make unit_dma
-make unit_ctrl
-make unit_compute
+# 单模块与集成 cocotb 测试
+make -C rtl/tb DUT=npu_ppu
+make -C rtl/tb DUT=npu_csr
+make -C rtl/tb DUT=npu_dma
+make -C rtl/tb DUT=npu_compute
+make -C rtl/tb DUT=npu_top MODULE=integration.test_npu_top
+```
 
-# 顶层与 DMA 端到端测试
-make integration
-make e2e
+### 4.3 通用综合与 Xilinx 7-Series FPGA 综合 / ZC706 工程生成
+
+```bash
+# 1. 全芯片通用 Yosys 综合（默认 32b WB，可传 DMA_BUS_WIDTH=128 DMA_BUS_PROTO=1）
+make -C rtl syn
+make -C rtl syn DMA_BUS_WIDTH=128 DMA_BUS_PROTO=1
+
+# 2. Xilinx 7-Series (xc7) 零黑盒真实器件映射综合（RAMB18E1/RAMB36E1 + LUTRAM + DSP48E1 + LUT6）
+make -C soc/fpga synth-xc7
+
+# 3. 生成 Xilinx ZC706 LiteX / Vivado 工程（无需本机安装 Vivado）
+make -C soc/fpga zc706-gen
 ```
 
 ---
 
 ## 5. 驱动 SDK（Bare-metal / FreeRTOS）
 
-驱动位于 `driver/`，直接解析 `NPU1` 模型结构并驱动 Wishbone CSR：
+驱动位于 `driver/`，支持直接解析 `NPU1` 模型结构、逐层执行以及 `npu_cmdq` 硬件自治整网执行：
 
 ```bash
 riscv32-unknown-elf-gcc -Wall -std=c11 -ffreestanding \
     -DNPU_BASE_ADDR=0x80000000 \
-    -c baremetal/npu_driver.c -o npu_driver.o
+    -c driver/baremetal/npu_driver.c -o npu_driver.o
 ```
 
 ```c
@@ -149,19 +178,22 @@ npu_status_t st = npu_run_model(model_bin, ext_mem_base, io_buf_base);
 
 | `op_type` | 算子 | 硬件路径 |
 |-----------|------|----------|
-| 0 | Conv2D | 64-lane K-major 行引擎（任意卷积核/步长/空洞率/padding） |
-| 1 | DWConv | 复用 `wrow_b[0..31]` + `racc[0..7]`（含全局 DW 流式切片） |
-| 2 | FC | 64-lane K-major 行引擎（复用 1x1 卷积路径） |
-| 3 | Pooling | Pooling FSM（Max / Avg / SumPool 离线倒数折叠） |
-| 4 | Eltwise Add | 8-lane 流水双分支缩放加法 + PPU |
-| 5 | Resize | Resize FSM（最近邻 / 双线性） |
-| 7 | Concat | 通道偏移寻址拼接 |
+| `0` | Conv2D | 64-lane K-major 行引擎（任意卷积核/步长/空洞率/padding） |
+| `1` | DWConv | 64-lane 多像素打包 + 3x3 列滑窗复用（含全局 DW 流式切片与宽通道融合） |
+| `2` | FC | 64-lane K-major 行引擎（复用 1x1 卷积路径） |
+| `3` | Pooling | Pooling FSM（Max / Avg / SumPool 离线倒数折叠，零硬件除法器） |
+| `4` | Eltwise Add | 16-lane 流水双分支缩放加法 + PPU |
+| `5` | Resize | 512-bit 向量最近邻 / 双线性 Resize FSM |
+| `6` | Deconv2D | 原生 K-major 反卷积（64-lane 行引擎插零展开） |
+| `7` | Concat | 512-bit 宽向量通道偏移拼接 + 可选重缩放 |
+| `8` | Eltwise Mul | 16-lane 向量 / `1x1xC` 通道广播乘法 + PPU 重量化 |
 
 | 参数 | 指标 |
 |------|------|
 | 峰值算力 | `12.8 GMAC/s` (`25.6 GOPS`) @ `200 MHz` |
-| 数据类型 / 累加器 | 有符号 INT8 / INT16，44-bit 有符号累加器 |
-| 计算与后处理 | 64-lane K-major MAC Row + 8-lane 分时复用 PPU |
-| 片上 Scratchpad | `172 KB`（`160 KB` 统一 `10x16 KB IFM/OFM/WGT` 弹性共享池 + `12 KB PARAM`，512-bit 宽读口） |
-| 外部总线规格 | `32-bit` Wishbone-B4 CSR 从口 + 参数化 `32/64/128-bit` `Wishbone-B4` 或 `AXI4` 突发 DMA 主口 |
-| 全芯片综合规模 | Yosys 零黑盒 `npu_top`：`44,626` cells（`32b WB`）/ `45,441` cells（`128b AXI4`，`+1.83%`） |
+| 数据类型 / 累加器 | 有符号 INT8 / INT16，44-bit 有符号累加器 + INT64 逐通道偏置 |
+| 计算与后处理 | 64-lane K-major MAC Row + `racc_sh[0:63]` 影子累加器 + 16-lane 分时复用 PPU |
+| 自主执行引擎 | `npu_cmdq` 硬件命令队列（单次 `CMDQ_START` 零 CPU 整网自治执行） |
+| 片上 Scratchpad | `172 KiB`（`160 KiB` 统一 `10x16 KiB` 弹性共享池 + `12 KiB PARAM`，`SYNTHESIS` 下为 16-Subbank 标准双端口物理 SRAM） |
+| 外部总线规格 | `32-bit` Wishbone-B4 CSR 从口 + 参数化 `32/64/128-bit` 4-Outstanding `Wishbone-B4` 或 `AXI4` 突发 DMA 主口 |
+| 全芯片综合规模 | Yosys 通用综合：`47,632` cells（`32b WB`）/ `48,945` cells（`128b AXI4`），`$mul = 124`，`$div = 0`，`$mod = 0`，`$dlatch = 0`；Xilinx 7-Series 实测见 `soc/fpga/README_zc706_bringup.md` |

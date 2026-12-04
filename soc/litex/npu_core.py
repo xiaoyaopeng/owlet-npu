@@ -1,5 +1,5 @@
 """
-NPU Core LiteX Wrapper
+Owlet NPU Core LiteX Wrapper
 Instantiates npu_top.v as a Wishbone peripheral with DMA master and IRQ.
 """
 
@@ -15,7 +15,7 @@ SOC_SIM_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../sim"))
 
 
 class NPUCore(Module):
-    def __init__(self, platform, dma_bus_width=32):
+    def __init__(self, platform, dma_bus_width=32, sim_ddr_bridge=True):
         if dma_bus_width not in (32, 64, 128):
             raise ValueError(f"Unsupported dma_bus_width={dma_bus_width}; must be 32, 64, or 128")
         word_shift = {32: 2, 64: 3, 128: 4}[dma_bus_width]
@@ -96,38 +96,52 @@ class NPUCore(Module):
             o_irq_o = irq_signal,
         )
 
-        # --- Instantiate Realistic DDR Timing Bridge ---
-        self.specials += Instance("wb_ddr_timing_bridge",
-            p_DATA_W     = dma_bus_width,
-            p_WORD_SHIFT = word_shift,
-            i_clk        = ClockSignal(),
-            i_rst        = ResetSignal(),
+        if sim_ddr_bridge:
+            # --- Instantiate Realistic DDR Timing Bridge (Verilator SoC sim) ---
+            self.specials += Instance("wb_ddr_timing_bridge",
+                p_DATA_W     = dma_bus_width,
+                p_WORD_SHIFT = word_shift,
+                i_clk        = ClockSignal(),
+                i_rst        = ResetSignal(),
 
-            i_s_cyc_i         = npu_mst_cyc,
-            i_s_stb_i         = npu_mst_stb,
-            i_s_we_i          = npu_mst_we,
-            i_s_adr_byte_i    = npu_mst_adr_byte,
-            i_s_dat_i         = npu_mst_dat_w,
-            i_s_sel_i         = npu_mst_sel,
-            i_s_cti_i         = npu_mst_cti,
-            i_s_pf_valid_i    = npu_mst_pf_valid,
-            i_s_pf_adr_byte_i = npu_mst_pf_adr,
-            i_s_pf_we_i       = npu_mst_pf_we,
-            o_s_ack_o         = npu_mst_ack,
-            o_s_dat_o         = npu_mst_dat_r,
+                i_s_cyc_i         = npu_mst_cyc,
+                i_s_stb_i         = npu_mst_stb,
+                i_s_we_i          = npu_mst_we,
+                i_s_adr_byte_i    = npu_mst_adr_byte,
+                i_s_dat_i         = npu_mst_dat_w,
+                i_s_sel_i         = npu_mst_sel,
+                i_s_cti_i         = npu_mst_cti,
+                i_s_pf_valid_i    = npu_mst_pf_valid,
+                i_s_pf_adr_byte_i = npu_mst_pf_adr,
+                i_s_pf_we_i       = npu_mst_pf_we,
+                o_s_ack_o         = npu_mst_ack,
+                o_s_dat_o         = npu_mst_dat_r,
 
-            o_m_cyc_o = wb_mst.cyc,
-            o_m_stb_o = wb_mst.stb,
-            o_m_we_o  = wb_mst.we,
-            o_m_adr_o = wb_mst.adr,
-            o_m_dat_o = wb_mst.dat_w,
-            o_m_sel_o = wb_mst.sel,
-            o_m_cti_o = wb_mst.cti,
-            i_m_ack_i = wb_mst.ack,
-            i_m_dat_i = wb_mst.dat_r,
-        )
+                o_m_cyc_o = wb_mst.cyc,
+                o_m_stb_o = wb_mst.stb,
+                o_m_we_o  = wb_mst.we,
+                o_m_adr_o = wb_mst.adr,
+                o_m_dat_o = wb_mst.dat_w,
+                o_m_sel_o = wb_mst.sel,
+                o_m_cti_o = wb_mst.cti,
+                i_m_ack_i = wb_mst.ack,
+                i_m_dat_i = wb_mst.dat_r,
+            )
+        else:
+            # --- Direct Synthesizable Wishbone Master Connection (FPGA / ASIC) ---
+            self.comb += [
+                wb_mst.cyc.eq(npu_mst_cyc),
+                wb_mst.stb.eq(npu_mst_stb),
+                wb_mst.we.eq(npu_mst_we),
+                wb_mst.adr.eq(npu_mst_adr_byte[word_shift:]),
+                wb_mst.dat_w.eq(npu_mst_dat_w),
+                wb_mst.sel.eq(npu_mst_sel),
+                wb_mst.cti.eq(npu_mst_cti),
+                npu_mst_ack.eq(wb_mst.ack),
+                npu_mst_dat_r.eq(wb_mst.dat_r),
+            ]
 
-        # --- Add NPU RTL + DDR Sim Bridge sources ---
+        # --- Add Synthesizable NPU RTL sources ---
         rtl_files = [
             "npu_ppu.v",
             "npu_ppu_bank.v",
@@ -144,7 +158,8 @@ class NPUCore(Module):
         ]
         for f in rtl_files:
             platform.add_source(os.path.join(NPU_RTL_DIR, f))
-        platform.add_source(os.path.join(SOC_SIM_DIR, "wb_ddr_timing_bridge.v"))
+        if sim_ddr_bridge:
+            platform.add_source(os.path.join(SOC_SIM_DIR, "wb_ddr_timing_bridge.v"))
 
         # Add include directory for npu_defines.vh
         platform.add_verilog_include_path(NPU_INC_DIR)

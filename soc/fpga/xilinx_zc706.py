@@ -1,8 +1,8 @@
-# ZC706 (XC7Z045) LiteX platform for Open-NPU bring-up.
+# ZC706 (XC7Z045-2FFG900) LiteX platform for Owlet NPU bring-up.
 #
-# ⚠ PIN TABLE STATUS: values marked TODO-VERIFY must be checked against the
-# ZC706 Master XDC (Xilinx UG954 / vivado board files) before building.
-# Template format follows litex-boards digilent_zedboard (7-series, DDR3).
+# NOTE — PIN TABLE STATUS: values marked TODO-VERIFY must be checked against the
+# ZC706 Master XDC (Xilinx UG954 / Vivado board files) before generating a bitstream.
+# Template format follows litex-boards 7-series platforms.
 
 from litex.build.generic_platform import Pins, IOStandard, Subsignal
 from litex.build.xilinx import Xilinx7SeriesPlatform

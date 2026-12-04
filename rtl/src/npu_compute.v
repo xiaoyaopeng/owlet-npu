@@ -407,11 +407,14 @@ module npu_compute #(
     localparam WROW_K     = 64;    // K slots in the weight ring
     localparam ABUF_WORDS = 2048;  // im2col pool, split into 2*row_pix banks
     localparam ROW_PSH_MAX = 3;    // up to 8 output pixels packed into the lanes
-    // Banked row memories: 64 independent single-write-port banks eliminate
-    // dynamic multi-write mux trees while keeping 1-cycle gather/MAC throughput.
-    reg signed [DATA_W-1:0] wrow_b [0:ROW_N-1][0:WROW_K-1];
-    reg signed [DATA_W-1:0] abuf_b [0:ROW_N-1][0:(ABUF_WORDS/ROW_N)-1];
-    reg signed [DATA_W-1:0] avec_b [0:ROW_N-1][0:15]; // depthwise 16-slot ring / 4x3 col cache
+    // Banked row memories: 64 independent single-write-port 1D bank arrays
+    // (instantiated inside g_row_lanes below) so synthesis maps every bank
+    // natively to FPGA LUTRAM (RAM32M/RAM64M) / compact ASIC RF instead of
+    // flattening a 2D array into a 64-write-port FF+MUX tree.
+    wire signed [DATA_W-1:0]  wrow_rd_w    [0:ROW_N-1];
+    wire signed [DATA_W-1:0]  wrow_dw_rd_w [0:31];
+    wire signed [DATA_W-1:0]  avec_rd_w    [0:ROW_N-1];
+    wire [8*DATA_W-1:0]       abuf_rd_w    [0:ROW_N-1];
     reg signed [ACC_W-1:0]  racc [0:ROW_N-1];
     reg signed [ACC_W-1:0]  racc_sh [0:ROW_N-1];      // shadow accumulators for async PPU drain
     reg [5:0]  lane_c_r [0:ROW_N-1]; // per-lane channel index within OC group
@@ -909,16 +912,43 @@ module npu_compute #(
                        : (dw_stream_1p ? (dw_1p_smp_w > 16'sd0) : (gs_t > row_ki)))
         : (row_ki < wst_sk || row_wfit);
 
+    wire [3:0]  dw_slot_m_w   = dw_col_mode ? {dw_cur_col_w[1:0], dw_mac_fh[1:0]}
+                              : (dw_stream_1p ? dw_mac_seq[3:0] : row_ki[3:0]);
+    wire [5:0]  wgt_k_m_w     = dw_col_mode ? ({3'd0, dw_mac_fh, 1'b0} + {4'd0, dw_mac_fh} + {4'd0, dw_mac_fw})
+                              : row_ki[5:0];
+    wire [4:0]  abuf_rd_a_w [0:7];
+    genvar gl;
+    generate
+        for (gl = 0; gl < 8; gl = gl + 1) begin : g_abuf_addr
+            wire [10:0] a_full = (((({10'd0, mac_bank} << row_pix_sh) + gl[10:0]) << row_bank_sh) + mac_koff_w[10:0]);
+            assign abuf_rd_a_w[gl] = a_full[10:6];
+        end
+    endgenerate
+
     genvar gb;
     generate
         for (gb = 0; gb < ROW_N; gb = gb + 1) begin : g_row_lanes
+            reg signed [DATA_W-1:0] wrow_mem [0:WROW_K-1];
+            reg signed [DATA_W-1:0] avec_mem [0:15];
+            reg signed [DATA_W-1:0] abuf_mem [0:(ABUF_WORDS/ROW_N)-1];
+
+            assign wrow_rd_w[gb] = wrow_mem[wgt_k_m_w];
+            assign avec_rd_w[gb] = avec_mem[dw_slot_m_w];
+            assign abuf_rd_w[gb] = { abuf_mem[abuf_rd_a_w[7]], abuf_mem[abuf_rd_a_w[6]],
+                                     abuf_mem[abuf_rd_a_w[5]], abuf_mem[abuf_rd_a_w[4]],
+                                     abuf_mem[abuf_rd_a_w[3]], abuf_mem[abuf_rd_a_w[2]],
+                                     abuf_mem[abuf_rd_a_w[1]], abuf_mem[abuf_rd_a_w[0]] };
+            if (gb < 32) begin : g_wrow_dw_rd
+                assign wrow_dw_rd_w[gb] = wrow_mem[dw_tap_idx[5:0]];
+            end
+
             always @(posedge clk) begin
                 if (dw_wgt_we_w) begin
                     if ((gb < 32) && (gb[2:0] == dw_ch_idx[2:0]) && (gb[4:3] == dw_cnt[7:6]))
-                        wrow_b[gb][dw_cnt[5:0]] <= dw_wgt_val_w;
+                        wrow_mem[dw_cnt[5:0]] <= dw_wgt_val_w;
                 end else if (wrow_we_any_w) begin
                     if ((gb[6:0] >= wrow_wr_c0_w) && ((gb[6:0] - wrow_wr_c0_w) < wrow_wr_nch_w)) begin
-                        wrow_b[gb][wrow_wr_k_w] <= cfg_int16
+                        wrow_mem[wrow_wr_k_w] <= cfg_int16
                             ? $signed(wgt_rd_data[({1'b0, gb[4:0] - wrow_wr_c0_w[4:0], 1'b0} + {5'd0, wrow_wr_sk_w}) * 8 +: 16])
                             : {{8{wgt_rd_data[({1'b0, gb[5:0] - wrow_wr_c0_w[5:0]} + {5'd0, wrow_wr_sk_w}) * 8 + 7]}},
                                wgt_rd_data[({1'b0, gb[5:0] - wrow_wr_c0_w[5:0]} + {5'd0, wrow_wr_sk_w}) * 8 +: 8]};
@@ -929,7 +959,7 @@ module npu_compute #(
             always @(posedge clk) begin
                 if (ga_smp_en_w && row_dw) begin
                     if ({1'b0, gb[5:0] - gs_dst0_w[5:0]} < gs_take_el_w) begin
-                        avec_b[gb][ga_f_slot[1]] <= ga_f_pad[1]
+                        avec_mem[ga_f_slot[1]] <= ga_f_pad[1]
                             ? (cfg_int16 ? $signed(cfg_in_zp) : {{8{cfg_in_zp[7]}}, cfg_in_zp[7:0]})
                             : (cfg_int16
                                 ? $signed(act_rd_data[({1'b0, gb[4:0] - gs_dst0_w[4:0], 1'b0} + {5'd0, ga_f_skip[1][1:0]}) * 8 +: 16])
@@ -942,7 +972,7 @@ module npu_compute #(
             always @(posedge clk) begin
                 if (ga_smp_en_w && !row_dw) begin
                     if ({1'b0, gb[5:0] - gs_dst0_w[5:0]} < gs_take_el_w) begin
-                        abuf_b[gb][(gs_dst0_w + {5'd0, gb[5:0] - gs_dst0_w[5:0]}) >> 6] <= ga_f_pad[1]
+                        abuf_mem[(gs_dst0_w + {5'd0, gb[5:0] - gs_dst0_w[5:0]}) >> 6] <= ga_f_pad[1]
                             ? (cfg_int16 ? $signed(cfg_in_zp) : {{8{cfg_in_zp[7]}}, cfg_in_zp[7:0]})
                             : (cfg_int16
                                 ? $signed(act_rd_data[({1'b0, gb[4:0] - gs_dst0_w[4:0], 1'b0} + {5'd0, ga_f_skip[1][1:0]}) * 8 +: 16])
@@ -1187,10 +1217,10 @@ module npu_compute #(
                     ? $signed(dw_fb_sh[16*ml +: 16])
                     : $signed({{8{dw_fb_sh[8*ml + 7]}}, dw_fb_sh[8*ml +: 8]});
                 wire signed [15:0] dw_fb_val = dw_ret_vld ? dw_fb_act : dw_fb_zp;
-                wire signed [15:0] dw_fb_wgt = (dw_tap_idx[7:6] == 2'd0) ? wrow_b[{3'd0, ml[2:0]}][dw_tap_idx[5:0]]
-                                             : (dw_tap_idx[7:6] == 2'd1) ? wrow_b[{3'd1, ml[2:0]}][dw_tap_idx[5:0]]
-                                             : (dw_tap_idx[7:6] == 2'd2) ? wrow_b[{3'd2, ml[2:0]}][dw_tap_idx[5:0]]
-                                                                         : wrow_b[{3'd3, ml[2:0]}][dw_tap_idx[5:0]];
+                wire signed [15:0] dw_fb_wgt = (dw_tap_idx[7:6] == 2'd0) ? wrow_dw_rd_w[{3'd0, ml[2:0]}]
+                                             : (dw_tap_idx[7:6] == 2'd1) ? wrow_dw_rd_w[{3'd1, ml[2:0]}]
+                                             : (dw_tap_idx[7:6] == 2'd2) ? wrow_dw_rd_w[{3'd2, ml[2:0]}]
+                                                                         : wrow_dw_rd_w[{3'd3, ml[2:0]}];
                 if (ml == 0) begin : g_m0
                     assign op_a = (state == S_DW_ACT_STREAM)  ? {dw_fb_val[15], dw_fb_val}
                                 : (state == S_ADD_COMPUTE)    ? (is_mul ? mul_sc_da17 : {add_val_a[15], add_val_a[15:0]})
@@ -2522,27 +2552,21 @@ module npu_compute #(
                     reg [10:0]              nlane_m;
                     reg [3:0]               nbeats_m;
                     reg [15:0]              next_end;
-                    reg [3:0]               dw_slot_m;
-                    reg [5:0]               wgt_k_m;
                     reg                     k_done_m, is_last_m;
                     nlane_m   = row_nlane_w;
                     nbeats_m  = (nlane_m == 11'd0) ? 4'd1 : ((nlane_m + 11'd15) >> 4);
-                    dw_slot_m = dw_col_mode ? {dw_cur_col_w[1:0], dw_mac_fh[1:0]}
-                              : (dw_stream_1p ? dw_mac_seq[3:0] : row_ki[3:0]);
-                    wgt_k_m   = dw_col_mode ? ({3'd0, dw_mac_fh, 1'b0} + {4'd0, dw_mac_fh} + {4'd0, dw_mac_fw})
-                              : row_ki[5:0];
                     k_done_m  = row_dw ? (row_ki + 16'd1 >= row_klen)
                               : ((row_ki + 16'd1 >= (row_kslice ? row_ksend : row_klen))
                                  && !(row_kslice && row_ksend < row_klen));
                     is_last_m = row_dw ? (px_remaining <= {11'd0, row_pv})
                               : ((px_remaining == 16'd0) && !row_grp_pf);
                     for (l = 0; l < 8; l = l + 1)
-                        pix_act[l] = abuf_b[mac_koff_w[5:0]][(((({10'd0, mac_bank} << row_pix_sh) + l[10:0]) << row_bank_sh) + mac_koff_w[10:0]) >> 6];
+                        pix_act[l] = $signed(abuf_rd_w[mac_koff_w[5:0]][l*DATA_W +: DATA_W]);
                     for (l = 0; l < 32; l = l + 1)
-                        w_lo[l] = wrow_b[l][wgt_k_m];
+                        w_lo[l] = wrow_rd_w[l];
                     for (l = 0; l < ROW_N; l = l + 1) begin
-                        m_act  = row_dw ? avec_b[l][dw_slot_m] : pix_act[lane_p_r[l]];
-                        m_wgt  = (row_pix_sh == 3'd0) ? wrow_b[l][wgt_k_m] : w_lo[lane_c_r[l][4:0]];
+                        m_act  = row_dw ? avec_rd_w[l] : pix_act[lane_p_r[l]];
+                        m_wgt  = (row_pix_sh == 3'd0) ? wrow_rd_w[l] : w_lo[lane_c_r[l][4:0]];
                         m_prod = m_act * m_wgt;
                         m_base = (row_ki == 16'd0) ? $signed({ACC_W{1'b0}}) : racc[l];
                         m_sum  = m_base + m_prod;

@@ -1,11 +1,11 @@
-# Open-NPU 离线模型二进制接口规格 (Interface Specification)
+# Owlet NPU 离线模型二进制接口规格 (Interface Specification)
 
 > **本文件是离线模型二进制格式（`NPU1`）的唯一权威定义。**
 > `csim`、`tools` 与 `driver` 均以本文件定义的字节偏移与字段语义为准。
 > 硬件 Wishbone CSR 寄存器定义见 `npu-register-spec.md`。
 
-版本：V1.3
-更新：2026-11-26
+版本：V1.4
+更新：2026-12
 
 ---
 
@@ -49,7 +49,7 @@
 
 | Offset | Field | Type | Description |
 |--------|-------|------|-------------|
-| `0` | `op_type` | `uint8` | 算子类型（`0-5, 7`，见 §2.1） |
+| `0` | `op_type` | `uint8` | 算子类型（`0-8`，见 §2.1） |
 | `1` | `data_type` | `uint8` | `0` = INT8，`1` = INT16 |
 | `2-3` | `in_h` | `uint16` | 输入高度 |
 | `4-5` | `in_w` | `uint16` | 输入宽度 |
@@ -76,7 +76,8 @@
 | `30` | `resize_mode` | `uint8` | `0` = 最近邻，`1` = 双线性 |
 | `31` | `scale_h` | `uint8` | Resize 垂直缩放因子（Q4.4 定点） |
 | `32` | `scale_w` | `uint8` | Resize 水平缩放因子（Q4.4 定点） |
-| `33-34` | `_reserved_33` | `uint8[2]` | 保留字节（固定填 `0`，原转置卷积插零字段已停用） |
+| `33` | `deconv_insert_h` | `uint8` | 转置卷积纵向插零步幅（`OP_DECONV` 使用，其余算子填 `0`） |
+| `34` | `deconv_insert_w` | `uint8` | 转置卷积横向插零步幅（`OP_DECONV` 使用，其余算子填 `0`） |
 | `35-36` | `concat_offset` | `uint16` | Concat 通道起始偏移 |
 | `37-38` | `concat_total_c` | `uint16` | Concat 拼接后总通道数 |
 | `39-40` | `tile_h` | `uint16` | 空间分块输出高度（`0` = 不切块） |
@@ -105,8 +106,9 @@
 | `3` | `OP_POOLING` | 池化（Max / Avg / Global） |
 | `4` | `OP_ELTWISE_ADD` | 双分支逐元素缩放加法 |
 | `5` | `OP_RESIZE` | 空间缩放（最近邻 / 双线性） |
-| `6` | `RESERVED` | 已停用保留编码 |
+| `6` | `OP_DECONV` | 转置卷积（支持 K-major 64-lane 行引擎插零展开） |
 | `7` | `OP_CONCAT` | 通道拼接 |
+| `8` | `OP_ELTWISE_MUL` | 逐元素乘法（支持同形状与 `1x1xC` 通道广播，如 SE/Gate 门控） |
 
 ---
 
@@ -142,7 +144,9 @@ acc(44-bit) -> + bias_q[ch] -> * M[ch] + (1 << (S[ch] - 1)) -> >>> S[ch] -> + zp
 | `[2]` | `FUSE_MID` | 跨层片上融合中间层（输入输出均在 IFM/OFM bank 间互换） |
 | `[3]` | `FUSE_END` | 跨层片上融合末层（从片上读取输入，完成后写回主存） |
 | `[4]` | `PER_TILE_STORE` | 空间切块按 2D 行跨度直接拼回主存 NHWC 输出张量 |
-| `[7:5]` | `reserved` | 保留（`0`） |
+| `[5]` | `FUSE_STRIP` | 固件 Conv->Pool NHWC 条带融合 |
+| `[6]` | `NO_AUTO_DB` | 固件侧禁用自动双缓冲 |
+| `[7]` | `SUPER_BLOCK` | RTL/固件 Conv1x1->DW3x3->Conv1x1(+Add) Super-Block 融合 |
 
 ---
 

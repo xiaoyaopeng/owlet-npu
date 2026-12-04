@@ -1,0 +1,43 @@
+# Owlet NPU — Xilinx 7-Series (xc7) FPGA Synthesis Script (Yosys)
+#
+# Maps the entire npu_top hierarchy (12 synthesizable Verilog-2005 modules,
+# ZERO black boxes) directly to Xilinx 7-Series hardware primitives:
+#   - 172 KiB 16-subbank physical SRAM -> RAMB36E1 / RAMB18E1
+#   - 64-bank row-engine buffers       -> RAM64M / RAM32M distributed LUTRAM
+#   - 124 MAC / PPU / vector multipliers -> DSP48E1
+#   - Control, DMA, CMDQ, datapath     -> LUT1..LUT6, MUXF7/F8, CARRY4, FDRE/FDCE
+#
+# Note: Runs the exact official `synth_xilinx -family xc7 -noiopad -noclkbuf`
+# pass sequence while skipping only the quadratic SAT `share` sub-pass inside
+# `coarse` so full-chip synthesis completes reliably on large FSMs.
+#
+# Invocation (via soc/fpga/Makefile):
+#   yosys -DARRAY_SIZE=8 -DSPAD_KB=172 -DACC_WIDTH=44 \
+#         -DDMA_BUS_WIDTH=32 -DDMA_BUS_PROTO=0 -s synth_fpga.ys
+
+read_verilog -sv -DSYNTHESIS -I../../rtl/include \
+    ../../rtl/src/npu_sram.v \
+    ../../rtl/src/npu_sram_wide.v \
+    ../../rtl/src/npu_ppu.v \
+    ../../rtl/src/npu_ppu_bank.v \
+    ../../rtl/src/npu_csr.v \
+    ../../rtl/src/npu_cmdq.v \
+    ../../rtl/src/npu_act_pool.v \
+    ../../rtl/src/npu_dma.v \
+    ../../rtl/src/npu_wb_to_axi4.v \
+    ../../rtl/src/npu_ctrl.v \
+    ../../rtl/src/npu_compute.v \
+    ../../rtl/src/npu_top.v
+
+# Stage 1: begin -> prepare -> map_dsp (DSP48E1 inference)
+synth_xilinx -family xc7 -top npu_top -noiopad -noclkbuf -run begin:coarse
+
+# Stage 2: coarse (exact synth_xilinx coarse passes minus slow SAT `share`)
+techmap -map +/cmp2lut.v -map +/cmp2lcu.v -D LUT_WIDTH=6
+alumacc
+opt
+memory -nomap
+opt_clean
+
+# Stage 3: map_memory (BRAM + LUTRAM) -> fine -> map_cells -> map_ffs -> map_luts -> finalize -> check
+synth_xilinx -family xc7 -top npu_top -noiopad -noclkbuf -run map_memory:

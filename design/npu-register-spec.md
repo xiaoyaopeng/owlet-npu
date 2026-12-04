@@ -1,7 +1,7 @@
-# Open-NPU CSR 寄存器规格
+# Owlet NPU CSR 寄存器规格
 
-> 版本：V1.3
-> 更新：2026-11-26
+> 版本：V1.4
+> 更新：2026-12
 > 总线：Wishbone-B4 Slave，32-bit 数据宽度，字节寻址（单周期应答）
 > 地址空间：4 KB (`0x000 - 0xFFF`)，与 `rtl/src/npu_csr.v` 严格一致
 
