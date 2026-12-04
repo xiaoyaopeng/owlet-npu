@@ -1,6 +1,7 @@
 # Local scratch & private staging
 _local/
 tools/internal/
+examples/*/work/
 *.log
 *.vcd
 *.fst

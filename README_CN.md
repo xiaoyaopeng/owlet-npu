@@ -27,7 +27,8 @@
 | [`soc/`](soc/) | LiteX + VexRiscv SoC 集成、DDR4 时序桥、Verilator 整网仿真与 FPGA Bring-up 工程框架 |
 | [`csim/`](csim/) | 逐比特一致 C 参考仿真器（`npu_sim`）与算子单元测试 |
 | [`driver/`](driver/) | 裸机与 FreeRTOS C 驱动库（含硬件命令队列 `CMDQ` 接口） |
-| [`tools/`](tools/) | ONNX 转换器、INT8/INT16 PTQ（MSE/ADMM）、K-major 权重重排、空间/通道切块、跨层融合与静态分析工具 |
+| [`tools/`](tools/) | ONNX 转换器、INT8/INT16 PTQ（MSE/ADMM）、K-major 权重重排、空间/通道切块、跨层融合、NPU1-to-SoC Golden 桥接与静态分析工具 |
+| [`examples/`](examples/) | 开箱即跑的端到端 Demo：纯离线 Quickstart Tiny CNN 与预训练 ImageNet-1K 图像分类（**MobileNetV2** / **ResNet-18**），支持一键 SoC Verilator 与 Visual Profiler |
 | [`profiler/`](profiler/) | **Owlet Visual Profiler** — 类 NVIDIA Visual Profiler 交互式多轨硬件时间线（计算 / DMA / 四库 SRAM / Stall）、Verilator 逐周期采集器与 Perfetto 导出 |
 | [`design/`](design/) | 整机架构、微架构数据通路、`NPU1` 二进制格式、CSR 寄存器手册与快速上手指南 |
 
@@ -109,7 +110,11 @@ cd rtl/tb && make DUT=npu_compute_tb MODULE=integration.test_npu_compute_tb SIM=
 # 4. 运行全芯片零黑盒 Yosys 综合
 make -C rtl syn
 
-# 5. 将 ONNX 模型转换为 NPU1 二进制
+# 5. 运行端到端 Demo（纯离线 Tiny CNN 或预训练 ImageNet-1K MobileNetV2 / ResNet-18）
+python3 examples/quickstart_tiny_cnn/run_demo.py
+python3 examples/imagenet_classification/run_demo.py --model mobilenetv2 --bits 8
+
+# 6. 将自定义 ONNX 模型转换为 NPU1 二进制
 cd tools && python3 onnx_converter.py \
     --model model.onnx --calib-dir calib/ --input sample.png \
     --output model.npu1.bin --bits 8

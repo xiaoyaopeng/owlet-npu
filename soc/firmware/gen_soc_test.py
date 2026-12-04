@@ -1615,13 +1615,13 @@ def main():
     parser = argparse.ArgumentParser(description='Generate SoC test data for chained model inference')
     mode = parser.add_mutually_exclusive_group(required=True)
     def model_name(value):
-        if not re.fullmatch(r'model_[a-z]_int(?:8|16)', value):
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', value) or '..' in value:
             raise argparse.ArgumentTypeError(
-                'model must be model_<letter>_int8 or model_<letter>_int16')
+                'model must be a safe directory name (letters, digits, _, -, .)')
         return value
 
     mode.add_argument('--model', type=model_name,
-                      help='Coded model, e.g. model_e_int8')
+                      help='Golden model directory name under NPU_GOLDEN_DIR (e.g. mobilenetv2_int8)')
     mode.add_argument('--self-test', action='store_true',
                       help='Validate the 37-word binary ABI and exit')
     parser.add_argument('--standalone-layer', type=int, default=-1,

@@ -27,7 +27,8 @@
 | [`soc/`](soc/) | LiteX + VexRiscv RISC-V SoC integration, DDR4 timing bridge, Verilator full-network simulation, and FPGA bring-up scaffolding |
 | [`csim/`](csim/) | Bit-exact C reference simulator (`npu_sim`) and operator unit tests |
 | [`driver/`](driver/) | Bare-metal and FreeRTOS C driver SDK (including autonomous CMDQ API) |
-| [`tools/`](tools/) | ONNX converter, INT8/INT16 PTQ (MSE/ADMM), K-major weight packer, spatial/channel tiler, super-block fuser, and profiler |
+| [`tools/`](tools/) | ONNX converter, INT8/INT16 PTQ (MSE/ADMM), K-major weight packer, spatial/channel tiler, super-block fuser, NPU1-to-SoC golden bridge, and profiler |
+| [`examples/`](examples/) | Runnable end-to-end demos: offline Quickstart Tiny CNN and pretrained ImageNet-1K classification (**MobileNetV2** / **ResNet-18**) with optional SoC Verilator & Visual Profiler |
 | [`profiler/`](profiler/) | **Owlet Visual Profiler** — NVVP-style interactive multi-track hardware timeline (Compute / DMA / 4-Bank SRAM / Stalls), cycle-accurate Verilator tracer, and Perfetto exporter |
 | [`design/`](design/) | Architecture overview, datapath, binary format (`NPU1`), CSR register map, and quick-start guides |
 
@@ -109,7 +110,11 @@ cd rtl/tb && make DUT=npu_compute_tb MODULE=integration.test_npu_compute_tb SIM=
 # 4. Run full-chip zero-black-box Yosys synthesis
 make -C rtl syn
 
-# 5. Convert an ONNX model to NPU1 binary
+# 5. Run end-to-end demos (offline tiny CNN or pretrained ImageNet-1K MobileNetV2 / ResNet-18)
+python3 examples/quickstart_tiny_cnn/run_demo.py
+python3 examples/imagenet_classification/run_demo.py --model mobilenetv2 --bits 8
+
+# 6. Convert a custom ONNX model to NPU1 binary
 cd tools && python3 onnx_converter.py \
     --model model.onnx --calib-dir calib/ --input sample.png \
     --output model.npu1.bin --bits 8
