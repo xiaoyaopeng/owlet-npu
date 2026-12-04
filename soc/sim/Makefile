@@ -66,6 +66,16 @@ ifeq ($(VCD),1)
 VERILATOR_FLAGS += --trace --trace-depth 5 -CFLAGS -DVCD_TRACE
 endif
 
+# Owlet Visual Profiler hardware timeline tracing (enabled when PROFILE=1)
+PROFILE_DIR = ../../profiler/capture
+ifeq ($(PROFILE),1)
+OBJ_DIR := $(OBJ_DIR)_prof
+VERILATOR_FLAGS += $(PROFILE_DIR)/owlet_trace.vlt \
+    -CFLAGS -DPROFILE_TRACE \
+    -CFLAGS -DPROFILE_DMA_BUS_WIDTH=$(DMA_BUS_WIDTH) \
+    -CFLAGS -I$(abspath $(PROFILE_DIR))
+endif
+
 .PHONY: all build run clean generate
 
 all: run

@@ -28,6 +28,7 @@
 | [`csim/`](csim/) | Bit-exact C reference simulator (`npu_sim`) and operator unit tests |
 | [`driver/`](driver/) | Bare-metal and FreeRTOS C driver SDK (including autonomous CMDQ API) |
 | [`tools/`](tools/) | ONNX converter, INT8/INT16 PTQ (MSE/ADMM), K-major weight packer, spatial/channel tiler, super-block fuser, and profiler |
+| [`profiler/`](profiler/) | **Owlet Visual Profiler** — NVVP-style interactive multi-track hardware timeline (Compute / DMA / 4-Bank SRAM / Stalls), cycle-accurate Verilator tracer, and Perfetto exporter |
 | [`design/`](design/) | Architecture overview, datapath, binary format (`NPU1`), CSR register map, and quick-start guides |
 
 ---

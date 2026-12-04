@@ -10,6 +10,13 @@
 #include <verilated_vcd_c.h>
 #endif
 
+#ifdef PROFILE_TRACE
+#include "soc_trace_collector.h"
+#ifndef PROFILE_DMA_BUS_WIDTH
+#define PROFILE_DMA_BUS_WIDTH 128
+#endif
+#endif
+
 #define MAX_SIM_TIME 20000000000  // 20B cycles — model_e (31 layers) needs >5B
 // sim_time counts half-cycles (2 per clock), so 12B here = 6B cycles of
 // UART silence. model_c int16 L2 (390 tiles) needs ~1.4B cycles with no
@@ -24,6 +31,10 @@ int main(int argc, char** argv) {
 #endif
 
     Vsim* top = new Vsim;
+
+#ifdef PROFILE_TRACE
+    owlet::SocTraceCollector owlet_tracer(PROFILE_DMA_BUS_WIDTH, 200);
+#endif
 
 #ifdef VCD_TRACE
     VerilatedVcdC* tfp = new VerilatedVcdC;
@@ -72,6 +83,9 @@ int main(int argc, char** argv) {
 
         // Check UART output on rising edge
         if (top->sys_clk) {
+#ifdef PROFILE_TRACE
+            owlet_tracer.sample(sim_time / 2, top);
+#endif
 #ifdef VCD_TRACE
             // Start VCD when NPU becomes busy (layer 0 starts)
             // Detect by monitoring NPU interrupt or UART "Layers:" message
@@ -135,6 +149,9 @@ int main(int argc, char** argv) {
     printf("[SoC Sim] Simulation ended at cycle %lu, %d UART bytes received\n",
            sim_time / 2, uart_bytes);
 
+#ifdef PROFILE_TRACE
+    owlet_tracer.flush_and_save();
+#endif
 #ifdef VCD_TRACE
     tfp->close();
     delete tfp;

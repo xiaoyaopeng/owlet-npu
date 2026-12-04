@@ -27,7 +27,8 @@
 | [`soc/`](soc/) | LiteX + VexRiscv SoC 集成、DDR4 时序桥、Verilator 整网仿真与 FPGA Bring-up 工程框架 |
 | [`csim/`](csim/) | 逐比特一致 C 参考仿真器（`npu_sim`）与算子单元测试 |
 | [`driver/`](driver/) | 裸机与 FreeRTOS C 驱动库（含硬件命令队列 `CMDQ` 接口） |
-| [`tools/`](tools/) | ONNX 转换器、INT8/INT16 PTQ（MSE/ADMM）、K-major 权重重排、空间/通道切块、跨层融合与性能分析工具 |
+| [`tools/`](tools/) | ONNX 转换器、INT8/INT16 PTQ（MSE/ADMM）、K-major 权重重排、空间/通道切块、跨层融合与静态分析工具 |
+| [`profiler/`](profiler/) | **Owlet Visual Profiler** — 类 NVIDIA Visual Profiler 交互式多轨硬件时间线（计算 / DMA / 四库 SRAM / Stall）、Verilator 逐周期采集器与 Perfetto 导出 |
 | [`design/`](design/) | 整机架构、微架构数据通路、`NPU1` 二进制格式、CSR 寄存器手册与快速上手指南 |
 
 ---

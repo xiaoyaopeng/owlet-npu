@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Owlet Visual Profiler</title>
+  <!--INLINE_CSS-->
+  <link rel="stylesheet" href="styles.css" />
+  <!--/INLINE_CSS-->
+</head>
+<body>
+<div id="app">
+  <!-- Top Toolbar -->
+  <div id="toolbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>Owlet Visual Profiler</span>
+    </div>
+    <span id="trace-title" class="trace-title">No trace loaded</span>
+
+    <div class="tb-sep"></div>
+
+    <div class="tb-group">
+      <button id="btn-mode-pan" class="tb-btn active" title="Left-drag pans timeline">Pan</button>
+      <button id="btn-mode-measure" class="tb-btn" title="Left-drag selects & measures time window (or hold Shift)">Measure</button>
+    </div>
+
+    <div class="tb-sep"></div>
+
+    <div class="tb-group">
+      <button id="btn-zoom-in" class="tb-btn" title="Zoom In (W / +)">Zoom +</button>
+      <button id="btn-zoom-out" class="tb-btn" title="Zoom Out (S / -)">Zoom -</button>
+      <button id="btn-fit" class="tb-btn" title="Fit Full Trace (F / 0)">Fit All</button>
+      <button id="btn-clear-sel" class="tb-btn" title="Clear Selection (Esc)">Clear Sel</button>
+    </div>
+
+    <div class="tb-sep"></div>
+
+    <div class="tb-group">
+      <span style="color:#8b949e;font-size:11px;">Clock:</span>
+      <select id="sel-freq" class="tb-select" title="Reference NPU clock frequency">
+        <option value="100">100 MHz</option>
+        <option value="200" selected>200 MHz</option>
+        <option value="400">400 MHz</option>
+        <option value="500">500 MHz</option>
+        <option value="800">800 MHz</option>
+      </select>
+    </div>
+
+    <div class="tb-spacer"></div>
+
+    <span id="view-status" class="tb-status"></span>
+
+    <div class="tb-sep"></div>
+
+    <div class="tb-group">
+      <label class="tb-btn" style="cursor:pointer;">
+        Load JSON
+        <input id="file-input" type="file" accept=".json" style="display:none;" />
+      </label>
+      <button id="btn-export-perfetto" class="tb-btn" title="Export Chrome Trace / Perfetto JSON">Export Perfetto</button>
+    </div>
+  </div>
+
+  <!-- Global Minimap Strip -->
+  <div id="minimap-wrap">
+    <div id="minimap-label">
+      <span>Global Minimap</span>
+      <span style="color:#22c55e;">MAC</span>/<span style="color:#38bdf8;">DMA</span>
+    </div>
+    <canvas id="minimap-canvas"></canvas>
+  </div>
+
+  <!-- Interactive Multi-Track Timeline Canvas -->
+  <div id="timeline-container">
+    <canvas id="timeline-canvas"></canvas>
+    <div id="vscroll-bar"><div id="vscroll-thumb"></div></div>
+  </div>
+
+  <!-- Hover Tooltip -->
+  <div id="tooltip"></div>
+
+  <!-- Dock Resizer -->
+  <div id="dock-resizer" title="Drag to resize bottom details panel"></div>
+
+  <!-- Bottom NVVP-Style Details & Breakdown Dock -->
+  <div id="dock">
+    <div id="dock-tabs">
+      <div class="dock-tab active" data-tab="summary">Summary & Breakdown</div>
+      <div class="dock-tab" data-tab="layers">Layers Table</div>
+      <div class="dock-tab" data-tab="legend">Legend & Shortcuts</div>
+      <span id="dock-scope" class="dock-scope-badge">Full Trace</span>
+    </div>
+    <div id="dock-body"></div>
+  </div>
+</div>
+
+<!--INLINE_TRACE_DATA-->
+<script>window.__OWLET_EMBEDDED_TRACE__ = null;</script>
+<!--/INLINE_TRACE_DATA-->
+
+<!--INLINE_JS-->
+<script src="timeline_canvas.js"></script>
+<script src="stats_panel.js"></script>
+<!--/INLINE_JS-->
+
+<script>
+(function () {
+  "use strict";
+
+  const canvas = document.getElementById("timeline-canvas");
+  const minimap = document.getElementById("minimap-canvas");
+  const tooltip = document.getElementById("tooltip");
+  const viewStatus = document.getElementById("view-status");
+  const traceTitle = document.getElementById("trace-title");
+  const freqSel = document.getElementById("sel-freq");
+  const dockBody = document.getElementById("dock-body");
+  const dockScope = document.getElementById("dock-scope");
+
+  let currentTrace = null;
+
+  const statsPanel = new window.OwletStatsPanel(dockBody, dockScope, (layer) => {
+    timeline.focusRange(layer.start, layer.start + layer.dur, 0.08);
+  });
+
+  const timeline = new window.OwletTimeline(canvas, minimap, tooltip, {
+    onViewChange(vs, ve) {
+      const span = ve - vs;
+      const f = Number(freqSel.value) || 200;
+      viewStatus.textContent =
+        `View: ${window.OwletFmt.fmtCycles(vs)}..${window.OwletFmt.fmtCycles(ve)} cyc (` +
+        `${window.OwletFmt.fmtNum(span)} cyc / ${window.OwletFmt.fmtTimeUs(span, f)})`;
+    },
+    onSelectionChange(sel, ev) {
+      statsPanel.setSelection(sel, ev);
+    },
+  });
+
+  function loadTraceObject(trace) {
+    currentTrace = trace;
+    const freq = (trace.meta && trace.meta.freq_mhz) || 200;
+    if ([100, 200, 400, 500, 800].includes(freq)) freqSel.value = String(freq);
+    traceTitle.textContent = (trace.meta && trace.meta.title) || "Owlet Trace";
+    timeline.setTrace(trace);
+    statsPanel.setTrace(trace);
+  }
+
+  // Toolbar actions
+  const btnPan = document.getElementById("btn-mode-pan");
+  const btnMeasure = document.getElementById("btn-mode-measure");
+  btnPan.addEventListener("click", () => {
+    btnPan.classList.add("active");
+    btnMeasure.classList.remove("active");
+    timeline.setMode("pan");
+  });
+  btnMeasure.addEventListener("click", () => {
+    btnMeasure.classList.add("active");
+    btnPan.classList.remove("active");
+    timeline.setMode("measure");
+  });
+
+  document.getElementById("btn-zoom-in").addEventListener("click", () => timeline.zoomBy(0.65, 0.5));
+  document.getElementById("btn-zoom-out").addEventListener("click", () => timeline.zoomBy(1.5, 0.5));
+  document.getElementById("btn-fit").addEventListener("click", () => timeline.fitAll());
+  document.getElementById("btn-clear-sel").addEventListener("click", () => timeline.clearSelection());
+
+  freqSel.addEventListener("change", () => {
+    const f = Number(freqSel.value) || 200;
+    timeline.setFreqMhz(f);
+    statsPanel.setFreqMhz(f);
+  });
+
+  // Dock tab switching
+  document.querySelectorAll(".dock-tab").forEach((el) => {
+    el.addEventListener("click", () => {
+      document.querySelectorAll(".dock-tab").forEach((t) => t.classList.remove("active"));
+      el.classList.add("active");
+      statsPanel.setTab(el.getAttribute("data-tab"));
+    });
+  });
+
+  // Dock vertical resize handle
+  const dockEl = document.getElementById("dock");
+  const resizer = document.getElementById("dock-resizer");
+  let resizingDock = false;
+  resizer.addEventListener("mousedown", () => { resizingDock = true; });
+  window.addEventListener("mousemove", (e) => {
+    if (!resizingDock) return;
+    const h = Math.max(120, Math.min(window.innerHeight * 0.65, window.innerHeight - e.clientY));
+    dockEl.style.height = h + "px";
+    timeline.resize();
+  });
+  window.addEventListener("mouseup", () => { resizingDock = false; });
+
+  // Load JSON file from disk
+  document.getElementById("file-input").addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const obj = JSON.parse(reader.result);
+        loadTraceObject(obj);
+      } catch (err) {
+        alert("Failed to parse trace JSON: " + err.message);
+      }
+    };
+    reader.readAsText(file);
+  });
+
+  // Client-side Perfetto Chrome Trace export
+  document.getElementById("btn-export-perfetto").addEventListener("click", () => {
+    if (!currentTrace) return;
+    const freq = Number(freqSel.value) || 200;
+    const toUs = 1.0 / freq;
+    const evs = [];
+    const grpPid = {};
+    currentTrace.schema.groups.forEach((g, idx) => {
+      grpPid[g.id] = idx + 1;
+      evs.push({ name: "process_name", ph: "M", pid: idx + 1, tid: 0, args: { name: g.name } });
+    });
+    const cpid = grpPid["control"] || 1;
+    evs.push({ name: "thread_name", ph: "M", pid: cpid, tid: 100, args: { name: "Layers" } });
+    for (const ly of currentTrace.layers) {
+      evs.push({
+        name: ly.label, cat: ly.op_name, ph: "X",
+        ts: +(ly.start * toUs).toFixed(4), dur: +(ly.dur * toUs).toFixed(4),
+        pid: cpid, tid: 100, args: { cycles: ly.dur, shape: ly.shape, mac_ops: ly.mac_ops },
+      });
+    }
+    for (const tidStr of Object.keys(currentTrace.tracks)) {
+      const tdef = currentTrace.schema.tracks[tidStr];
+      if (!tdef) continue;
+      const pid = grpPid[tdef.group] || 1;
+      const tid = Number(tidStr) + 1;
+      evs.push({ name: "thread_name", ph: "M", pid, tid, args: { name: tdef.name } });
+      const flat = currentTrace.tracks[tidStr];
+      for (let i = 0; i < flat.length; i += 4) {
+        const st = tdef.states[flat[i + 2]];
+        evs.push({
+          name: st ? st.name : "State " + flat[i + 2],
+          cat: tdef.short, ph: "X",
+          ts: +(flat[i] * toUs).toFixed(4), dur: +(flat[i + 1] * toUs).toFixed(4),
+          pid, tid, args: { cycles: flat[i + 1], layer_seq: flat[i + 3] },
+        });
+      }
+    }
+    const blob = new Blob([JSON.stringify({ displayTimeUnit: "ms", traceEvents: evs })], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = ((currentTrace.meta && currentTrace.meta.title) || "owlet_trace").replace(/\s+/g, "_") + ".perfetto.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  // Auto-load embedded trace or URL query ?trace=foo.json
+  if (window.__OWLET_EMBEDDED_TRACE__) {
+    loadTraceObject(window.__OWLET_EMBEDDED_TRACE__);
+  } else {
+    const params = new URLSearchParams(window.location.search);
+    const url = params.get("trace");
+    if (url) {
+      fetch(url).then((r) => r.json()).then(loadTraceObject).catch((e) => {
+        console.error("Failed to fetch trace:", e);
+      });
+    }
+  }
+})();
+</script>
+</body>
+</html>
