@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+*.swp
+*~
+build/
+*.vcd
+*.fst
+core.*
+internal/
