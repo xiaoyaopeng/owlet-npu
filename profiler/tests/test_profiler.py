@@ -30,9 +30,12 @@ class TestOwletProfiler(unittest.TestCase):
         self.assertEqual(merged, [(10, 10, 1, 0), (30, 5, 1, 0), (35, 5, 2, 0)])
 
         many = [(i * 4, 2, 1, 0) for i in range(500)]
-        capped, gap = _cap_track_events(many, max_per_track=50)
-        self.assertLessEqual(len(capped), 50)
-        self.assertGreater(gap, 0)
+        capped, gap, truncated, exact_end = _cap_track_events(many, max_per_track=50)
+        self.assertEqual(len(capped), 50)
+        self.assertTrue(truncated)
+        self.assertLessEqual(gap, 1)
+        self.assertEqual(capped[0][0], 0)
+        self.assertEqual(exact_end, capped[-1][0] + capped[-1][1])
 
     def test_demo_roundtrip_html_and_perfetto(self):
         with tempfile.TemporaryDirectory() as td:

@@ -638,17 +638,22 @@
         } else if (row.kind === "track") {
           const flat = this.trace.tracks[String(row.trackId)] || [];
           const tmeta = (this.trace.meta.track_stats && this.trace.meta.track_stats[String(row.trackId)]) || {};
-          // Use exact RLE blocks when zoomed in enough or when track has few macro events
-          if (!useMacroBins || flat.length / 4 < 4000) {
-            this._drawTrackEvents(ctx, row, flat, ry, row.h, pxPerCyc);
+          const exactEnd = tmeta.truncated ? (tmeta.exact_end_cycle || 0) : this.totalEnd;
+          // At macro zoom, always use lossless CounterBins (accurate duty cycle height).
+          // When zoomed in, draw exact RLE blocks up to exactEnd and CounterBins beyond.
+          if (useMacroBins && flat.length / 4 >= 2000) {
+            this._drawTrackDensityBins(ctx, row, ry, row.h, pxPerCyc, this.viewStart, this.viewEnd);
           } else {
-            this._drawTrackDensityBins(ctx, row, ry, row.h, pxPerCyc);
-          }
-          // Subtle indicator if event track was auto-coalesced
-          if (tmeta.coalesce_gap > 0 && pxPerCyc > 0.5) {
-            ctx.fillStyle = "rgba(139,148,158,0.45)";
-            ctx.font = "9px ui-monospace, monospace";
-            ctx.fillText("merged<=" + tmeta.coalesce_gap + "c", LABEL_W + 4, ry + 10);
+            if (this.viewStart < exactEnd) {
+              this._drawTrackEvents(ctx, row, flat, ry, row.h, pxPerCyc);
+            }
+            if (tmeta.truncated && this.viewEnd > exactEnd) {
+              this._drawTrackDensityBins(ctx, row, ry, row.h, pxPerCyc, Math.max(this.viewStart, exactEnd), this.viewEnd);
+              ctx.fillStyle = "rgba(139,148,158,0.55)";
+              ctx.font = "9px ui-monospace, monospace";
+              const sx = Math.max(LABEL_W + 4, this._cycleToX(exactEnd) + 4);
+              if (sx < W - 80) ctx.fillText("bin-summary (use --window for 1c RLE)", sx, ry + 10);
+            }
           }
         }
         ctx.restore();
@@ -775,22 +780,24 @@
       }
     }
 
-    _drawTrackDensityBins(ctx, row, ry, h, pxPerCyc) {
+    _drawTrackDensityBins(ctx, row, ry, h, pxPerCyc, clipStart, clipEnd) {
       const b = this.trace.bins;
       const n = b.t.length;
       const padY = 3;
       const maxH = h - padY * 2;
-      let i = lowerBoundBins(b.t, b.dur, this.viewStart);
+      const cStart = clipStart == null ? this.viewStart : clipStart;
+      const cEnd = clipEnd == null ? this.viewEnd : clipEnd;
+      let i = lowerBoundBins(b.t, b.dur, cStart);
       for (; i < n; i++) {
         const s = b.t[i];
-        if (s > this.viewEnd) break;
+        if (s > cEnd) break;
         const dens = this._binDensityForTrack(row.trackId, i);
         if (dens <= 0.002) continue;
         const x0 = LABEL_W + (s - this.viewStart) * pxPerCyc;
         const w = Math.max(1.2, b.dur[i] * pxPerCyc);
         const col = this._binDominantColor(row.trackId, i);
-        const bh = Math.max(2, dens * maxH);
-        ctx.globalAlpha = 0.35 + 0.65 * Math.min(1, dens);
+        const bh = Math.max(1.5, Math.min(1, dens) * maxH);
+        ctx.globalAlpha = 0.45 + 0.55 * Math.min(1, dens);
         ctx.fillStyle = col;
         ctx.fillRect(x0, ry + h - padY - bh, w, bh);
       }

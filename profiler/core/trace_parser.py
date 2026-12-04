@@ -66,19 +66,32 @@ def _merge_rle_track(
 def _cap_track_events(
     ev_list: List[Tuple[int, int, int, int]],
     max_per_track: int,
-) -> Tuple[List[Tuple[int, int, int, int]], int]:
-    """Adaptively coalesce micro-gaps so a track stays within `max_per_track`."""
+) -> Tuple[List[Tuple[int, int, int, int]], int, bool, int]:
+    """Keep track events within `max_per_track` without distorting duty cycle.
+
+    Never coalesces across large gaps (which would turn sparse 1-cycle stalls
+    into solid bars) and never drops early layers by duration sorting. When a
+    high-frequency track exceeds `max_per_track`, keeps an exact chronological
+    prefix up to `exact_end_cycle` and lets the viewer fall back to lossless
+    CounterBins beyond that boundary.
+    """
+    if not ev_list:
+        return [], 0, False, 0
+    ev_list.sort(key=lambda x: x[0])
     if len(ev_list) <= max_per_track:
-        return ev_list, 0
-    cur = ev_list
-    for gap in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024):
-        cur = _merge_rle_track(cur, gap_merge=gap, min_dur=1)
-        if len(cur) <= max_per_track:
-            return cur, gap
-    # Final fallback: keep longest / highest-impact intervals while preserving order
-    ranked = sorted(enumerate(cur), key=lambda kv: kv[1][1], reverse=True)[:max_per_track]
-    ranked.sort(key=lambda kv: kv[0])
-    return [v for _, v in ranked], 1024
+        end_c = max(s + d for s, d, _, _ in ev_list)
+        return ev_list, 0, False, end_c
+
+    # Only allow tiny 1-cycle micro-gap coalescing (preserves real duty cycle)
+    cur = _merge_rle_track(ev_list, gap_merge=1, min_dur=1)
+    if len(cur) <= max_per_track:
+        end_c = max(s + d for s, d, _, _ in cur)
+        return cur, 1, False, end_c
+
+    # Keep exact chronological prefix so early zoomed inspection is 100% faithful
+    kept = cur[:max_per_track]
+    exact_end = kept[-1][0] + kept[-1][1]
+    return kept, 1, True, exact_end
 
 
 def load_metadata_layers(meta_path: Optional[str]) -> List[Dict[str, Any]]:
@@ -314,7 +327,7 @@ def parse_owtr(
     for tid in range(NUM_TRACKS):
         raw_cnt = len(per_track[tid])
         ev = _merge_rle_track(per_track[tid], gap_merge=gap_merge) if gap_merge > 0 else per_track[tid]
-        ev, eff_gap = _cap_track_events(ev, max_events_per_track)
+        ev, eff_gap, truncated, exact_end = _cap_track_events(ev, max_events_per_track)
         flat: List[int] = []
         for s, d, st, ly in ev:
             flat.extend((s, d, st, ly))
@@ -323,6 +336,8 @@ def parse_owtr(
             "raw_events": raw_cnt,
             "stored_events": len(ev),
             "coalesce_gap": max(gap_merge, eff_gap),
+            "truncated": truncated,
+            "exact_end_cycle": exact_end if truncated else win_end,
         }
 
     bytes_per_beat = dma_bus_width // 8
