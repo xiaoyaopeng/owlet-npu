@@ -21,7 +21,8 @@ enum {
     OP_ELTWISE_ADD = 4,
     OP_RESIZE      = 5,
     OP_DECONV      = 6,
-    OP_CONCAT      = 7
+    OP_CONCAT      = 7,
+    OP_ELTWISE_MUL = 8
 };
 
 /* ─── Data type encoding ─── */
