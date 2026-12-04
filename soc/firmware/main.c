@@ -131,6 +131,9 @@
 #define REG_SUPER_IN_XFER_1 0x1D8
 #define REG_SUPER_IN_ROW_W  0x1DC
 #define REG_SUPER_IN_COL_W  0x1E0
+#define REG_CMDQ_ADDR       0x1E4
+#define REG_CMDQ_CTRL       0x1E8
+#define REG_CMDQ_STATUS     0x1EC
 #define REG_SUPER_DESC_BASE 0x400
 #define REG_POST_CTRL       0x180
 #define REG_POST_PARAM_CNT  0x188
@@ -139,6 +142,12 @@
 /* Control bits */
 #define CTRL_START      (1U << 0)
 #define CTRL_SOFT_RST   (1U << 2)
+#define CMDQ_START      (1U << 0)
+#define CMDQ_STEP_EN    (1U << 1)
+#define CMDQ_STATE_RST  (1U << 2)
+#define CMDQ_ST_BUSY    (1U << 0)
+#define CMDQ_ST_DONE    (1U << 1)
+#define CMDQ_ST_ERR     (1U << 2)
 
 /* Status bits */
 #define STATUS_BUSY     (1U << 0)
@@ -146,6 +155,7 @@
 #define STATUS_ERROR    (1U << 2)
 #define IRQ_DONE        (1U << 0)
 #define IRQ_ERROR       (1U << 1)
+#define IRQ_CMDQ_DONE   (1U << 3)
 
 #define MAX_LAYERS 128
 
@@ -469,7 +479,9 @@ static int sram_fuse_reuse(const uint32_t *prev, const uint32_t *cur,
     if ((cs & (SCHED_FUSE_MID | SCHED_FUSE_END)) == 0)
         return 0;
     act_base = layer_out_base(prev);
-    need_in  = act_base + layer_in_words(cur);
+    need_in  = act_base + (((cur[4] & 0xFu) == 4u)
+                           ? (2u * layer_in_words(cur))
+                           : layer_in_words(cur));
     need_out = layer_out_base(cur) + layer_out_words(cur);
     p0_cap = layer_p0_words(prev);
     p1_cap = layer_p1_words(prev);
@@ -533,7 +545,8 @@ static void npu_reset_and_sync_shadow(void) {
     for (uint32_t w = (0x040u >> 2); w < (0x200u >> 2); w++) {
         uint32_t off = w << 2;
         if (off == REG_SUPER_CTRL || off == 0x11Cu || off == 0x15Cu
-                || off == 0x164u || (off >= 0x1A0u && off <= 0x1D0u))
+                || off == 0x164u || off == REG_CMDQ_STATUS
+                || (off >= 0x1A0u && off <= 0x1D0u))
             continue;
         npu[w] = 0u;
     }
@@ -2086,25 +2099,89 @@ static int run_chained_model(test_case_t *tc) {
         return -1;
     }
     BAKED_STREAM_BASE[g_bake_pos] = BAKED_END_SENTINEL;
+    /* Ensure the entire baked command buffer and sentinel are flushed from
+     * CPU D-Cache to main_ram before npu_cmdq fetches them via DMA. */
+    dcache_flush();
 
     int total_err = 0;
+    volatile uint32_t * const npu = (volatile uint32_t *)NPU_BASE_ADDR;
+#ifndef PERF_ONLY
+    uint32_t meta_idx = 0u;
+    npu[REG_IRQ_STATUS >> 2] = 0xFu;
+    npu[REG_CMDQ_CTRL >> 2]  = CMDQ_STATE_RST;
+    npu[REG_CMDQ_ADDR >> 2]  = (uint32_t)(uintptr_t)BAKED_STREAM_BASE;
+    for (;;) {
+        uint32_t cur_cmd_addr = npu[REG_CMDQ_ADDR >> 2];
+        if (*(const volatile uint32_t *)(uintptr_t)cur_cmd_addr == BAKED_END_SENTINEL)
+            break;
+        npu[REG_IRQ_STATUS >> 2] = 0xFu;
+        npu[REG_CMDQ_CTRL >> 2]  = CMDQ_START | CMDQ_STEP_EN;
+        {
+            uint32_t timeout = 200000000u;
+            int wait_ret = -2;
+            while (timeout--) {
+                uint32_t cq_st = npu[REG_CMDQ_STATUS >> 2];
+                if (cq_st & (CMDQ_ST_DONE | CMDQ_ST_ERR)) {
+                    wait_ret = (cq_st & CMDQ_ST_ERR) ? -1 : 0;
+                    break;
+                }
+            }
+            if (wait_ret != 0) {
+                uart_puts("  NPU CMDQ STEP ");
+                uart_puts(wait_ret == -1 ? "ERROR" : "TIMEOUT");
+                uart_puts(" (cq_st=0x");
+                uart_put_hex32(npu[REG_CMDQ_STATUS >> 2]);
+                uart_puts(" status=0x");
+                uart_put_hex32(npu[REG_STATUS >> 2]);
+                uart_puts(" code=0x");
+                uart_put_hex32(npu[REG_ERROR_CODE >> 2]);
+                uart_puts(")\n");
+                return -1;
+            }
+        }
+        if (meta_idx < meta_cnt)
+            verify_baked_step(&g_baked_meta[meta_idx++], &total_err);
+    }
+#elif !defined(PERF_HIST)
+    /* Autonomous full-graph hardware command queue execution:
+     * CPU programs CMDQ_ADDR + CMDQ_CTRL once and performs zero CSR writes
+     * across the entire neural network until the final layer completes. */
+    npu[REG_IRQ_STATUS >> 2] = 0xFu;
+    npu[REG_CMDQ_ADDR >> 2]  = (uint32_t)(uintptr_t)BAKED_STREAM_BASE;
+    uart_puts("PERF_BEGIN\n");
+    npu[REG_CMDQ_CTRL >> 2]  = CMDQ_STATE_RST | CMDQ_START;
+    {
+        uint32_t timeout = 500000000u;
+        int wait_ret = -2;
+        while (timeout--) {
+            uint32_t cq_st = npu[REG_CMDQ_STATUS >> 2];
+            if (cq_st & (CMDQ_ST_DONE | CMDQ_ST_ERR)) {
+                wait_ret = (cq_st & CMDQ_ST_ERR) ? -1 : 0;
+                break;
+            }
+        }
+        if (wait_ret != 0) {
+            uart_puts("  NPU CMDQ ");
+            uart_puts(wait_ret == -1 ? "ERROR" : "TIMEOUT");
+            uart_puts(" (cq_st=0x");
+            uart_put_hex32(npu[REG_CMDQ_STATUS >> 2]);
+            uart_puts(" status=0x");
+            uart_put_hex32(npu[REG_STATUS >> 2]);
+            uart_puts(" code=0x");
+            uart_put_hex32(npu[REG_ERROR_CODE >> 2]);
+            uart_puts(")\n");
+            return -1;
+        }
+    }
+    uart_puts("PERF_END\n");
+#else
+    /* PERF_HIST diagnostic mode: step layer-by-layer to sample HW counters. */
     uint32_t param_preloaded = 0u;
     uint32_t param_bank = 0u;
     uint32_t cur_pbc = 0u;
     const uint32_t *cmd = BAKED_STREAM_BASE;
-    volatile uint32_t * const npu = (volatile uint32_t *)NPU_BASE_ADDR;
-#ifndef PERF_ONLY
-    uint32_t meta_idx = 0u;
-#endif
-#ifdef PERF_ONLY
-#ifdef PERF_HIST
     perf_layer_idx = 0;
-#endif
-    /* Timestamped by sim_main.cpp.  Everything between these markers is
-     * production-style chained inference: direct pre-baked CSR writes, DMA,
-     * compute, and inter-layer control, with zero runtime descriptor math. */
     uart_puts("PERF_BEGIN\n");
-#endif
 
     for (;;) {
         uint32_t hdr = *cmd++;
@@ -2187,23 +2264,14 @@ static int run_chained_model(test_case_t *tc) {
         }
 
         if (flags & BAKE_FLG_LOGICAL_END) {
-#ifdef PERF_ONLY
-#ifdef PERF_HIST
             uint32_t zpad = BAKE_FLG_GET_ZPAD(flags);
             while (zpad--)
                 perf_hist_push(0);
             perf_hist_push(1);
-#endif
-#else
-            if (meta_idx < meta_cnt)
-                verify_baked_step(&g_baked_meta[meta_idx++], &total_err);
-#endif
         }
     }
 
-#ifdef PERF_ONLY
     uart_puts("PERF_END\n");
-#ifdef PERF_HIST
     /* Now that the measured interval is closed, emit the per-layer
      * histogram. Same fields as the checked build's STL lines. */
     for (int s = 0; s < perf_layer_idx; s++) {
@@ -2226,7 +2294,6 @@ static int run_chained_model(test_case_t *tc) {
         uart_puts(" wst=");   uart_put_dec(p[13]);
         uart_putc('\n');
     }
-#endif
 #endif
     return total_err;
 }

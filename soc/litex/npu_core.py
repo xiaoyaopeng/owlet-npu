@@ -28,6 +28,7 @@ class NPUCore(Module):
         self.wb_master = wb_mst = wishbone.Interface(
             data_width=dma_bus_width,
             adr_width=32 - word_shift,
+            bursting=True,
         )
 
         # --- IRQ via EventManager ---
@@ -54,6 +55,9 @@ class NPUCore(Module):
         npu_mst_dat_w    = Signal(dma_bus_width)
         npu_mst_sel      = Signal(dma_bus_width // 8)
         npu_mst_cti      = Signal(3)
+        npu_mst_pf_valid = Signal()
+        npu_mst_pf_adr   = Signal(32)
+        npu_mst_pf_we    = Signal()
         npu_mst_ack      = Signal()
         npu_mst_dat_r    = Signal(dma_bus_width)
 
@@ -75,15 +79,18 @@ class NPUCore(Module):
             o_wb_slv_ack_o = wb_slv.ack,
 
             # Wishbone Master (DMA -> DDR timing bridge)
-            o_wb_mst_cyc_o = npu_mst_cyc,
-            o_wb_mst_stb_o = npu_mst_stb,
-            o_wb_mst_we_o  = npu_mst_we,
-            o_wb_mst_adr_o = npu_mst_adr_byte,
-            o_wb_mst_dat_o = npu_mst_dat_w,
-            o_wb_mst_sel_o = npu_mst_sel,
-            o_wb_mst_cti_o = npu_mst_cti,
-            i_wb_mst_ack_i = npu_mst_ack,
-            i_wb_mst_dat_i = npu_mst_dat_r,
+            o_wb_mst_cyc_o      = npu_mst_cyc,
+            o_wb_mst_stb_o      = npu_mst_stb,
+            o_wb_mst_we_o       = npu_mst_we,
+            o_wb_mst_adr_o      = npu_mst_adr_byte,
+            o_wb_mst_dat_o      = npu_mst_dat_w,
+            o_wb_mst_sel_o      = npu_mst_sel,
+            o_wb_mst_cti_o      = npu_mst_cti,
+            o_wb_mst_pf_valid_o = npu_mst_pf_valid,
+            o_wb_mst_pf_adr_o   = npu_mst_pf_adr,
+            o_wb_mst_pf_we_o    = npu_mst_pf_we,
+            i_wb_mst_ack_i      = npu_mst_ack,
+            i_wb_mst_dat_i      = npu_mst_dat_r,
 
             # IRQ
             o_irq_o = irq_signal,
@@ -96,15 +103,18 @@ class NPUCore(Module):
             i_clk        = ClockSignal(),
             i_rst        = ResetSignal(),
 
-            i_s_cyc_i      = npu_mst_cyc,
-            i_s_stb_i      = npu_mst_stb,
-            i_s_we_i       = npu_mst_we,
-            i_s_adr_byte_i = npu_mst_adr_byte,
-            i_s_dat_i      = npu_mst_dat_w,
-            i_s_sel_i      = npu_mst_sel,
-            i_s_cti_i      = npu_mst_cti,
-            o_s_ack_o      = npu_mst_ack,
-            o_s_dat_o      = npu_mst_dat_r,
+            i_s_cyc_i         = npu_mst_cyc,
+            i_s_stb_i         = npu_mst_stb,
+            i_s_we_i          = npu_mst_we,
+            i_s_adr_byte_i    = npu_mst_adr_byte,
+            i_s_dat_i         = npu_mst_dat_w,
+            i_s_sel_i         = npu_mst_sel,
+            i_s_cti_i         = npu_mst_cti,
+            i_s_pf_valid_i    = npu_mst_pf_valid,
+            i_s_pf_adr_byte_i = npu_mst_pf_adr,
+            i_s_pf_we_i       = npu_mst_pf_we,
+            o_s_ack_o         = npu_mst_ack,
+            o_s_dat_o         = npu_mst_dat_r,
 
             o_m_cyc_o = wb_mst.cyc,
             o_m_stb_o = wb_mst.stb,
@@ -122,6 +132,7 @@ class NPUCore(Module):
             "npu_ppu.v",
             "npu_ppu_bank.v",
             "npu_csr.v",
+            "npu_cmdq.v",
             "npu_sram.v",
             "npu_sram_wide.v",
             "npu_act_pool.v",

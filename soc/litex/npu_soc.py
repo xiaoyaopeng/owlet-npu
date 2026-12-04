@@ -89,10 +89,19 @@ class NPUSoC(SoCCore):
             wide_adr_w = 32 - word_shift
 
             cpu_ram_bus = wishbone.Interface(data_width=32, adr_width=30)
-            cpu_wide_bus = wishbone.Interface(data_width=dma_bus_width, adr_width=wide_adr_w)
-            wide_ram_bus = wishbone.Interface(data_width=dma_bus_width, adr_width=wide_adr_w)
+            cpu_wide_raw = wishbone.Interface(data_width=dma_bus_width, adr_width=wide_adr_w)
+            cpu_wide_bus = wishbone.Interface(data_width=dma_bus_width, adr_width=wide_adr_w, bursting=True)
+            wide_ram_bus = wishbone.Interface(data_width=dma_bus_width, adr_width=wide_adr_w, bursting=True)
 
-            self.submodules.cpu_ram_up = wishbone.UpConverter(cpu_ram_bus, cpu_wide_bus)
+            self.submodules.cpu_ram_up = wishbone.UpConverter(cpu_ram_bus, cpu_wide_raw)
+            # UpConverter is a stateless 32->wide lane mux; force classic CTI=0 on its
+            # wide side so CPU 32-bit cacheline refills do not step the wide SRAM address
+            # by 16B per 4B beat. Only npu.wb_master drives native wide bursts.
+            self.comb += [
+                cpu_wide_raw.connect(cpu_wide_bus, omit={"cti", "bte"}),
+                cpu_wide_bus.cti.eq(0),
+                cpu_wide_bus.bte.eq(0),
+            ]
             self.submodules.main_ram = wishbone.SRAM(
                 main_ram_size, bus=wide_ram_bus, init=[], name="main_ram"
             )

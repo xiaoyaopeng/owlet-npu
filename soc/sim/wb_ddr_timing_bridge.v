@@ -5,10 +5,14 @@
 // realistic external DRAM controller timing at 200 MHz NPU clock:
 //   - 8 independent DRAM banks (bank = byte_addr[13:11], 2 KB page size,
 //     row = byte_addr[31:14]) with open-page row-buffer tracking
+//   - Full-rate 1 beat/cycle in-page sequential bursts (Wishbone-B4 CTI=010)
+//   - Decoupled Command/Address (CA) multi-bank background PRE+ACT (tRRD=4 cyc,
+//     tRP+tRCD=14 cyc) + cross-bank pipelined CAS when lookahead hint points
+//     to a non-conflicting bank (pf_bank != active_bank)
 //   - Read burst CAS + controller FIFO latency (default: 18 cycles = 90 ns)
 //   - Write burst CWL + write-buffer latency   (default:  8 cycles = 40 ns)
 //   - Row-buffer miss precharge + activate     (default: +14 cycles = 70 ns,
-//     yielding 32 cycles = 160 ns total on a read row-miss)
+//     yielding 32 cycles = 160 ns total on a same-bank read row-miss)
 //   - Read <-> Write bus turnaround penalty    (default: +6 cycles = 30 ns)
 //   - Periodic DRAM auto-refresh               (default: tREFI=1560 cyc [7.8 us],
 //     tRFC=52 cyc [260 ns], precharging all open banks)
@@ -41,6 +45,9 @@ module wb_ddr_timing_bridge #(
     input  wire [DATA_W-1:0]           s_dat_i,
     input  wire [(DATA_W/8)-1:0]       s_sel_i,
     input  wire [2:0]                  s_cti_i,
+    input  wire                        s_pf_valid_i,
+    input  wire [31:0]                 s_pf_adr_byte_i,
+    input  wire                        s_pf_we_i,
     output wire                        s_ack_o,
     output wire [DATA_W-1:0]           s_dat_o,
 
@@ -98,12 +105,28 @@ module wb_ddr_timing_bridge #(
     wire ideal_mode = (cfg_ideal != 0);
 
     // 8-bank open-page row tracker (2 KB page: col=[10:0], bank=[13:11], row=[31:14])
-    wire [2:0]  req_bank = s_adr_byte_i[13:11];
-    wire [17:0] req_row  = s_adr_byte_i[31:14];
-    wire [20:0] req_page = s_adr_byte_i[31:11];
+    wire [2:0]  req_bank      = s_adr_byte_i[13:11];
+    wire [17:0] req_row       = s_adr_byte_i[31:14];
+    wire [20:0] req_page      = s_adr_byte_i[31:11];
+    wire [31:0] next_adr_byte = s_adr_byte_i + BUS_BYTES;
+    wire        next_same_page = (next_adr_byte[31:11] == req_page);
+
+    wire [2:0]  pf_bank       = s_pf_adr_byte_i[13:11];
+    wire [17:0] pf_row        = s_pf_adr_byte_i[31:14];
+    wire        pf_is_seq_page = (s_pf_adr_byte_i == {req_page + 21'd1, 11'd0});
+    wire [11:0] cur_page_rem_b = 12'h800 - {1'b0, s_adr_byte_i[10:0]};
+    wire [11:0] cur_page_rem_beats = cur_page_rem_b >> WORD_SHIFT;
 
     reg  [7:0]  bank_valid;
-    reg  [17:0] bank_row [0:7];
+    reg  [17:0] bank_row     [0:7];
+    reg  [7:0]  bank_act_rem [0:7];
+    reg  [2:0]  rrd_timer;
+    reg  [2:0]  active_bank;
+
+    reg         cas_pf_valid;
+    reg  [31:0] cas_pf_addr;
+    reg         cas_pf_we;
+    reg  [15:0] cas_pf_rem;
 
     reg  [1:0]  state;
     reg  [15:0] lat_cnt;
@@ -116,7 +139,8 @@ module wb_ddr_timing_bridge #(
     reg  [15:0] ref_timer;
     reg         refresh_pending;
 
-    wire req_valid = s_cyc_i && s_stb_i;
+    wire req_valid    = s_cyc_i && s_stb_i;
+    wire cont_in_page = (s_cti_i == 3'b010) && next_same_page && !refresh_pending;
 
     wire contig_burst_hit = burst_open
                          && (s_we_i == last_we)
@@ -124,14 +148,28 @@ module wb_ddr_timing_bridge #(
                          && (req_page == open_page)
                          && !refresh_pending;
 
-    wire bank_is_hit = (!refresh_pending) && bank_valid[req_bank] && (bank_row[req_bank] == req_row);
-    wire dir_switch  = has_last_dir && (s_we_i != last_we);
+    wire dir_switch   = has_last_dir && (s_we_i != last_we);
+    wire bank_row_match = (!refresh_pending) && bank_valid[req_bank] && (bank_row[req_bank] == req_row);
 
-    wire [15:0] base_lat = s_we_i ? cfg_wr_lat[15:0] : cfg_rd_lat[15:0];
-    wire [15:0] miss_lat = bank_is_hit ? 16'd0 : cfg_row_miss[15:0];
-    wire [15:0] turn_lat = dir_switch  ? cfg_turn_lat[15:0] : 16'd0;
-    wire [15:0] ref_lat  = refresh_pending ? cfg_trfc[15:0] : 16'd0;
-    wire [15:0] total_startup_lat = base_lat + miss_lat + turn_lat + ref_lat;
+    wire cas_pf_hit = bank_row_match
+                   && (bank_act_rem[req_bank] == 8'd0)
+                   && cas_pf_valid
+                   && (s_adr_byte_i == cas_pf_addr)
+                   && (s_we_i == cas_pf_we)
+                   && !dir_switch;
+
+    wire [15:0] base_lat     = s_we_i ? cfg_wr_lat[15:0] : cfg_rd_lat[15:0];
+    wire [15:0] pf_base_lat  = s_pf_we_i ? cfg_wr_lat[15:0] : cfg_rd_lat[15:0];
+    wire [15:0] eff_miss_lat = bank_row_match ? {8'd0, bank_act_rem[req_bank]} : cfg_row_miss[15:0];
+    wire [15:0] turn_lat     = dir_switch     ? cfg_turn_lat[15:0] : 16'd0;
+    wire [15:0] ref_lat      = refresh_pending ? cfg_trfc[15:0] : 16'd0;
+    wire [15:0] total_startup_lat = base_lat + eff_miss_lat + turn_lat + ref_lat;
+
+    wire fast_hit_idle = (state == ST_IDLE) && req_valid
+                       && (contig_burst_hit || (cas_pf_hit && (cas_pf_rem == 16'd0)));
+    wire pass_req = ideal_mode
+                  ? req_valid
+                  : ((state == ST_ACCESS) ? req_valid : fast_hit_idle);
 
     integer bi;
     always @(posedge clk) begin
@@ -144,36 +182,118 @@ module wb_ddr_timing_bridge #(
             has_last_dir    <= 1'b0;
             last_we         <= 1'b0;
             bank_valid      <= 8'd0;
+            rrd_timer       <= 3'd0;
+            active_bank     <= 3'd0;
+            cas_pf_valid    <= 1'b0;
+            cas_pf_addr     <= 32'd0;
+            cas_pf_we       <= 1'b0;
+            cas_pf_rem      <= 16'd0;
             ref_timer       <= 16'd0;
             refresh_pending <= 1'b0;
-            for (bi = 0; bi < 8; bi = bi + 1)
-                bank_row[bi] <= 18'd0;
+            for (bi = 0; bi < 8; bi = bi + 1) begin
+                bank_row[bi]     <= 18'd0;
+                bank_act_rem[bi] <= 8'd0;
+            end
         end else if (!ideal_mode) begin
-            // Periodic auto-refresh timer
+            // 1. Periodic auto-refresh timer (defer flagging while an un-acked
+            // downstream beat is in flight so m_cti_o never mutates mid-phase).
             if (cfg_trefi > 0) begin
                 if (ref_timer + 16'd1 >= cfg_trefi[15:0]) begin
-                    ref_timer       <= 16'd0;
-                    refresh_pending <= 1'b1;
+                    if (!(pass_req && !m_ack_i)) begin
+                        ref_timer       <= 16'd0;
+                        refresh_pending <= 1'b1;
+                    end
                 end else begin
                     ref_timer <= ref_timer + 16'd1;
                 end
             end
 
+            // 2. Step background per-bank PRE+ACT, tRRD, and pipelined CAS timers
+            if (rrd_timer != 3'd0)
+                rrd_timer <= rrd_timer - 3'd1;
+            for (bi = 0; bi < 8; bi = bi + 1) begin
+                if (bank_act_rem[bi] != 8'd0)
+                    bank_act_rem[bi] <= bank_act_rem[bi] - 8'd1;
+            end
+            if (cas_pf_valid && (cas_pf_rem != 16'd0))
+                cas_pf_rem <= cas_pf_rem - 16'd1;
+
+            // 3. Background CA-bus PRE+ACT + pipelined CAS for non-conflicting bank
+            if ((state != ST_IDLE) && !refresh_pending && s_pf_valid_i && (pf_bank != active_bank)) begin
+                if ((!bank_valid[pf_bank] || (bank_row[pf_bank] != pf_row)) && (rrd_timer == 3'd0)) begin
+                    bank_valid[pf_bank]   <= 1'b1;
+                    bank_row[pf_bank]     <= pf_row;
+                    bank_act_rem[pf_bank] <= cfg_row_miss[7:0];
+                    rrd_timer             <= 3'd4;
+                    if (cas_pf_valid && (cas_pf_addr[13:11] == pf_bank))
+                        cas_pf_valid <= 1'b0;
+                end else if ((state == ST_ACCESS)
+                          && (s_pf_we_i == last_we)
+                          && bank_valid[pf_bank]
+                          && (bank_row[pf_bank] == pf_row)
+                          && (bank_act_rem[pf_bank] == 8'd0)
+                          && (!cas_pf_valid || (cas_pf_addr != s_pf_adr_byte_i) || (cas_pf_we != s_pf_we_i))
+                          && (!pf_is_seq_page || ({4'd0, cur_page_rem_beats} <= (pf_base_lat + 16'd2)))) begin
+                    cas_pf_valid <= 1'b1;
+                    cas_pf_addr  <= s_pf_adr_byte_i;
+                    cas_pf_we    <= s_pf_we_i;
+                    cas_pf_rem   <= pf_base_lat;
+                end
+            end
+
+            // 4. Foreground DQ / Burst State Machine
             case (state)
                 ST_IDLE: begin
                     if (!req_valid) begin
                         burst_open <= 1'b0;
                     end else if (contig_burst_hit) begin
-                        state <= ST_ACCESS;
+                        active_bank <= req_bank;
+                        if (m_ack_i) begin
+                            expect_addr <= next_adr_byte;
+                            open_page   <= req_page;
+                            burst_open  <= (s_cti_i == 3'b010);
+                            state       <= cont_in_page ? ST_ACCESS : ST_IDLE;
+                        end else begin
+                            state <= ST_ACCESS;
+                        end
+                    end else if (cas_pf_hit) begin
+                        cas_pf_valid <= 1'b0;
+                        active_bank  <= req_bank;
+                        has_last_dir <= 1'b1;
+                        last_we      <= s_we_i;
+                        if (cas_pf_rem == 16'd0) begin
+                            lat_cnt <= 16'd0;
+                            if (m_ack_i) begin
+                                expect_addr <= next_adr_byte;
+                                open_page   <= req_page;
+                                burst_open  <= (s_cti_i == 3'b010);
+                                state       <= cont_in_page ? ST_ACCESS : ST_IDLE;
+                            end else begin
+                                state <= ST_ACCESS;
+                            end
+                        end else if (cas_pf_rem == 16'd1) begin
+                            lat_cnt <= 16'd0;
+                            state   <= ST_ACCESS;
+                        end else begin
+                            lat_cnt <= cas_pf_rem - 16'd1;
+                            state   <= ST_LATENCY;
+                        end
                     end else begin
+                        cas_pf_valid <= 1'b0;
                         if (refresh_pending) begin
                             bank_valid      <= 8'd0;
                             refresh_pending <= 1'b0;
+                            for (bi = 0; bi < 8; bi = bi + 1)
+                                bank_act_rem[bi] <= 8'd0;
+                        end else if (!bank_row_match) begin
+                            rrd_timer <= 3'd4;
                         end
-                        bank_valid[req_bank] <= 1'b1;
-                        bank_row[req_bank]   <= req_row;
-                        has_last_dir         <= 1'b1;
-                        last_we              <= s_we_i;
+                        bank_valid[req_bank]   <= 1'b1;
+                        bank_row[req_bank]     <= req_row;
+                        bank_act_rem[req_bank] <= 8'd0;
+                        active_bank            <= req_bank;
+                        has_last_dir           <= 1'b1;
+                        last_we                <= s_we_i;
                         if (total_startup_lat <= 16'd1) begin
                             lat_cnt <= 16'd0;
                             state   <= ST_ACCESS;
@@ -201,10 +321,11 @@ module wb_ddr_timing_bridge #(
                         burst_open <= 1'b0;
                         state      <= ST_IDLE;
                     end else if (m_ack_i) begin
-                        expect_addr <= s_adr_byte_i + BUS_BYTES;
+                        expect_addr <= next_adr_byte;
                         open_page   <= req_page;
                         burst_open  <= (s_cti_i == 3'b010);
-                        state       <= ST_IDLE;
+                        if (!cont_in_page)
+                            state <= ST_IDLE;
                     end
                 end
 
@@ -213,17 +334,13 @@ module wb_ddr_timing_bridge #(
         end
     end
 
-    wire pass_req = ideal_mode
-                  ? req_valid
-                  : ((state == ST_ACCESS) ? req_valid : ((state == ST_IDLE) && req_valid && contig_burst_hit));
-
     assign m_cyc_o = pass_req;
     assign m_stb_o = pass_req;
     assign m_we_o  = s_we_i;
     assign m_adr_o = s_adr_byte_i[31:WORD_SHIFT];
     assign m_dat_o = s_dat_i;
     assign m_sel_o = s_sel_i;
-    assign m_cti_o = s_cti_i;
+    assign m_cti_o = ideal_mode ? s_cti_i : (cont_in_page ? 3'b010 : 3'b111);
 
     assign s_ack_o = pass_req ? m_ack_i : 1'b0;
     assign s_dat_o = m_dat_i;

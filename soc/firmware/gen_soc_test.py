@@ -276,7 +276,7 @@ def untile_sram_resident_layers(meta, standalone_layer=-1):
         if op != 0 and (m.get('store_mode', 0) & 2):
             continue
         eb = 2 if m.get('data_type', 0) else 1
-        if op == 1 and m.get('out_c', 0) > max_param_ch:
+        if op not in (0, 1) and m.get('out_c', 0) > max_param_ch:
             continue
         if op == 1:
             if (m['out_h'] == 1 and m['out_w'] == 1
@@ -460,7 +460,7 @@ def retile_for_double_buffer(meta, model_name):
             continue
         if m.get('wgt_per_oc_words', 0) != 0 or (m.get('store_mode', 0) & 2):
             continue
-        if m.get('out_c', 0) > (PARAM_KB * 1024) // 16:
+        if op not in (0, 1) and m.get('out_c', 0) > (PARAM_KB * 1024) // 16:
             continue
         eb = 2 if m.get('data_type', 0) else 1
         cur_ib, cur_ob = _resolve_split_bytes(m)
@@ -675,7 +675,7 @@ def retile_isolated_untiled_for_db(meta, model_name):
             continue
         if m.get('out_h', 1) * m.get('out_w', 1) <= 1:
             continue
-        if m.get('out_c', 0) > (PARAM_KB * 1024) // 16:
+        if op not in (0, 1) and m.get('out_c', 0) > (PARAM_KB * 1024) // 16:
             continue
         if (op == 1 and m['out_h'] == 1 and m['out_w'] == 1
                 and m['kernel_h'] == m['in_h'] and m['kernel_w'] == m['in_w']):

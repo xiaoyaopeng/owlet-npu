@@ -18,6 +18,7 @@ VEXRISCV    = $(shell python3 -c "import pythondata_cpu_vexriscv; import os; pri
 NPU_SRCS = $(NPU_RTL_DIR)/npu_ppu.v \
            $(NPU_RTL_DIR)/npu_ppu_bank.v \
            $(NPU_RTL_DIR)/npu_csr.v \
+           $(NPU_RTL_DIR)/npu_cmdq.v \
            $(NPU_RTL_DIR)/npu_sram.v \
            $(NPU_RTL_DIR)/npu_sram_wide.v \
            $(NPU_RTL_DIR)/npu_act_pool.v \
