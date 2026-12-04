@@ -80,16 +80,16 @@ Post-processing: INT64 bias accumulation, per-channel multiply-shift-round, zero
 
 ## Public Benchmark Verification (128-bit DDR4 Verilator SoC)
 
-All public benchmark models (`model_c`, `model_e`, `model_s` in both INT8 and INT16) pass layer-by-layer **100% bit-exact** verification between `csim` and full-system VexRiscv SoC Verilator simulation (`+define+SYNTHESIS`, 16-subbank physical SRAM, autonomous `CMDQ_START`, 4-outstanding 128-bit DDR4):
+All public benchmark models (**YOLO-Tiny**, **ResNet-18**, and **MobileNetV2** in both INT8 and INT16) pass layer-by-layer **100% bit-exact** verification between `csim` and full-system VexRiscv SoC Verilator simulation (`+define+SYNTHESIS`, 16-subbank physical SRAM, autonomous `CMDQ_START`, 4-outstanding 128-bit DDR4):
 
-| Coded Model | Layers | Precision | Total Wall Cycles (`CMDQ_START`, 128-bit DDR4) | Bit-Exact |
-|-------------|-------:|:---------:|-----------------------------------------------:|:---------:|
-| `model_c` | 17 | INT8 | `15,082,275` | PASS |
-| `model_c` | 17 | INT16 | `37,521,111` | PASS |
-| `model_e` | 31 | INT8 | `29,997,777` | PASS |
-| `model_e` | 31 | INT16 | `42,343,565` | PASS |
-| `model_s` | 64 | INT8 | `6,705,375` | PASS |
-| `model_s` | 64 | INT16 | `8,369,863` | PASS |
+| Model (Suite ID) | Input Shape | Layers | Precision | Wall Cycles (`CMDQ_START`, 128-bit DDR4) | Est. Latency @ 200 MHz | Bit-Exact |
+|------------------|-------------|-------:|:---------:|-----------------------------------------:|-----------------------:|:---------:|
+| **MobileNetV2** (`model_s`) | `3x224x224` | 64 | INT8 | `6,705,375` | `33.5 ms` (`29.8 FPS`) | PASS |
+| **MobileNetV2** (`model_s`) | `3x224x224` | 64 | INT16 | `8,369,863` | `41.8 ms` (`23.9 FPS`) | PASS |
+| **YOLO-Tiny** (`model_c`) | `3x416x416` | 17 | INT8 | `15,082,275` | `75.4 ms` (`13.3 FPS`) | PASS |
+| **YOLO-Tiny** (`model_c`) | `3x416x416` | 17 | INT16 | `37,521,111` | `187.6 ms` (`5.3 FPS`) | PASS |
+| **ResNet-18** (`model_e`) | `3x224x224` | 31 | INT8 | `29,997,777` | `150.0 ms` (`6.7 FPS`) | PASS |
+| **ResNet-18** (`model_e`) | `3x224x224` | 31 | INT16 | `42,343,565` | `211.7 ms` (`4.7 FPS`) | PASS |
 
 ---
 

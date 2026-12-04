@@ -80,16 +80,16 @@
 
 ## 公开基准整网实测（128-bit DDR4 Verilator SoC）
 
-全部公开基准模型（`model_c`、`model_e`、`model_s` 的 INT8 与 INT16）在 `csim` 与 VexRiscv SoC Verilator 整机仿真（开启 `+define+SYNTHESIS` 16-Subbank 物理 SRAM、`CMDQ_START` 零 CPU 自治执行、4-Outstanding 128-bit DDR4）之间达到逐层 **100% Bit-Exact 一致**：
+全部公开基准模型（**YOLO-Tiny**、**ResNet-18**、**MobileNetV2** 的 INT8 与 INT16）在 `csim` 与 VexRiscv SoC Verilator 整机仿真（开启 `+define+SYNTHESIS` 16-Subbank 物理 SRAM、`CMDQ_START` 零 CPU 自治执行、4-Outstanding 128-bit DDR4）之间达到逐层 **100% Bit-Exact 一致**：
 
-| 匿名基准模型 | 层数 | 精度 | 整网纯墙钟周期 (`CMDQ_START`, 128-bit DDR4) | Bit-Exact |
-|--------------|-----:|:----:|--------------------------------------------:|:---------:|
-| `model_c` | 17 | INT8 | `15,082,275` | PASS |
-| `model_c` | 17 | INT16 | `37,521,111` | PASS |
-| `model_e` | 31 | INT8 | `29,997,777` | PASS |
-| `model_e` | 31 | INT16 | `42,343,565` | PASS |
-| `model_s` | 64 | INT8 | `6,705,375` | PASS |
-| `model_s` | 64 | INT16 | `8,369,863` | PASS |
+| 模型（测试集代号） | 输入尺寸 | 层数 | 精度 | 整网纯墙钟周期 (`CMDQ_START`, 128-bit DDR4) | @ 200 MHz 估算耗时 | Bit-Exact |
+|--------------------|----------|-----:|:----:|--------------------------------------------:|-------------------:|:---------:|
+| **MobileNetV2** (`model_s`) | `3x224x224` | 64 | INT8 | `6,705,375` | `33.5 ms` (`29.8 FPS`) | PASS |
+| **MobileNetV2** (`model_s`) | `3x224x224` | 64 | INT16 | `8,369,863` | `41.8 ms` (`23.9 FPS`) | PASS |
+| **YOLO-Tiny** (`model_c`) | `3x416x416` | 17 | INT8 | `15,082,275` | `75.4 ms` (`13.3 FPS`) | PASS |
+| **YOLO-Tiny** (`model_c`) | `3x416x416` | 17 | INT16 | `37,521,111` | `187.6 ms` (`5.3 FPS`) | PASS |
+| **ResNet-18** (`model_e`) | `3x224x224` | 31 | INT8 | `29,997,777` | `150.0 ms` (`6.7 FPS`) | PASS |
+| **ResNet-18** (`model_e`) | `3x224x224` | 31 | INT16 | `42,343,565` | `211.7 ms` (`4.7 FPS`) | PASS |
 
 ---
 
