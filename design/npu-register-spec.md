@@ -73,7 +73,8 @@
 | `[0]` | `DONE_IRQ` | 层推理完成中断 |
 | `[1]` | `ERROR_IRQ` | 错误中断 |
 | `[2]` | `DMA_DONE_IRQ` | 单次 DMA 传输完成中断 |
-| `[31:3]` | — | 保留（`0`） |
+| `[3]` | `CMDQ_DONE_IRQ` | 硬件自治命令队列（`npu_cmdq`）完成或步进暂停中断 |
+| `[31:4]` | — | 保留（`0`） |
 
 ### `0x010 NPU_ERROR_CODE` — 硬件守卫错误码 `[RO]`
 
@@ -120,7 +121,7 @@
 
 | Bit | 名称 | 描述 |
 |-----|------|------|
-| `[3:0]` | `OP_TYPE` | `0`=CONV2D, `1`=DW_CONV, `2`=FC, `3`=POOLING, `4`=ELTWISE_ADD, `5`=RESIZE, `7`=CONCAT（`6` 已停用） |
+| `[3:0]` | `OP_TYPE` | `0`=CONV2D, `1`=DW_CONV, `2`=FC, `3`=POOLING, `4`=ELTWISE_ADD, `5`=RESIZE, `6`=DECONV, `7`=CONCAT, `8`=ELTWISE_MUL |
 | `[4]` | `DATA_TYPE` | `0` = INT8，`1` = INT16 |
 | `[5]` | `PINGPONG_SEL` | 激活双缓冲初始 bank 选择 |
 | `[15:8]` | `IN_ZP` | 有符号 8-bit 输入零点（用于边界 padding 填充） |
@@ -139,7 +140,7 @@
 | `0x05C` | `PADDING` | `[7:0]` `PAD_TOP`，`[15:8]` `PAD_BOTTOM`，`[23:16]` `PAD_LEFT`，`[31:24]` `PAD_RIGHT` |
 | `0x060` | `POOL_CFG` | `[1:0]` `0=Max / 1=Avg / 2=SumPool(折入PPU)`，`[7:4]` `POOL_H`，`[11:8]` `POOL_W`，`[15:12]` `STRIDE_H`，`[19:16]` `STRIDE_W`，`[20]` `GLOBAL_POOL` |
 | `0x064` | `RESIZE_CFG` | `[0]` `0=Nearest/1=Bilinear`，`[15:8]` `SCALE_H` (Q4.4)，`[23:16]` `SCALE_W` (Q4.4) |
-| `0x068` | — | 保留（历史 `DECONV_CFG` 已裁撤） |
+| `0x068` | `DECONV_CFG` | `[7:0]` `INSERT_H`，`[15:8]` `INSERT_W`（K-major 转置卷积输入像素间零插入步幅） |
 | `0x06C` | `CONCAT_CFG` | `[15:0]` `CONCAT_OFFSET`，`[31:16]` `CONCAT_TOTAL_C` |
 | `0x070` | `TILE_CFG` | `[15:0]` `TILE_H`（`0` = 不切块），`[31:16]` `TILE_W` |
 | `0x074` | `TILE_COUNT` | `[15:0]` `TILE_NUM_H`，`[31:16]` `TILE_NUM_W` |
@@ -171,7 +172,7 @@
 | `0x10C` | `DMA_PARAM_ADDR` | RW | 逐通道参数主存字节基址（与 `0x184` 双映射） |
 | `0x110` | `DMA_IN_STRIDE` | RW | `[15:0]` 输入行字节跨度 |
 | `0x114` | `DMA_OUT_STRIDE` | RW | `[15:0]` 输出行字节跨度 |
-| `0x118` | `DMA_CTRL` | RW | `[0]` `DB_EN`，`[3:1]` `FUSE_START/MID/END`，`[5:4]` `BURST_LEN`，`[11:8]` `IFM_BANKS`（Partition 0 Bank 数：`0`=默认 `2`），`[15:12]` `WGT_BANKS`（Partition 2 权重 Bank 数：`0`=默认 `5` 即 `80 KB`，`1..8`=`16..128 KB`） |
+| `0x118` | `DMA_CTRL` | RW | `[0]` `DB_EN`，`[3:1]` `FUSE_START/MID/END`，`[5:4]` `BURST_LEN`，`[11:8]` `IFM_BANKS`（Partition 0 Bank 数：`0`=默认 `2`），`[15:12]` `WGT_BANKS`（Partition 2 权重 Bank 数：`0`=默认 `5` 即 `80 KB`，`1..8`=`16..128 KB`），`[16]` `MUL_BCAST_C`（`ELTWISE_MUL` 时分支 B 为 `1x1xC` 通道广播向量） |
 | `0x11C` | `DMA_STATUS` | RO | `[2:0]` DMA 忙状态标志 |
 | `0x120` | `DMA_ADD_B_ADDR` | RW | Add 第二输入分支主存地址（与 `0x198` 双映射） |
 | `0x124` | `DMA_ADD_PARAM_ADDR` | RW | Add 双路缩放参数主存地址（与 `0x194` 双映射） |
@@ -183,7 +184,7 @@
 | `0x13C` | `TILE_IN_HW` | RW | `[31:16]` `TILE_IN_H`，`[15:0]` `TILE_IN_W` |
 | `0x140` | `DMA_STORE_MODE` | RW | `[0]` `PER_TILE_STORE_EN`（切块按 2D 行距写回主存大图） |
 | `0x144` | `DMA_ROW_CFG` | RW | `[31:16]` `ROW_COUNT`，`[15:0]` `ROW_LEN`（2D DMA 配置） |
-| `0x148` | `DMA_WGT_PER_OC` | RW | `[29:0]` 每组权重 32-bit 字数（`0` = 常驻不重载）；`[30]` 启用 `2 x 40 KB` 权重 Ping-Pong；`[31]` K-slice 流式模式 |
+| `0x148` | `DMA_WGT_PER_OC` | RW | `[29:0]` 每组权重 32-bit 字数（`0` = 常驻不重载）；`[30]` 启用权重半区 Ping-Pong（若 `[29:0] == 0` 且 `[30] == 1`，则仅启用常驻权重层的 `>768ch` 参数半区双缓冲预取）；`[31]` K-slice 流式模式 |
 | `0x14C` | `WGT_LAYOUT` | RW | `[0]` `1` = K-major 64-lane 打包布局（现行标准）；`0` = 旧版兼容 |
 | `0x150` | `NEXT_PARAM_ADDR` | RW | 下一层逐通道参数预取主存地址 |
 | `0x154` | `NEXT_PARAM_CFG` | RW | `[31]` 预取使能，`[15:0]` 预取 32-bit 字数 |
@@ -233,6 +234,9 @@ acc(44-bit) -> + bias_q[ch] -> * M[ch] + (1 << (S[ch]-1)) -> >>> S[ch] -> + zp[c
 | `0x1CC` | `PERF_MAC_IDLE` | 处于 MAC 状态但未发射有效乘加的空拍数 |
 | `0x1D0` | `PERF_WAIT_STORE` | 等待主存写回完成周期数 |
 | `0x1D4 - 0x1E0` | `SUPER_IN_XFER / ROW_W / COL_W` | `[RW]` Super-Block Slot 0 输入 Halo 四象限 2D DMA 传输字数与行/列字跨度 |
+| `0x1E4` | `CMDQ_ADDR` | `[RW]` 硬件自治命令队列（`npu_cmdq`）主存字节地址（步进或结束后硬件自动写回下一包地址） |
+| `0x1E8` | `CMDQ_CTRL` | `[RW/SC]` `[0]` `CMDQ_START`（SC，启动命令流自治执行），`[1]` `CMDQ_STEP_EN`（RW，在逻辑层边界暂停归还），`[2]` `CMDQ_STATE_RST`（SC，复位硬件跟踪的参数半区乒乓状态） |
+| `0x1EC` | `CMDQ_STATUS` | `[RO]` `[0]` `CMDQ_BUSY`，`[1]` `CMDQ_DONE`，`[2]` `CMDQ_ERROR`，`[31:16]` `CMDQ_STEPS_DONE`（已完成硬件启动步数） |
 
 ---
 

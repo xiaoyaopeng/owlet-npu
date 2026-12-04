@@ -8,21 +8,22 @@
 
 ## 1. 模块清单与层次结构
 
-`rtl/src/` 共包含 11 个 Verilog-2005 源文件，全芯片单时钟域、异步低有效复位，**零黑盒**通过 Yosys 综合：
+`rtl/src/` 共包含 12 个 Verilog-2005 源文件，全芯片单时钟域、异步低有效复位，**零黑盒**通过 Yosys 综合：
 
 | 模块文件 | 行数 | 职责 |
 |---|---|---|
-| `npu_top.v` | `~1,360` | 顶层封装；例化读写双通道 DMA、`10x16 KB` 统一弹性池、独立参数 SRAM 与可选 AXI4 桥，管理端口仲裁、双缓冲与跨层互换 |
+| `npu_top.v` | `~1,420` | 顶层封装；例化读写双通道 DMA、硬件自治命令队列（`npu_cmdq`）、`10x16 KB` 统一弹性池、独立参数 SRAM 与可选 AXI4 桥，管理端口仲裁、双缓冲与跨层互换 |
+| `npu_cmdq.v` | `~495` | 硬件自治命令队列引擎：从主存突发预取变长差分 CSR 命令流，1 拍/字直写 `npu_csr`，支持整网零 CPU 干预自治执行与 `CMDQ_STEP_EN` 逻辑层步进 |
 | `npu_act_pool.v` | `~340` | `10 x 16 KB` 统一三分区弹性共享池（`IFM / OFM / WGT`）；支持运行时按层重配三区容量与跨 Bank 边界单周期 512-bit 宽读写拼接 |
-| `npu_csr.v` | `~650` | Wishbone-B4 从接口寄存器堆、4 槽 Super-Block 描述符窗与性能计数器直方图 |
-| `npu_ctrl.v` | `~2,840` | 层级主控制器：DMA 读写解耦调度、空间 tile 循环、WGT/PARAM 乒乓预取与 E1-E9 硬件守卫 |
-| `npu_dma.v` | `~520` | 参数化 `32/64/128-bit` 突发主控 DMA，支持任意 4B 对齐首尾掩码、1D 连续与 2D strided 搬运 |
-| `npu_wb_to_axi4.v` | `~240` | 可选可综合 AXI4 `INCR` 突发桥（16-beat 读写突发、4KB 边界裁剪、写响应 `BVALID` 严格保序） |
-| `npu_compute.v` | `~4,600` | 核心计算微定序器：64-bank 缓冲、64-lane K-major 行引擎、64-lane DW 折叠复用与滑窗缓存、影子累加器后台排空、512b 宽向量 Pool / Add / Resize / Concat |
+| `npu_csr.v` | `~700` | Wishbone-B4 从接口寄存器堆、4 槽 Super-Block 描述符窗、CMDQ 控制寄存器与性能计数器直方图 |
+| `npu_ctrl.v` | `~3,060` | 层级主控制器：DMA 读写解耦调度、空间 tile 循环、WGT/PARAM（含常驻权重 `>768ch` 参数半区）乒乓预取与 E1-E9 硬件守卫 |
+| `npu_dma.v` | `~660` | 参数化 `32/64/128-bit` 4-Outstanding 前瞻突发主控 DMA，支持任意 4B 对齐首尾掩码、1D 连续与 2D strided 搬运 |
+| `npu_wb_to_axi4.v` | `~310` | 可选可综合 4-Outstanding AXI4 `INCR` 突发桥（16-beat 读写突发、4KB 边界裁剪、写响应 `BVALID` 严格保序） |
+| `npu_compute.v` | `~5,160` | 核心计算微定序器：64-bank 缓冲、64-lane K-major 行引擎（复用 `g_sh_mul17` 承载 Conv2D/FC/DWConv/Deconv）、影子累加器后台排空、512b 宽向量 Pool / Add / Mul / Resize / Concat |
 | `npu_ppu_bank.v` | `96` | 16-lane 后处理阵列封装（`PPU_LANES = 16`） |
 | `npu_ppu.v` | `317` | 单通道 4 级后处理流水线（INT64 bias 对齐累加、15-bit 乘数 + 6-bit 算术右移舍入、零点与钳位） |
-| `npu_sram_wide.v` | `~105` | 混合位宽双端口同步 SRAM（Port A `32/64/128-bit` 字掩码 DMA 写，Port B 512-bit 计算读写） |
-| `npu_sram.v` | `~70` | 参数化 Port A `32/64/128-bit` 字掩码写 + Port B 32-bit 读双端口同步 SRAM |
+| `npu_sram_wide.v` | `~185` | 混合位宽双端口同步 SRAM（`SYNTHESIS` 下自动展平为 16 个标准双端口 32-bit 物理 subbank 宏，Port A `32/64/128-bit` 字掩码 DMA 写，Port B 512-bit 计算读写） |
+| `npu_sram.v` | `~120` | 参数化 Port A `32/64/128-bit` 字掩码写 + Port B 32/512-bit 读双端口同步 SRAM |
 
 > 已退役模块：历史版本的 `npu_systolic.v`、`npu_pe.v`、`npu_dw_conv.v`、`npu_dw_bank.v` 均已彻底移除；稠密卷积、全连接与深度可分离卷积统一由 `npu_compute.v` 的 64-lane 行引擎承载。
 
@@ -30,8 +31,9 @@
 
 ```
 npu_top
-├── npu_csr                  (Wishbone Slave <- CPU)
-├── npu_dma x 2              (Read/Write Decoupled DMA -> DDR)
+├── npu_csr                  (Wishbone Slave <- CPU / CMDQ)
+├── npu_cmdq                 (硬件自治命令队列引擎 -> DDR Read)
+├── npu_dma x 2              (4-Outstanding Read/Write Decoupled DMA -> DDR)
 ├── npu_act_pool             (10 x 16KB = 160KB Unified IFM/OFM/WGT Pool)
 ├── npu_sram                 (PARAM 12KB)
 ├── npu_ctrl                 (层级 DMA 与 Tiling 调度器)
@@ -95,7 +97,7 @@ CPU 只配置 CSR 并写 `CTRL_START`，层内所有分块与重载均由硬件�
 | `E3` | 全局 DW 流式输出区越界 `DW_STREAM_OUT_BASE` |
 | `E4` | 输入激活单次加载字节数超出当前 `IFM` 分区容量（`DB_EN` 下超出半库容量） |
 | `E5` | 输出激活写入范围超出当前 `OFM` 分区容量（`DB_EN` 下超出半库容量） |
-| `E6` | `Conv2D / FC` 归约深度 `k_depth > 65535` 或不支持的保留算子（如已停用的 `op_type = 6`） |
+| `E6` | `Conv2D / FC / Deconv` 归约深度 `k_depth > 65535` 或不支持的保留算子编码（`op_type > 8`） |
 | `E7` | `AvgPool` 窗口面积为 0 |
 | `E8 / E9` | 初始权重或参数 DMA 长度超出当前 `WGT` 分区（`16..128 KB`）或 `PARAM`（`12 KB`）容量 |
 
@@ -110,23 +112,22 @@ CPU 只配置 CSR 并写 `CTRL_START`，层内所有分块与重载均由硬件�
    - `wrow_b`、`abuf_b`、`avec_b` 全部采用单写口 + 同步读结构，使 Yosys / Vivado / ASIC RAM 编译器能稳定推断为紧凑的分布式或块存储，避免生成数万个异步复位触发器。
 3. **16-Lane PPU（`npu_ppu_bank.v`）与影子累加器排空**：
    - 累加器与偏置均为有符号对齐（44-bit 有效累加），乘法后加 `1 << (S - 1)` 再做算术右移 `>>> S`（round-half-up），与 `csim/src/postproc.c` 及 `tools/model_packer.py` 逐比特完全一致。
-4. **全芯片零除法器（组合与串行除法器 100% 清零）与控制器零乘法器**：
-   - Tile 几何、尾块裁剪、2D DMA 光栅步长、Resize Q40 比例因子及 AvgPool 窗口倒数全部离线预计算并通过 CSR 下发（无 Padding `AvgPool` 直接折叠为 `SumPool + PPU`），`npu_ctrl` 乘法器清零（`0 $mul`），全芯片 `$div = 0`、`$mod = 0`、串行除法器 `0` 套，全芯片 `$mul` 收敛至 `132` 个核心数据通路乘法器。
+4. **全芯片零除法器（组合与串行除法器 100% 清零）与乘法器合入复用**：
+   - Tile 几何、尾块裁剪、2D DMA 光栅步长、Resize Q40 比例因子及 AvgPool 窗口倒数全部离线预计算并通过 CSR 下发（无 Padding `AvgPool` 直接折叠为 `SumPool + PPU`），`npu_ctrl` 乘法器清零（`0 $mul`），DW 卷积复用行引擎 `g_sh_mul17` 乘法器（再省 8 个 `$mul`），全芯片 `$div = 0`、`$mod = 0`、`$dlatch = 0`，全芯片 `$mul` 收敛至 `124` 个核心数据通路乘法器。
 
 ---
 
-## 5. Yosys 全芯片零黑盒综合实测（`npu_top`）
+## 5. Yosys 全芯片综合实测（`npu_top`）
 
-综合命令：`yosys -p "read_verilog -Irtl/include rtl/src/*.v; synth -top npu_top; stat"`（0 黑盒，含全部控制、计算、DMA、CSR 与四库 SRAM）：
+综合命令：`make -C rtl syn`（`ARRAY_SIZE=8, SPAD_KB=172, ACC_WIDTH=44, DMA_BUS_WIDTH=32, DMA_BUS_PROTO=0`，含 `npu_cmdq`、4-Outstanding DMA、16-lane PPU 与 16-Subbank 可综合 SRAM 封装）：
 
 | 指标 | 重构前基线 | 当前 RTL 实测 | 变化 |
 |---|---|---|---|
-| **`npu_top` 总单元数（Cells）** | `70,735` | **`44,626`** | **`-36.9%`** |
-| **异步复位触发器（`$adff`）** | `4,826` | **`994`** | **`-79.4%`** |
-| **硬件乘法器原语（`$mul`）** | `718` | **`526`** | **`-26.7%`** |
+| **`npu_top` 总单元数（Cells）** | `70,735` | **`47,315`** | **`-33.1%`** |
+| **硬件乘法器原语（`$mul`）** | `718` | **`124`** | **`-82.7%`** |
 | **组合除法 / 取模（`$div` / `$mod`）** | `18` | **`0` / `0`** | **100% 消除** |
-| **推断片上存储块（`$mem_v2`）** | — | 4 块主 SRAM（`172 KB`）+ 192 个单写口小 bank（`102,400` bits） | 零触发器膨胀 |
-| **Verilator SoC C++ 编译产物** | `14.3 MB` | **`6.40 MB`**（全量编译 `13.0s`） | **`-55.2%`** |
+| **锁存器（`$dlatch`）** | — | **`0`** | **零 Latch** |
+| **物理 SRAM 宏结构** | — | `10` 个 `npu_sram_wide`（`SYNTHESIS` 下各展平为 16 个标准双端口 32-bit subbank）+ `1` 个 `npu_sram`（`12 KB PARAM`） | 兼容标准双端口 SRAM 编译器 |
 
 ---
 
