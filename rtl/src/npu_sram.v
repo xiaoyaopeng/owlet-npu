@@ -115,37 +115,24 @@ module npu_sram #(
 
                 assign sb_b_oob_w[sb] = sb_b_oob;
 
-                reg [DATA_W-1:0] sub_mem [0:SUB_DEPTH-1];
-                reg [DATA_W-1:0] r_qa;
-                reg [DATA_W-1:0] r_qb;
-
-                // synopsys translate_off
-                integer si;
-                initial begin
-                    r_qa = {DATA_W{1'b0}};
-                    r_qb = {DATA_W{1'b0}};
-                    for (si = 0; si < SUB_DEPTH; si = si + 1)
-                        sub_mem[si] = {DATA_W{1'b0}};
-                end
-                // synopsys translate_on
-
-                always @(posedge clk) begin
-                    if (a_en) begin
-                        if (sb_a_we)
-                            sub_mem[sb_a_addr] <= sb_a_wd;
-                        if (!sb_a_oob)
-                            r_qa <= sub_mem[sb_a_addr];
-                    end
-                    if (b_en) begin
-                        if (sb_b_we)
-                            sub_mem[sb_b_addr] <= b_wdata;
-                        if (!sb_b_oob)
-                            r_qb <= sub_mem[sb_b_addr];
-                    end
-                end
-
-                assign sb_a_rdata[sb] = r_qa;
-                assign sb_b_rdata[sb] = r_qb;
+                npu_sram_dp_bank #(
+                    .DATA_W    (DATA_W),
+                    .DEPTH     (SUB_DEPTH),
+                    .ADDR_W    (SUB_ADDR_W),
+                    .BYTE_WE_B (0)
+                ) u_sub_bank (
+                    .clk     (clk),
+                    .a_en    (a_en && !sb_a_oob),
+                    .a_we    (sb_a_we),
+                    .a_addr  (sb_a_addr),
+                    .a_wdata (sb_a_wd),
+                    .a_rdata (sb_a_rdata[sb]),
+                    .b_en    (b_en && !sb_b_oob),
+                    .b_bwe   (sb_b_we),
+                    .b_addr  (sb_b_addr),
+                    .b_wdata (b_wdata),
+                    .b_rdata (sb_b_rdata[sb])
+                );
             end
 
             integer oi;

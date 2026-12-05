@@ -313,9 +313,8 @@ module npu_compute #(
     reg [4:0]  act_byte_sel;    // byte position within the 256-bit beat
 
     // Row-engine params are pixel-invariant and cached once per OC group:
-    // 64 per-channel entries (81 bits/ch: mult[14:0], shift[5:0], zp[15:0], bias[ACC_W-1:0]),
-    // partitioned into 4 sub-banks of 16 entries (indexed by ch[1:0]) and explicitly replicated
-    // into 1W+3R LUTRAM blocks (mapping 1:1 to Xilinx RAM32M without FF fallback).
+    // 64 per-channel entries (PC_W = 37 + ACC_W bits/ch: mult[14:0], shift[5:0],
+    // zp[15:0], bias[ACC_W-1:0]), backed by target-abstracted npu_param_cache.
     localparam PC_W = 37 + ACC_W;
     reg [8:0]              cache_issue, cache_cap;
     reg                    param_pend;           // next-OC param fill waits until PPU feed done
@@ -853,19 +852,18 @@ module npu_compute #(
     wire        pc_we_w         = rst_n && pc_rd_pipe[1];
     wire [3:0]  pc_wgrp_w       = pc_rd_idx[1];
 
-    // 4-channel/cycle (512-bit) per-channel parameter LUTRAM cache (4 sub-banks × 16 × PC_W).
+    // 4-channel/cycle (512-bit) per-channel parameter cache wrapper (npu_param_cache).
     // Shared 16-lane read port across bg_row_push_blk, S_RSZ_VEC_PPU, and S_DW_PPU_WAIT,
-    // plus dedicated 4:1 zp read port for halo_output_pad in row_cap (where row_pix_sh == 0).
-    wire [PC_W-1:0]       pc_wd_w [0:3];
+    // plus dedicated 16-lane zp read port for halo_output_pad in row_cap (where row_pix_sh == 0).
+    wire [4*PC_W-1:0]     pc_wd_flat_w;
     wire [6*PPU_N-1:0]    pc_ridx_flat_w;
-    wire [PC_W*PPU_N-1:0] pc_sb_rd_flat_w [0:3];
     wire [PC_W*PPU_N-1:0] pc_rd_flat_w;
     wire [16*PPU_N-1:0]   pc_zp_cap_flat_w;
 
-    genvar gp_sb, gp_r, gp_bl;
+    genvar gp_sb, gp_bl;
     generate
         for (gp_sb = 0; gp_sb < 4; gp_sb = gp_sb + 1) begin : g_pc_wd
-            assign pc_wd_w[gp_sb] = {
+            assign pc_wd_flat_w[PC_W*gp_sb +: PC_W] = {
                 param_rd_data[128*gp_sb + 64 +: (ACC_W-16)],
                 param_rd_data[128*gp_sb + 48 +: 16],
                 param_rd_data[128*gp_sb + 32 +: 16],
@@ -884,57 +882,23 @@ module npu_compute #(
                                                 : (state == S_RSZ_VEC_PPU) ? {vec_ppu_sub[1:0], gp_bl[3:0]}
                                                                            : {2'd0, gp_bl[3:0]};
         end
-
-        for (gp_sb = 0; gp_sb < 4; gp_sb = gp_sb + 1) begin : g_pc_sb
-            // 5 replicated 1W+3R LUTRAM blocks serving read lanes 0..14
-            for (gp_r = 0; gp_r < 5; gp_r = gp_r + 1) begin : g_rep3
-                reg [PC_W-1:0] mem [0:15];
-                always @(posedge clk) begin
-                    if (pc_we_w)
-                        mem[pc_wgrp_w] <= pc_wd_w[gp_sb];
-                end
-                wire [5:0] i0 = pc_ridx_flat_w[6*(3*gp_r+0) +: 6];
-                wire [5:0] i1 = pc_ridx_flat_w[6*(3*gp_r+1) +: 6];
-                wire [5:0] i2 = pc_ridx_flat_w[6*(3*gp_r+2) +: 6];
-                assign pc_sb_rd_flat_w[gp_sb][PC_W*(3*gp_r+0) +: PC_W] = mem[i0[5:2]];
-                assign pc_sb_rd_flat_w[gp_sb][PC_W*(3*gp_r+1) +: PC_W] = mem[i1[5:2]];
-                assign pc_sb_rd_flat_w[gp_sb][PC_W*(3*gp_r+2) +: PC_W] = mem[i2[5:2]];
-            end
-            // 6th 1W+3R block: read lane 15 + 2 of the 4 halo_output_pad zp ports
-            begin : g_rep5
-                reg [PC_W-1:0] mem [0:15];
-                always @(posedge clk) begin
-                    if (pc_we_w)
-                        mem[pc_wgrp_w] <= pc_wd_w[gp_sb];
-                end
-                wire [5:0]      i15 = pc_ridx_flat_w[6*15 +: 6];
-                wire [PC_W-1:0] z0  = mem[{row_cap_sub[1:0], 2'd0}];
-                wire [PC_W-1:0] z1  = mem[{row_cap_sub[1:0], 2'd1}];
-                assign pc_sb_rd_flat_w[gp_sb][PC_W*15 +: PC_W] = mem[i15[5:2]];
-                assign pc_zp_cap_flat_w[16*(gp_sb + 0) +: 16]  = z0[36:21];
-                assign pc_zp_cap_flat_w[16*(gp_sb + 4) +: 16]  = z1[36:21];
-            end
-            // Small 16×16 1W+2R block for remaining 2 halo_output_pad zp ports
-            begin : g_zp_extra
-                reg [15:0] zmem [0:15];
-                always @(posedge clk) begin
-                    if (pc_we_w)
-                        zmem[pc_wgrp_w] <= pc_wd_w[gp_sb][36:21];
-                end
-                assign pc_zp_cap_flat_w[16*(gp_sb + 8)  +: 16] = zmem[{row_cap_sub[1:0], 2'd2}];
-                assign pc_zp_cap_flat_w[16*(gp_sb + 12) +: 16] = zmem[{row_cap_sub[1:0], 2'd3}];
-            end
-        end
-
-        for (gp_bl = 0; gp_bl < PPU_N; gp_bl = gp_bl + 1) begin : g_pc_mux
-            wire [1:0] bsel = pc_ridx_flat_w[6*gp_bl +: 2];
-            assign pc_rd_flat_w[PC_W*gp_bl +: PC_W] =
-                (bsel == 2'd0) ? pc_sb_rd_flat_w[0][PC_W*gp_bl +: PC_W] :
-                (bsel == 2'd1) ? pc_sb_rd_flat_w[1][PC_W*gp_bl +: PC_W] :
-                (bsel == 2'd2) ? pc_sb_rd_flat_w[2][PC_W*gp_bl +: PC_W] :
-                                 pc_sb_rd_flat_w[3][PC_W*gp_bl +: PC_W];
-        end
     endgenerate
+
+    npu_param_cache #(
+        .PC_W   (PC_W),
+        .PPU_N  (PPU_N),
+        .ZP_LSB (21),
+        .ZP_W   (16)
+    ) u_param_cache (
+        .clk         (clk),
+        .we          (pc_we_w),
+        .wgrp        (pc_wgrp_w),
+        .wdata_flat  (pc_wd_flat_w),
+        .ridx_flat   (pc_ridx_flat_w),
+        .zp_cap_sub  (row_cap_sub[1:0]),
+        .rdata_flat  (pc_rd_flat_w),
+        .zp_cap_flat (pc_zp_cap_flat_w)
+    );
 
     // ─── Banked Row Memories (64 independent single-write-port banks) ───
     wire        wrow_we_any_w = rst_n && wst_f_vld[1];

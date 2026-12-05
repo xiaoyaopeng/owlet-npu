@@ -28,6 +28,8 @@ export SPAD_KB
 export DMA_BUS_WIDTH
 export DMA_BUS_PROTO
 ACC_WIDTH  ?= 44     # 40: narrow-channel; 44: default (k_depth up to 4608+); 48: future-proof
+TARGET     ?=        # Optional: TARGET_FPGA_XILINX | TARGET_FPGA_ALTERA | TARGET_ASIC
+TARGET_FLAG    = $(if $(TARGET),-D$(TARGET),)
 DMA_PROTO_FLAG = $(if $(filter 1 axi4,$(DMA_BUS_PROTO)),-DDMA_AXI4 -DDMA_BUS_PROTO=1,-DDMA_BUS_PROTO=0)
 
 # ─── Paths ───
@@ -59,29 +61,42 @@ VERILOG_SOURCES = $(RTL_DIR)/npu_ppu.v \
                   $(RTL_DIR)/npu_ppu_bank.v \
                   $(RTL_DIR)/npu_csr.v \
                   $(RTL_DIR)/npu_cmdq.v \
+                  $(RTL_DIR)/npu_sram_dp_bank.v \
                   $(RTL_DIR)/npu_sram.v \
                   $(RTL_DIR)/npu_sram_wide.v \
                   $(RTL_DIR)/npu_act_pool.v \
                   $(RTL_DIR)/npu_dma.v \
                   $(RTL_DIR)/npu_wb_to_axi4.v \
                   $(RTL_DIR)/npu_ctrl.v \
+                  $(RTL_DIR)/npu_param_cache.v \
                   $(RTL_DIR)/npu_compute.v \
                   $(RTL_DIR)/npu_top.v
 else ifeq ($(DUT),npu_act_pool)
-VERILOG_SOURCES = $(RTL_DIR)/npu_sram_wide.v \
+VERILOG_SOURCES = $(RTL_DIR)/npu_sram_dp_bank.v \
+                  $(RTL_DIR)/npu_sram_wide.v \
                   $(RTL_DIR)/npu_act_pool.v
+else ifeq ($(DUT),npu_sram_wide)
+VERILOG_SOURCES = $(RTL_DIR)/npu_sram_dp_bank.v \
+                  $(RTL_DIR)/npu_sram_wide.v
+else ifeq ($(DUT),npu_sram)
+VERILOG_SOURCES = $(RTL_DIR)/npu_sram_dp_bank.v \
+                  $(RTL_DIR)/npu_sram.v
 else ifeq ($(DUT),npu_compute_tb)
 VERILOG_SOURCES = $(RTL_DIR)/npu_ppu.v \
                   $(RTL_DIR)/npu_ppu_bank.v \
+                  $(RTL_DIR)/npu_sram_dp_bank.v \
                   $(RTL_DIR)/npu_sram.v \
                   $(RTL_DIR)/npu_sram_wide.v \
+                  $(RTL_DIR)/npu_param_cache.v \
                   $(RTL_DIR)/npu_compute.v \
                   $(shell pwd)/npu_compute_tb.v
 else ifeq ($(DUT),npu_compute)
 VERILOG_SOURCES = $(RTL_DIR)/npu_ppu.v \
                   $(RTL_DIR)/npu_ppu_bank.v \
+                  $(RTL_DIR)/npu_sram_dp_bank.v \
                   $(RTL_DIR)/npu_sram.v \
                   $(RTL_DIR)/npu_sram_wide.v \
+                  $(RTL_DIR)/npu_param_cache.v \
                   $(RTL_DIR)/npu_compute.v
 else
 VERILOG_SOURCES = $(RTL_DIR)/$(DUT).v
@@ -90,7 +105,7 @@ endif
 # ─── Compile flags ───
 ifeq ($(SIM),verilator)
 COMPILE_ARGS = +incdir+$(INC_DIR) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
-               -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG) \
+               -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG) $(TARGET_FLAG) \
                -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-WIDTHCONCAT
 ifdef DEBUG
 COMPILE_ARGS += +define+DBG_ROW
@@ -103,7 +118,7 @@ COMPILE_ARGS += +define+SYNTHESIS
 endif
 else
 COMPILE_ARGS = -g2012 -I$(INC_DIR) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
-               -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG)
+               -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG) $(TARGET_FLAG)
 ifdef DBG_ROW
 COMPILE_ARGS += -DDBG_ROW
 endif

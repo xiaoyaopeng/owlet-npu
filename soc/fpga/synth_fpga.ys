@@ -15,7 +15,8 @@
 #   yosys -DARRAY_SIZE=8 -DSPAD_KB=172 -DACC_WIDTH=44 \
 #         -DDMA_BUS_WIDTH=32 -DDMA_BUS_PROTO=0 -s synth_fpga.ys
 
-read_verilog -sv -DSYNTHESIS -I../../rtl/include \
+read_verilog -sv -DSYNTHESIS -DTARGET_FPGA_XILINX -I../../rtl/include \
+    ../../rtl/src/npu_sram_dp_bank.v \
     ../../rtl/src/npu_sram.v \
     ../../rtl/src/npu_sram_wide.v \
     ../../rtl/src/npu_ppu.v \
@@ -26,6 +27,7 @@ read_verilog -sv -DSYNTHESIS -I../../rtl/include \
     ../../rtl/src/npu_dma.v \
     ../../rtl/src/npu_wb_to_axi4.v \
     ../../rtl/src/npu_ctrl.v \
+    ../../rtl/src/npu_param_cache.v \
     ../../rtl/src/npu_compute.v \
     ../../rtl/src/npu_top.v
 

@@ -19,12 +19,14 @@ NPU_SRCS = $(NPU_RTL_DIR)/npu_ppu.v \
            $(NPU_RTL_DIR)/npu_ppu_bank.v \
            $(NPU_RTL_DIR)/npu_csr.v \
            $(NPU_RTL_DIR)/npu_cmdq.v \
+           $(NPU_RTL_DIR)/npu_sram_dp_bank.v \
            $(NPU_RTL_DIR)/npu_sram.v \
            $(NPU_RTL_DIR)/npu_sram_wide.v \
            $(NPU_RTL_DIR)/npu_act_pool.v \
            $(NPU_RTL_DIR)/npu_dma.v \
            $(NPU_RTL_DIR)/npu_wb_to_axi4.v \
            $(NPU_RTL_DIR)/npu_ctrl.v \
+           $(NPU_RTL_DIR)/npu_param_cache.v \
            $(NPU_RTL_DIR)/npu_compute.v \
            $(NPU_RTL_DIR)/npu_top.v \
            wb_ddr_timing_bridge.v

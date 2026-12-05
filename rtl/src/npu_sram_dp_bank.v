@@ -1,0 +1,105 @@
+// Open-NPU RTL — Standard Dual-Port Synchronous SRAM Leaf Bank
+// SPDX-License-Identifier: Apache-2.0
+//
+// Single physical 2-port synchronous SRAM sub-bank used by npu_sram_wide and
+// npu_sram under `ifdef SYNTHESIS (16 sub-banks form one 512-bit wide SRAM).
+//
+// Port contract matches standard FPGA BRAM and foundry DP-SRAM compiler macros:
+// each port has a single active-high enable (a_en / b_en) gating both read and
+// write (read-first semantics on same-port write).
+//
+// Target platform selection (via `npu_defines.vh` / -D flags):
+//   TARGET_FPGA_XILINX : Xilinx Block RAM inference hint (`ram_style = "block"`)
+//   TARGET_FPGA_ALTERA : Altera/Intel Block RAM hint (`ramstyle = "no_rw_check"`,
+//                        maps natively to M9K/M10K/M20K per device family)
+//   TARGET_ASIC        : Vendor-neutral behavioral model with single-point
+//                        foundry dual-port SRAM compiler macro replacement hook
+
+`include "npu_defines.vh"
+
+module npu_sram_dp_bank #(
+    parameter DATA_W    = 32,
+    parameter DEPTH     = 256,
+    parameter ADDR_W    = $clog2(DEPTH),
+    parameter BYTE_WE_B = 1,
+    parameter BWE_W     = (BYTE_WE_B != 0) ? (DATA_W / 8) : 1
+)(
+    input  wire              clk,
+
+    // Port A: synchronous word write + synchronous read (gated by a_en)
+    input  wire              a_en,
+    input  wire              a_we,
+    input  wire [ADDR_W-1:0] a_addr,
+    input  wire [DATA_W-1:0] a_wdata,
+    output wire [DATA_W-1:0] a_rdata,
+
+    // Port B: synchronous byte-masked (or word) write + synchronous read (gated by b_en)
+    input  wire              b_en,
+    input  wire [BWE_W-1:0]  b_bwe,
+    input  wire [ADDR_W-1:0] b_addr,
+    input  wire [DATA_W-1:0] b_wdata,
+    output wire [DATA_W-1:0] b_rdata
+);
+
+`ifdef TARGET_FPGA_XILINX
+    (* ram_style = "block" *)
+    reg [DATA_W-1:0] sub_mem [0:DEPTH-1];
+`elsif TARGET_FPGA_ALTERA
+    (* ramstyle = "no_rw_check" *)
+    reg [DATA_W-1:0] sub_mem [0:DEPTH-1];
+`else
+    // TARGET_ASIC / generic: replace this array with a foundry dual-port SRAM
+    // compiler macro matching (DEPTH x DATA_W, BYTE_WE_B) for tape-out.
+    reg [DATA_W-1:0] sub_mem [0:DEPTH-1];
+`endif
+
+    reg [DATA_W-1:0] r_qa;
+    reg [DATA_W-1:0] r_qb;
+
+    // synopsys translate_off
+    integer si;
+    initial begin
+        r_qa = {DATA_W{1'b0}};
+        r_qb = {DATA_W{1'b0}};
+        for (si = 0; si < DEPTH; si = si + 1)
+            sub_mem[si] = {DATA_W{1'b0}};
+    end
+    // synopsys translate_on
+
+    generate
+        if (BYTE_WE_B != 0) begin : g_byte_we_b
+            integer bi;
+            always @(posedge clk) begin
+                if (a_en) begin
+                    if (a_we)
+                        sub_mem[a_addr] <= a_wdata;
+                    r_qa <= sub_mem[a_addr];
+                end
+                if (b_en) begin
+                    for (bi = 0; bi < BWE_W; bi = bi + 1) begin
+                        if (b_bwe[bi])
+                            sub_mem[b_addr][8*bi +: 8] <= b_wdata[8*bi +: 8];
+                    end
+                    r_qb <= sub_mem[b_addr];
+                end
+            end
+        end else begin : g_word_we_b
+            always @(posedge clk) begin
+                if (a_en) begin
+                    if (a_we)
+                        sub_mem[a_addr] <= a_wdata;
+                    r_qa <= sub_mem[a_addr];
+                end
+                if (b_en) begin
+                    if (b_bwe[0])
+                        sub_mem[b_addr] <= b_wdata;
+                    r_qb <= sub_mem[b_addr];
+                end
+            end
+        end
+    endgenerate
+
+    assign a_rdata = r_qa;
+    assign b_rdata = r_qb;
+
+endmodule

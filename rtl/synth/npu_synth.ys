@@ -5,6 +5,7 @@
 # foundry memory macros; internal compute row buffers infer $mem_v2.
 
 read_verilog -sv -DSYNTHESIS -I../include \
+    ../src/npu_sram_dp_bank.v \
     ../src/npu_sram.v \
     ../src/npu_sram_wide.v
 
@@ -20,6 +21,7 @@ read_verilog -defer -sv -DSYNTHESIS -I../include \
     ../src/npu_dma.v \
     ../src/npu_wb_to_axi4.v \
     ../src/npu_ctrl.v \
+    ../src/npu_param_cache.v \
     ../src/npu_compute.v \
     ../src/npu_top.v
 

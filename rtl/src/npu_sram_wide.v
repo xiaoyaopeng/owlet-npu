@@ -137,39 +137,24 @@ module npu_sram_wide #(
 
                 assign sb_b_oob_w[sb] = sb_b_oob;
 
-                reg [31:0] sub_mem [0:SUB_DEPTH-1];
-                reg [31:0] r_qa;
-                reg [31:0] r_qb;
-
-                // synopsys translate_off
-                integer si;
-                initial begin
-                    r_qa = 32'd0;
-                    r_qb = 32'd0;
-                    for (si = 0; si < SUB_DEPTH; si = si + 1)
-                        sub_mem[si] = 32'd0;
-                end
-                // synopsys translate_on
-
-                always @(posedge clk) begin
-                    if (a_en) begin
-                        if (sb_a_we)
-                            sub_mem[sb_a_addr] <= sb_a_wd;
-                        if (!sb_a_oob)
-                            r_qa <= sub_mem[sb_a_addr];
-                    end
-                    if (b_en) begin
-                        if (sb_b_bwe[0]) sub_mem[sb_b_addr][ 7: 0] <= sb_b_wd[ 7: 0];
-                        if (sb_b_bwe[1]) sub_mem[sb_b_addr][15: 8] <= sb_b_wd[15: 8];
-                        if (sb_b_bwe[2]) sub_mem[sb_b_addr][23:16] <= sb_b_wd[23:16];
-                        if (sb_b_bwe[3]) sub_mem[sb_b_addr][31:24] <= sb_b_wd[31:24];
-                        if (!sb_b_oob)
-                            r_qb <= sub_mem[sb_b_addr];
-                    end
-                end
-
-                assign sb_a_rdata[sb] = r_qa;
-                assign sb_b_rdata[sb] = r_qb;
+                npu_sram_dp_bank #(
+                    .DATA_W    (32),
+                    .DEPTH     (SUB_DEPTH),
+                    .ADDR_W    (SUB_ADDR_W),
+                    .BYTE_WE_B (1)
+                ) u_sub_bank (
+                    .clk     (clk),
+                    .a_en    (a_en && !sb_a_oob),
+                    .a_we    (sb_a_we),
+                    .a_addr  (sb_a_addr),
+                    .a_wdata (sb_a_wd),
+                    .a_rdata (sb_a_rdata[sb]),
+                    .b_en    (b_en && !sb_b_oob),
+                    .b_bwe   (sb_b_bwe),
+                    .b_addr  (sb_b_addr),
+                    .b_wdata (sb_b_wd),
+                    .b_rdata (sb_b_rdata[sb])
+                );
             end
 
             if (EXTERNAL_ROT) begin : g_rd_ext_rot

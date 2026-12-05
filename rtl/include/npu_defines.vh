@@ -6,6 +6,20 @@
 `ifndef NPU_DEFINES_VH
 `define NPU_DEFINES_VH
 
+// ─── Target synthesis platform selection ───
+// Select at most one via -D flags:
+//   -DTARGET_FPGA_XILINX : Xilinx FPGA (1W+3R RAM32M LUTRAM + Block RAM)
+//   -DTARGET_FPGA_ALTERA : Altera/Intel FPGA (1W+1R MLAB + Block RAM)
+//   -DTARGET_ASIC        : ASIC / generic RTL (single-copy RF + foundry DP-SRAM hook)
+// Defaults to TARGET_ASIC (vendor-neutral single-copy storage) when unspecified.
+`ifndef TARGET_FPGA_XILINX
+`ifndef TARGET_FPGA_ALTERA
+`ifndef TARGET_ASIC
+`define TARGET_ASIC
+`endif
+`endif
+`endif
+
 // ─── Compute-lane configuration ───
 // ARRAY_SIZE is retained as a build-option compatibility alias. It now sets
 // only the depthwise bank width; dense operators always use MAC_LANES.

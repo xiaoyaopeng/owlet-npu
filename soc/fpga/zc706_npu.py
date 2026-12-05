@@ -79,6 +79,10 @@ class ZC706NPUSoC(SoCCore):
         self.submodules.crg = CRG(platform, sys_clk_freq)
 
         # Owlet NPU Peripheral (direct synthesizable Wishbone master, no sim DDR bridge)
+        if hasattr(platform.toolchain, "pre_synthesis_commands"):
+            platform.toolchain.pre_synthesis_commands.append(
+                "set_property verilog_define {TARGET_FPGA_XILINX=1} [current_fileset]"
+            )
         self.submodules.npu = npu = NPUCore(
             platform,
             dma_bus_width=dma_bus_width,
