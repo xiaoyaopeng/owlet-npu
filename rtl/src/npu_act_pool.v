@@ -89,6 +89,48 @@ module npu_act_pool #(
     localparam PORT_A_WORDS = PORT_A_W / 32;
     localparam BEAT_WORDS   = BEAT_W / 32;        // 16 for 512-bit Port B
     localparam BEAT_BYTES   = BEAT_W / 8;         // 64
+`ifdef SYNTHESIS
+    localparam USE_EXT_ROT  = (BEAT_WORDS == 16) && ((BANK_DEPTH % 16) == 0) && (BANK_DEPTH >= 32);
+`else
+    localparam USE_EXT_ROT  = 0;
+`endif
+
+    // 4-stage barrel rotators (16-word 512-bit data / 16-nibble 64-bit byte mask)
+    function [511:0] rotl512_w;
+        input [511:0] din;
+        input [3:0]   sh;
+        reg   [511:0] s0, s1, s2;
+        begin
+            s0        = sh[0] ? {din[479:0], din[511:480]} : din;
+            s1        = sh[1] ? { s0[447:0],  s0[511:448]} : s0;
+            s2        = sh[2] ? { s1[383:0],  s1[511:384]} : s1;
+            rotl512_w = sh[3] ? { s2[255:0],  s2[511:256]} : s2;
+        end
+    endfunction
+
+    function [63:0] rotl64_n;
+        input [63:0] din;
+        input [3:0]  sh;
+        reg   [63:0] s0, s1, s2;
+        begin
+            s0       = sh[0] ? {din[59:0], din[63:60]} : din;
+            s1       = sh[1] ? { s0[55:0],  s0[63:56]} : s0;
+            s2       = sh[2] ? { s1[47:0],  s1[63:48]} : s1;
+            rotl64_n = sh[3] ? { s2[31:0],  s2[63:32]} : s2;
+        end
+    endfunction
+
+    function [511:0] rotr512_w;
+        input [511:0] din;
+        input [3:0]   sh;
+        reg   [511:0] s0, s1, s2;
+        begin
+            s0        = sh[0] ? {din[31:0],  din[511:32]}  : din;
+            s1        = sh[1] ? { s0[63:0],   s0[511:64]}  : s0;
+            s2        = sh[2] ? { s1[127:0],  s1[511:128]} : s1;
+            rotr512_w = sh[3] ? { s2[255:0],  s2[511:256]} : s2;
+        end
+    endfunction
 
     wire [3:0] p2_banks = wgt_banks;
     wire [3:0] p2_base  = NUM_BANKS[3:0] - p2_banks;
@@ -157,19 +199,10 @@ module npu_act_pool #(
     wire                  p0_b_nxt_ok   = ((p0_b_lbank + 4'd1) < p0_banks);
     wire [3:0]            p0_b_phys     = p0_b_lbank;
     wire [3:0]            p0_b_phys_nxt = p0_b_lbank + 4'd1;
-    wire [BANK_OFF_W:0]   p0_b_rem      = BANK_DEPTH[BANK_OFF_W:0] - {1'b0, p0_b_off};
     wire                  p0_b_wide_op  = (!p0_b_we) || (p0_b_wmask != {BEAT_BYTES{1'b0}});
     wire                  p0_b_straddle = p0_b_en && p0_b_wide_op && p0_b_valid && p0_b_nxt_ok
                                        && ({1'b0, p0_b_off} + BEAT_WORDS[BANK_OFF_W:0]
                                            > BANK_DEPTH[BANK_OFF_W:0]);
-    wire [3:0]            p0_b_head_n   = p0_b_rem[3:0]; // 1..15 when straddling
-    wire [5:0]            p0_b_head_by  = {p0_b_head_n, 2'd0};
-    wire [8:0]            p0_b_head_bi  = {p0_b_head_n, 5'd0};
-    wire [BEAT_BYTES-1:0] p0_b_wm_head  = p0_b_straddle
-                                        ? (p0_b_wmask & ((64'h1 << p0_b_head_by) - 64'd1))
-                                        : p0_b_wmask;
-    wire [BEAT_BYTES-1:0] p0_b_wm_tail  = p0_b_wmask >> p0_b_head_by;
-    wire [BEAT_W-1:0]     p0_b_wd_tail  = p0_b_wdata_wide >> p0_b_head_bi;
 
     // ─── Partition 1 Port B address decode & straddle ───
     wire [BANK_OFF_W-1:0] p1_b_off      = p1_b_addr[BANK_OFF_W-1:0];
@@ -178,19 +211,10 @@ module npu_act_pool #(
     wire                  p1_b_nxt_ok   = ((p1_b_lbank + 4'd1) < p1_banks);
     wire [3:0]            p1_b_phys     = p0_banks + p1_b_lbank;
     wire [3:0]            p1_b_phys_nxt = p0_banks + p1_b_lbank + 4'd1;
-    wire [BANK_OFF_W:0]   p1_b_rem      = BANK_DEPTH[BANK_OFF_W:0] - {1'b0, p1_b_off};
     wire                  p1_b_wide_op  = (!p1_b_we) || (p1_b_wmask != {BEAT_BYTES{1'b0}});
     wire                  p1_b_straddle = p1_b_en && p1_b_wide_op && p1_b_valid && p1_b_nxt_ok
                                        && ({1'b0, p1_b_off} + BEAT_WORDS[BANK_OFF_W:0]
                                            > BANK_DEPTH[BANK_OFF_W:0]);
-    wire [3:0]            p1_b_head_n   = p1_b_rem[3:0];
-    wire [5:0]            p1_b_head_by  = {p1_b_head_n, 2'd0};
-    wire [8:0]            p1_b_head_bi  = {p1_b_head_n, 5'd0};
-    wire [BEAT_BYTES-1:0] p1_b_wm_head  = p1_b_straddle
-                                        ? (p1_b_wmask & ((64'h1 << p1_b_head_by) - 64'd1))
-                                        : p1_b_wmask;
-    wire [BEAT_BYTES-1:0] p1_b_wm_tail  = p1_b_wmask >> p1_b_head_by;
-    wire [BEAT_W-1:0]     p1_b_wd_tail  = p1_b_wdata_wide >> p1_b_head_bi;
 
     // ─── Partition 2 (Weight) Port B read-only decode & straddle ───
     wire [BANK_OFF_W-1:0] p2_b_off      = p2_b_addr[BANK_OFF_W-1:0];
@@ -199,11 +223,82 @@ module npu_act_pool #(
     wire                  p2_b_nxt_ok   = ((p2_b_lbank + 4'd1) < p2_banks);
     wire [3:0]            p2_b_phys     = p2_base + p2_b_lbank;
     wire [3:0]            p2_b_phys_nxt = p2_base + p2_b_lbank + 4'd1;
-    wire [BANK_OFF_W:0]   p2_b_rem      = BANK_DEPTH[BANK_OFF_W:0] - {1'b0, p2_b_off};
     wire                  p2_b_straddle = p2_b_en && p2_b_valid && p2_b_nxt_ok
                                        && ({1'b0, p2_b_off} + BEAT_WORDS[BANK_OFF_W:0]
                                            > BANK_DEPTH[BANK_OFF_W:0]);
-    wire [3:0]            p2_b_head_n   = p2_b_rem[3:0];
+
+    // Port B pre-prepared write data & masks (hoisted rotation in SYNTHESIS mode)
+    wire [BEAT_BYTES-1:0] p0_b_wm_pri, p0_b_wm_sec;
+    wire [BEAT_W-1:0]     p0_b_wd_pri, p0_b_wd_sec;
+    wire [BEAT_BYTES-1:0] p1_b_wm_pri, p1_b_wm_sec;
+    wire [BEAT_W-1:0]     p1_b_wd_pri, p1_b_wd_sec;
+    wire [3:0]            p0_b_meta, p1_b_meta, p2_b_meta;
+
+    generate
+        if (USE_EXT_ROT) begin : gen_ext_rot_prep
+            wire [3:0] p0_b_rot = p0_b_off[3:0];
+            wire [3:0] p1_b_rot = p1_b_off[3:0];
+            wire [3:0] p2_b_rot = p2_b_off[3:0];
+
+            wire [511:0] p0_wd_rot = rotl512_w(p0_b_wdata_wide, p0_b_rot);
+            wire [63:0]  p0_wm_rot = rotl64_n(p0_b_wmask,       p0_b_rot);
+            wire [511:0] p1_wd_rot = rotl512_w(p1_b_wdata_wide, p1_b_rot);
+            wire [63:0]  p1_wm_rot = rotl64_n(p1_b_wmask,       p1_b_rot);
+
+            // Because BANK_DEPTH is a multiple of 16, straddling head (bank k) and
+            // tail (bank k+1) share the EXACT same sub-bank alignment (off[3:0]+w)%16.
+            // Bank k's internal sb_b_oob automatically suppresses sub-banks < rot;
+            // bank k+1 only enables sub-banks < rot.
+            assign p0_b_wd_pri = p0_wd_rot;
+            assign p0_b_wd_sec = p0_wd_rot;
+            assign p0_b_wm_pri = p0_wm_rot;
+            assign p1_b_wd_pri = p1_wd_rot;
+            assign p1_b_wd_sec = p1_wd_rot;
+            assign p1_b_wm_pri = p1_wm_rot;
+
+            genvar sb_m;
+            for (sb_m = 0; sb_m < 16; sb_m = sb_m + 1) begin : g_sec_mask
+                if (sb_m == 15) begin : g_sm15
+                    assign p0_b_wm_sec[4*sb_m +: 4] = 4'd0;
+                    assign p1_b_wm_sec[4*sb_m +: 4] = 4'd0;
+                end else begin : g_smn
+                    assign p0_b_wm_sec[4*sb_m +: 4] = (sb_m[3:0] < p0_b_rot) ? p0_wm_rot[4*sb_m +: 4] : 4'd0;
+                    assign p1_b_wm_sec[4*sb_m +: 4] = (sb_m[3:0] < p1_b_rot) ? p1_wm_rot[4*sb_m +: 4] : 4'd0;
+                end
+            end
+
+            assign p0_b_meta = p0_b_rot;
+            assign p1_b_meta = p1_b_rot;
+            assign p2_b_meta = p2_b_rot;
+        end else begin : gen_behav_prep
+            wire [BANK_OFF_W:0]   p0_b_rem     = BANK_DEPTH[BANK_OFF_W:0] - {1'b0, p0_b_off};
+            wire [3:0]            p0_b_head_n  = p0_b_rem[3:0];
+            wire [5:0]            p0_b_head_by = {p0_b_head_n, 2'd0};
+            wire [8:0]            p0_b_head_bi = {p0_b_head_n, 5'd0};
+            assign p0_b_wm_pri = p0_b_straddle
+                               ? (p0_b_wmask & ((64'h1 << p0_b_head_by) - 64'd1))
+                               : p0_b_wmask;
+            assign p0_b_wm_sec = p0_b_wmask >> p0_b_head_by;
+            assign p0_b_wd_pri = p0_b_wdata_wide;
+            assign p0_b_wd_sec = p0_b_wdata_wide >> p0_b_head_bi;
+            assign p0_b_meta   = p0_b_head_n;
+
+            wire [BANK_OFF_W:0]   p1_b_rem     = BANK_DEPTH[BANK_OFF_W:0] - {1'b0, p1_b_off};
+            wire [3:0]            p1_b_head_n  = p1_b_rem[3:0];
+            wire [5:0]            p1_b_head_by = {p1_b_head_n, 2'd0};
+            wire [8:0]            p1_b_head_bi = {p1_b_head_n, 5'd0};
+            assign p1_b_wm_pri = p1_b_straddle
+                               ? (p1_b_wmask & ((64'h1 << p1_b_head_by) - 64'd1))
+                               : p1_b_wmask;
+            assign p1_b_wm_sec = p1_b_wmask >> p1_b_head_by;
+            assign p1_b_wd_pri = p1_b_wdata_wide;
+            assign p1_b_wd_sec = p1_b_wdata_wide >> p1_b_head_bi;
+            assign p1_b_meta   = p1_b_head_n;
+
+            wire [BANK_OFF_W:0]   p2_b_rem     = BANK_DEPTH[BANK_OFF_W:0] - {1'b0, p2_b_off};
+            assign p2_b_meta   = p2_b_rem[3:0];
+        end
+    endgenerate
 
     // ─── Per-bank physical signals ───
     wire [31:0]         bank_a_rdata [0:NUM_BANKS-1];
@@ -268,21 +363,28 @@ module npu_act_pool #(
             wire [31:0]           bk_b_wdata  = bk_in_p0 ? p0_b_wdata
                                               : bk_in_p1 ? p1_b_wdata
                                               : 32'd0;
-            wire [BEAT_BYTES-1:0] bk_b_wmask  = b_is_p0_pri ? p0_b_wm_head
-                                              : b_is_p0_sec ? p0_b_wm_tail
-                                              : b_is_p1_pri ? p1_b_wm_head
-                                              : b_is_p1_sec ? p1_b_wm_tail
+            wire [BEAT_BYTES-1:0] bk_b_wmask  = b_is_p0_pri ? p0_b_wm_pri
+                                              : b_is_p0_sec ? p0_b_wm_sec
+                                              : b_is_p1_pri ? p1_b_wm_pri
+                                              : b_is_p1_sec ? p1_b_wm_sec
                                               : {BEAT_BYTES{1'b0}};
-            wire [BEAT_W-1:0]     bk_b_wdwide = b_is_p0_pri ? p0_b_wdata_wide
-                                              : b_is_p0_sec ? p0_b_wd_tail
-                                              : b_is_p1_pri ? p1_b_wdata_wide
-                                              : b_is_p1_sec ? p1_b_wd_tail
-                                              : {BEAT_W{1'b0}};
+            wire [BEAT_W-1:0]     bk_b_wdwide;
+            if (USE_EXT_ROT) begin : g_wd_ext
+                // p0 pri/sec share p0_b_wd_pri; p1 pri/sec share p1_b_wd_pri; p2 is read-only
+                assign bk_b_wdwide = bk_in_p0 ? p0_b_wd_pri : p1_b_wd_pri;
+            end else begin : g_wd_behav
+                assign bk_b_wdwide = b_is_p0_pri ? p0_b_wd_pri
+                                   : b_is_p0_sec ? p0_b_wd_sec
+                                   : b_is_p1_pri ? p1_b_wd_pri
+                                   : b_is_p1_sec ? p1_b_wd_sec
+                                   : {BEAT_W{1'b0}};
+            end
 
             npu_sram_wide #(
-                .DEPTH    (BANK_DEPTH),
-                .BEAT_W   (BEAT_W),
-                .PORT_A_W (PORT_A_W)
+                .DEPTH        (BANK_DEPTH),
+                .BEAT_W       (BEAT_W),
+                .PORT_A_W     (PORT_A_W),
+                .EXTERNAL_ROT (USE_EXT_ROT)
             ) u_bank (
                 .clk          (clk),
                 .a_en         (bk_a_en),
@@ -309,7 +411,7 @@ module npu_act_pool #(
     reg [3:0]  r_p0_b_phys,     r_p1_b_phys,     r_p2_b_phys;
     reg [3:0]  r_p0_b_phys_nxt, r_p1_b_phys_nxt, r_p2_b_phys_nxt;
     reg        r_p0_b_straddle, r_p1_b_straddle, r_p2_b_straddle;
-    reg [3:0]  r_p0_b_head_n,   r_p1_b_head_n,   r_p2_b_head_n;
+    reg [3:0]  r_p0_b_meta,     r_p1_b_meta,     r_p2_b_meta;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -323,17 +425,17 @@ module npu_act_pool #(
             r_p0_b_phys     <= 4'd0;
             r_p0_b_phys_nxt <= 4'd0;
             r_p0_b_straddle <= 1'b0;
-            r_p0_b_head_n   <= 4'd0;
+            r_p0_b_meta     <= 4'd0;
             r_p1_b_valid    <= 1'b0;
             r_p1_b_phys     <= 4'd0;
             r_p1_b_phys_nxt <= 4'd0;
             r_p1_b_straddle <= 1'b0;
-            r_p1_b_head_n   <= 4'd0;
+            r_p1_b_meta     <= 4'd0;
             r_p2_b_valid    <= 1'b0;
             r_p2_b_phys     <= 4'd0;
             r_p2_b_phys_nxt <= 4'd0;
             r_p2_b_straddle <= 1'b0;
-            r_p2_b_head_n   <= 4'd0;
+            r_p2_b_meta     <= 4'd0;
         end else begin
             if (p0_a_en) begin
                 r_p0_a_valid <= p0_a_valid;
@@ -352,93 +454,136 @@ module npu_act_pool #(
                 r_p0_b_phys     <= p0_b_phys;
                 r_p0_b_phys_nxt <= p0_b_phys_nxt;
                 r_p0_b_straddle <= p0_b_straddle;
-                r_p0_b_head_n   <= p0_b_head_n;
+                r_p0_b_meta     <= p0_b_meta;
             end
             if (p1_b_en) begin
                 r_p1_b_valid    <= p1_b_valid;
                 r_p1_b_phys     <= p1_b_phys;
                 r_p1_b_phys_nxt <= p1_b_phys_nxt;
                 r_p1_b_straddle <= p1_b_straddle;
-                r_p1_b_head_n   <= p1_b_head_n;
+                r_p1_b_meta     <= p1_b_meta;
             end
             if (p2_b_en) begin
                 r_p2_b_valid    <= p2_b_valid;
                 r_p2_b_phys     <= p2_b_phys;
                 r_p2_b_phys_nxt <= p2_b_phys_nxt;
                 r_p2_b_straddle <= p2_b_straddle;
-                r_p2_b_head_n   <= p2_b_head_n;
+                r_p2_b_meta     <= p2_b_meta;
             end
         end
     end
 
-    // Helper muxes across physical banks
-    reg [31:0]       p0_a_rmux, p1_a_rmux, p2_a_rmux;
-    reg [BEAT_W-1:0] p0_b_pri_rmux, p0_b_sec_rmux;
-    reg [BEAT_W-1:0] p1_b_pri_rmux, p1_b_sec_rmux;
-    reg [BEAT_W-1:0] p2_b_pri_rmux, p2_b_sec_rmux;
-
-    integer mi;
-    always @(*) begin
-        p0_a_rmux     = 32'd0;
-        p1_a_rmux     = 32'd0;
-        p2_a_rmux     = 32'd0;
-        p0_b_pri_rmux = {BEAT_W{1'b0}};
-        p0_b_sec_rmux = {BEAT_W{1'b0}};
-        p1_b_pri_rmux = {BEAT_W{1'b0}};
-        p1_b_sec_rmux = {BEAT_W{1'b0}};
-        p2_b_pri_rmux = {BEAT_W{1'b0}};
-        p2_b_sec_rmux = {BEAT_W{1'b0}};
-        for (mi = 0; mi < NUM_BANKS; mi = mi + 1) begin
-            if (r_p0_a_phys     == mi[3:0]) p0_a_rmux     = bank_a_rdata[mi];
-            if (r_p1_a_phys     == mi[3:0]) p1_a_rmux     = bank_a_rdata[mi];
-            if (r_p2_a_phys     == mi[3:0]) p2_a_rmux     = bank_a_rdata[mi];
-            if (r_p0_b_phys     == mi[3:0]) p0_b_pri_rmux = bank_b_rdata[mi];
-            if (r_p0_b_phys_nxt == mi[3:0]) p0_b_sec_rmux = bank_b_rdata[mi];
-            if (r_p1_b_phys     == mi[3:0]) p1_b_pri_rmux = bank_b_rdata[mi];
-            if (r_p1_b_phys_nxt == mi[3:0]) p1_b_sec_rmux = bank_b_rdata[mi];
-            if (r_p2_b_phys     == mi[3:0]) p2_b_pri_rmux = bank_b_rdata[mi];
-            if (r_p2_b_phys_nxt == mi[3:0]) p2_b_sec_rmux = bank_b_rdata[mi];
+    // Port A read mux (balanced indexed lookup, padded to 16)
+    wire [31:0] a_bk_w [0:15];
+    genvar ak;
+    generate
+        for (ak = 0; ak < 16; ak = ak + 1) begin : g_a_pad
+            if (ak < NUM_BANKS) begin : g_a_v
+                assign a_bk_w[ak] = bank_a_rdata[ak];
+            end else begin : g_a_z
+                assign a_bk_w[ak] = 32'd0;
+            end
         end
-    end
+    endgenerate
 
-    assign p0_a_rdata = r_p0_a_valid ? p0_a_rmux : 32'd0;
-    assign p1_a_rdata = r_p1_a_valid ? p1_a_rmux : 32'd0;
-    assign p2_a_rdata = r_p2_a_valid ? p2_a_rmux : 32'd0;
+    assign p0_a_rdata = r_p0_a_valid ? a_bk_w[r_p0_a_phys] : 32'd0;
+    assign p1_a_rdata = r_p1_a_valid ? a_bk_w[r_p1_a_phys] : 32'd0;
+    assign p2_a_rdata = r_p2_a_valid ? a_bk_w[r_p2_a_phys] : 32'd0;
 
-    // Word-level merge on straddled 512-bit Port B read
-    reg [BEAT_W-1:0] p0_b_merged, p1_b_merged, p2_b_merged;
-    wire [BEAT_W-1:0] p0_b_sec_shifted = p0_b_sec_rmux << {r_p0_b_head_n, 5'd0};
-    wire [BEAT_W-1:0] p1_b_sec_shifted = p1_b_sec_rmux << {r_p1_b_head_n, 5'd0};
-    wire [BEAT_W-1:0] p2_b_sec_shifted = p2_b_sec_rmux << {r_p2_b_head_n, 5'd0};
+    // Port B read mux & rotation
+    generate
+        if (USE_EXT_ROT) begin : gen_ext_rot_rd
+            // Merge primary/secondary bank selection per sub-bank BEFORE a single
+            // shared 4-stage barrel right-rotator per port (3 x 10:1 instead of
+            // 6 x 10:1 + 3 straddle shifters + 10 per-bank rotators).
+            wire [511:0] p0_b_raw, p1_b_raw, p2_b_raw;
+            genvar sb_r, bk_r;
+            for (sb_r = 0; sb_r < 16; sb_r = sb_r + 1) begin : g_rd_sb
+                wire [31:0] sb_bk_w [0:15];
+                for (bk_r = 0; bk_r < 16; bk_r = bk_r + 1) begin : g_bk_pad
+                    if (bk_r < NUM_BANKS) begin : g_bk_v
+                        assign sb_bk_w[bk_r] = bank_b_rdata[bk_r][32*sb_r +: 32];
+                    end else begin : g_bk_z
+                        assign sb_bk_w[bk_r] = 32'd0;
+                    end
+                end
+                wire [3:0] p0_sb_sel, p1_sb_sel, p2_sb_sel;
+                if (sb_r == 15) begin : g_sel15
+                    assign p0_sb_sel = r_p0_b_phys;
+                    assign p1_sb_sel = r_p1_b_phys;
+                    assign p2_sb_sel = r_p2_b_phys;
+                end else begin : g_seln
+                    assign p0_sb_sel = (r_p0_b_straddle && (sb_r[3:0] < r_p0_b_meta))
+                                     ? r_p0_b_phys_nxt : r_p0_b_phys;
+                    assign p1_sb_sel = (r_p1_b_straddle && (sb_r[3:0] < r_p1_b_meta))
+                                     ? r_p1_b_phys_nxt : r_p1_b_phys;
+                    assign p2_sb_sel = (r_p2_b_straddle && (sb_r[3:0] < r_p2_b_meta))
+                                     ? r_p2_b_phys_nxt : r_p2_b_phys;
+                end
+                assign p0_b_raw[32*sb_r +: 32] = sb_bk_w[p0_sb_sel];
+                assign p1_b_raw[32*sb_r +: 32] = sb_bk_w[p1_sb_sel];
+                assign p2_b_raw[32*sb_r +: 32] = sb_bk_w[p2_sb_sel];
+            end
+            assign p0_b_rdata = r_p0_b_valid ? rotr512_w(p0_b_raw, r_p0_b_meta) : 512'd0;
+            assign p1_b_rdata = r_p1_b_valid ? rotr512_w(p1_b_raw, r_p1_b_meta) : 512'd0;
+            assign p2_b_rdata = r_p2_b_valid ? rotr512_w(p2_b_raw, r_p2_b_meta) : 512'd0;
+        end else begin : gen_behav_rd
+            reg [BEAT_W-1:0] p0_b_pri_rmux, p0_b_sec_rmux;
+            reg [BEAT_W-1:0] p1_b_pri_rmux, p1_b_sec_rmux;
+            reg [BEAT_W-1:0] p2_b_pri_rmux, p2_b_sec_rmux;
+            integer mi;
+            always @(*) begin
+                p0_b_pri_rmux = {BEAT_W{1'b0}};
+                p0_b_sec_rmux = {BEAT_W{1'b0}};
+                p1_b_pri_rmux = {BEAT_W{1'b0}};
+                p1_b_sec_rmux = {BEAT_W{1'b0}};
+                p2_b_pri_rmux = {BEAT_W{1'b0}};
+                p2_b_sec_rmux = {BEAT_W{1'b0}};
+                for (mi = 0; mi < NUM_BANKS; mi = mi + 1) begin
+                    if (r_p0_b_phys     == mi[3:0]) p0_b_pri_rmux = bank_b_rdata[mi];
+                    if (r_p0_b_phys_nxt == mi[3:0]) p0_b_sec_rmux = bank_b_rdata[mi];
+                    if (r_p1_b_phys     == mi[3:0]) p1_b_pri_rmux = bank_b_rdata[mi];
+                    if (r_p1_b_phys_nxt == mi[3:0]) p1_b_sec_rmux = bank_b_rdata[mi];
+                    if (r_p2_b_phys     == mi[3:0]) p2_b_pri_rmux = bank_b_rdata[mi];
+                    if (r_p2_b_phys_nxt == mi[3:0]) p2_b_sec_rmux = bank_b_rdata[mi];
+                end
+            end
 
-    integer wi;
-    always @(*) begin
-        for (wi = 0; wi < BEAT_WORDS; wi = wi + 1) begin
-            if (!r_p0_b_valid)
-                p0_b_merged[32*wi +: 32] = 32'd0;
-            else if (r_p0_b_straddle && (wi[3:0] >= r_p0_b_head_n))
-                p0_b_merged[32*wi +: 32] = p0_b_sec_shifted[32*wi +: 32];
-            else
-                p0_b_merged[32*wi +: 32] = p0_b_pri_rmux[32*wi +: 32];
+            reg [BEAT_W-1:0] p0_b_merged, p1_b_merged, p2_b_merged;
+            wire [BEAT_W-1:0] p0_b_sec_shifted = p0_b_sec_rmux << {r_p0_b_meta, 5'd0};
+            wire [BEAT_W-1:0] p1_b_sec_shifted = p1_b_sec_rmux << {r_p1_b_meta, 5'd0};
+            wire [BEAT_W-1:0] p2_b_sec_shifted = p2_b_sec_rmux << {r_p2_b_meta, 5'd0};
 
-            if (!r_p1_b_valid)
-                p1_b_merged[32*wi +: 32] = 32'd0;
-            else if (r_p1_b_straddle && (wi[3:0] >= r_p1_b_head_n))
-                p1_b_merged[32*wi +: 32] = p1_b_sec_shifted[32*wi +: 32];
-            else
-                p1_b_merged[32*wi +: 32] = p1_b_pri_rmux[32*wi +: 32];
+            integer wi;
+            always @(*) begin
+                for (wi = 0; wi < BEAT_WORDS; wi = wi + 1) begin
+                    if (!r_p0_b_valid)
+                        p0_b_merged[32*wi +: 32] = 32'd0;
+                    else if (r_p0_b_straddle && (wi[3:0] >= r_p0_b_meta))
+                        p0_b_merged[32*wi +: 32] = p0_b_sec_shifted[32*wi +: 32];
+                    else
+                        p0_b_merged[32*wi +: 32] = p0_b_pri_rmux[32*wi +: 32];
 
-            if (!r_p2_b_valid)
-                p2_b_merged[32*wi +: 32] = 32'd0;
-            else if (r_p2_b_straddle && (wi[3:0] >= r_p2_b_head_n))
-                p2_b_merged[32*wi +: 32] = p2_b_sec_shifted[32*wi +: 32];
-            else
-                p2_b_merged[32*wi +: 32] = p2_b_pri_rmux[32*wi +: 32];
+                    if (!r_p1_b_valid)
+                        p1_b_merged[32*wi +: 32] = 32'd0;
+                    else if (r_p1_b_straddle && (wi[3:0] >= r_p1_b_meta))
+                        p1_b_merged[32*wi +: 32] = p1_b_sec_shifted[32*wi +: 32];
+                    else
+                        p1_b_merged[32*wi +: 32] = p1_b_pri_rmux[32*wi +: 32];
+
+                    if (!r_p2_b_valid)
+                        p2_b_merged[32*wi +: 32] = 32'd0;
+                    else if (r_p2_b_straddle && (wi[3:0] >= r_p2_b_meta))
+                        p2_b_merged[32*wi +: 32] = p2_b_sec_shifted[32*wi +: 32];
+                    else
+                        p2_b_merged[32*wi +: 32] = p2_b_pri_rmux[32*wi +: 32];
+                end
+            end
+
+            assign p0_b_rdata = p0_b_merged;
+            assign p1_b_rdata = p1_b_merged;
+            assign p2_b_rdata = p2_b_merged;
         end
-    end
-
-    assign p0_b_rdata = p0_b_merged;
-    assign p1_b_rdata = p1_b_merged;
-    assign p2_b_rdata = p2_b_merged;
+    endgenerate
 
 endmodule

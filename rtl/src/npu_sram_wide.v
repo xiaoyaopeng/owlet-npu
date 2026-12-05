@@ -19,10 +19,11 @@
 `include "npu_defines.vh"
 
 module npu_sram_wide #(
-    parameter DEPTH    = 1024,
-    parameter ADDR_W   = $clog2(DEPTH),
-    parameter BEAT_W   = `SRAM_B_WIDTH,
-    parameter PORT_A_W = 32
+    parameter DEPTH        = 1024,
+    parameter ADDR_W       = $clog2(DEPTH),
+    parameter BEAT_W       = `SRAM_B_WIDTH,
+    parameter PORT_A_W     = 32,
+    parameter EXTERNAL_ROT = 0  // 1: caller pre-rotates b_wdata_wide/b_wmask and post-rotates b_rdata
 )(
     input  wire                     clk,
 
@@ -65,16 +66,13 @@ module npu_sram_wide #(
             wire [15:0] sb_b_oob_w;
 
             reg  [3:0]  r_a_rot;
-            reg  [3:0]  r_b_rot;
             reg  [15:0] r_b_oob;
 
             always @(posedge clk) begin
                 if (a_en)
                     r_a_rot <= a_rot;
-                if (b_en) begin
-                    r_b_rot <= b_rot;
+                if (b_en)
                     r_b_oob <= sb_b_oob_w;
-                end
             end
 
             genvar sb;
@@ -108,7 +106,6 @@ module npu_sram_wide #(
                     assign sb_a_wd = a_wdata[32*a_k[1:0] +: 32];
                 end
 
-                wire [3:0]            b_k       = sb[3:0] - b_rot;
                 wire                  b_carry;
                 if (sb == 15) begin : g_bc15
                     assign b_carry = 1'b0;
@@ -123,10 +120,20 @@ module npu_sram_wide #(
                     assign sb_b_oob = (b_row_ext >= SUB_DEPTH_U);
                 end
                 wire [SUB_ADDR_W-1:0] sb_b_addr = b_row_ext[SUB_ADDR_W-1:0];
-                wire [3:0]            sb_b_bwe  = sb_b_oob ? 4'd0
-                                                : b_wide_we ? b_wmask[4*b_k +: 4]
-                                                : ((b_we && (sb[3:0] == b_rot)) ? 4'hF : 4'd0);
-                wire [31:0]           sb_b_wd   = b_wide_we ? b_wdata_wide[32*b_k +: 32] : b_wdata;
+                wire [3:0]            sb_b_bwe;
+                wire [31:0]           sb_b_wd;
+                if (EXTERNAL_ROT) begin : g_b_ext_rot
+                    assign sb_b_bwe = sb_b_oob ? 4'd0
+                                    : b_wide_we ? b_wmask[4*sb +: 4]
+                                    : ((b_we && (sb[3:0] == b_rot)) ? 4'hF : 4'd0);
+                    assign sb_b_wd  = b_wide_we ? b_wdata_wide[32*sb +: 32] : b_wdata;
+                end else begin : g_b_int_rot
+                    wire [3:0] b_k  = sb[3:0] - b_rot;
+                    assign sb_b_bwe = sb_b_oob ? 4'd0
+                                    : b_wide_we ? b_wmask[4*b_k +: 4]
+                                    : ((b_we && (sb[3:0] == b_rot)) ? 4'hF : 4'd0);
+                    assign sb_b_wd  = b_wide_we ? b_wdata_wide[32*b_k +: 32] : b_wdata;
+                end
 
                 assign sb_b_oob_w[sb] = sb_b_oob;
 
@@ -165,13 +172,27 @@ module npu_sram_wide #(
                 assign sb_b_rdata[sb] = r_qb;
             end
 
-            integer oi;
-            reg [3:0] src_sb;
-            always @(*) begin
-                a_rdata = sb_a_rdata[r_a_rot];
-                for (oi = 0; oi < 16; oi = oi + 1) begin
-                    src_sb = r_b_rot + oi[3:0];
-                    b_rdata[32*oi +: 32] = r_b_oob[src_sb] ? 32'd0 : sb_b_rdata[src_sb];
+            if (EXTERNAL_ROT) begin : g_rd_ext_rot
+                integer oi;
+                always @(*) begin
+                    a_rdata = sb_a_rdata[r_a_rot];
+                    for (oi = 0; oi < 16; oi = oi + 1)
+                        b_rdata[32*oi +: 32] = r_b_oob[oi] ? 32'd0 : sb_b_rdata[oi];
+                end
+            end else begin : g_rd_int_rot
+                reg [3:0] r_b_rot;
+                always @(posedge clk) begin
+                    if (b_en)
+                        r_b_rot <= b_rot;
+                end
+                integer oi;
+                reg [3:0] src_sb;
+                always @(*) begin
+                    a_rdata = sb_a_rdata[r_a_rot];
+                    for (oi = 0; oi < 16; oi = oi + 1) begin
+                        src_sb = r_b_rot + oi[3:0];
+                        b_rdata[32*oi +: 32] = r_b_oob[src_sb] ? 32'd0 : sb_b_rdata[src_sb];
+                    end
                 end
             end
         end else begin : gen_synth_fallback
