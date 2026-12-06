@@ -1246,18 +1246,30 @@ module npu_compute #(
     wire signed [16:0]  mul_sc_db17   = (mul_sc_db18 > 18'sd65535)  ? 17'sd65535
                                       : (mul_sc_db18 < -18'sd65536) ? -17'sd65536
                                                                     : mul_sc_db18[16:0];
+    // Shared 16-lane sub-beat slices of add_vec_a / add_vec_b (reused by g_sh_mul17 and S_RSZ_VEC_PPU).
+    // Explicit constant-slice muxes avoid 112 per-lane 512-bit dynamic shifters ($shiftx).
+    wire [127:0] add_veca_sub8_w  = (vec_ppu_sub[1:0] == 2'd0) ? add_vec_a[127:  0]
+                                  : (vec_ppu_sub[1:0] == 2'd1) ? add_vec_a[255:128]
+                                  : (vec_ppu_sub[1:0] == 2'd2) ? add_vec_a[383:256]
+                                                               : add_vec_a[511:384];
+    wire [255:0] add_veca_sub16_w = vec_ppu_sub[0] ? add_vec_a[511:256] : add_vec_a[255:0];
+    wire [127:0] add_vecb_sub8_w  = (vec_ppu_sub[1:0] == 2'd0) ? add_vec_b[127:  0]
+                                  : (vec_ppu_sub[1:0] == 2'd1) ? add_vec_b[255:128]
+                                  : (vec_ppu_sub[1:0] == 2'd2) ? add_vec_b[383:256]
+                                                               : add_vec_b[511:384];
+    wire [255:0] add_vecb_sub16_w = vec_ppu_sub[0] ? add_vec_b[511:256] : add_vec_b[255:0];
+
     wire signed [33:0] sh_mul17_p0 [0:PPU_N-1];
     wire signed [33:0] sh_mul17_p1 [0:PPU_N-1];
     generate
         genvar ml;
         for (ml = 0; ml < PPU_N; ml = ml + 1) begin : g_sh_mul17
-            wire [5:0]         m_gl   = {vec_ppu_sub[1:0], ml[3:0]};
             wire signed [15:0] m_va16 = cfg_int16
-                ? $signed(add_vec_a[16*m_gl[4:0] +: 16])
-                : $signed({{8{add_vec_a[8*m_gl + 7]}}, add_vec_a[8*m_gl +: 8]});
+                ? $signed(add_veca_sub16_w[16*ml +: 16])
+                : $signed({{8{add_veca_sub8_w[8*ml + 7]}}, add_veca_sub8_w[8*ml +: 8]});
             wire signed [15:0] m_vb16 = cfg_int16
-                ? $signed(add_vec_b[16*m_gl[4:0] +: 16])
-                : $signed({{8{add_vec_b[8*m_gl + 7]}}, add_vec_b[8*m_gl +: 8]});
+                ? $signed(add_vecb_sub16_w[16*ml +: 16])
+                : $signed({{8{add_vecb_sub8_w[8*ml + 7]}}, add_vecb_sub8_w[8*ml +: 8]});
             wire signed [17:0] m_da18 = $signed({{2{m_va16[15]}}, m_va16})
                                       - $signed({{2{mul_zp_a[15]}}, mul_zp_a});
             wire signed [17:0] m_db18 = $signed({{2{m_vb16[15]}}, m_vb16})
@@ -1439,11 +1451,12 @@ module npu_compute #(
                 ? ((cfg_out_c == 16'd16) ? (pv_f_pix[1] == {1'b0, pvl[5:4]})
                                          : (pv_f_pix[1] == {2'd0, pvl[5]}))
                 : (!cfg_int16 || (pvl < 32));
-            wire [5:0]              pv_psrc = pool_vec_multi
-                ? ((cfg_out_c == 16'd16) ? {2'd0, pvl[3:0]} : {1'b0, pvl[4:0]})
-                : pvl[5:0];
-            wire signed [ACC_W-1:0] pv_v8   = $signed({{(ACC_W-8){act_rd_data[{pv_psrc, 3'b000} + 7]}},
-                                                       act_rd_data[{pv_psrc, 3'b000} +: 8]});
+            // Explicit 3-way constant byte mux avoids 96 per-lane 512-bit dynamic shifters.
+            wire [7:0]              pv_b8   = pool_vec_multi
+                ? ((cfg_out_c == 16'd16) ? act_rd_data[8*pvl[3:0] +: 8]
+                                         : act_rd_data[8*pvl[4:0] +: 8])
+                : act_rd_data[8*pvl[5:0] +: 8];
+            wire signed [ACC_W-1:0] pv_v8   = $signed({{(ACC_W-8){pv_b8[7]}}, pv_b8});
             wire signed [ACC_W-1:0] pv_v16  = (pvl < 32)
                 ? $signed({{(ACC_W-16){act_rd_data[16*pvl[4:0] + 15]}}, act_rd_data[16*pvl[4:0] +: 16]})
                 : $signed({ACC_W{1'b0}});
@@ -4090,8 +4103,12 @@ module npu_compute #(
                 if (ppu_vout_w[0]) begin
                     if (vec_cap_sub == 3'd0)
                         obuf <= {768'd0, ppu_out_w};
-                    else
-                        obuf[{vec_cap_sub[1:0], 8'd0} +: 256] <= ppu_out_w;
+                    else case (vec_cap_sub[1:0])
+                        2'd0: obuf[ 255:  0] <= ppu_out_w;
+                        2'd1: obuf[ 511:256] <= ppu_out_w;
+                        2'd2: obuf[ 767:512] <= ppu_out_w;
+                        2'd3: obuf[1023:768] <= ppu_out_w;
+                    endcase
                     vec_cap_sub <= vec_cap_sub + 3'd1;
                 end
                 if ({1'b0, vec_ppu_sub} + 4'd1 >= av_nbeats) begin
@@ -4164,8 +4181,12 @@ module npu_compute #(
                 if (ppu_vout_w[0]) begin
                     if (vec_cap_sub == 3'd0)
                         obuf <= {768'd0, ppu_out_w};
-                    else
-                        obuf[{vec_cap_sub[1:0], 8'd0} +: 256] <= ppu_out_w;
+                    else case (vec_cap_sub[1:0])
+                        2'd0: obuf[ 255:  0] <= ppu_out_w;
+                        2'd1: obuf[ 511:256] <= ppu_out_w;
+                        2'd2: obuf[ 767:512] <= ppu_out_w;
+                        2'd3: obuf[1023:768] <= ppu_out_w;
+                    endcase
                     if ({1'b0, vec_cap_sub} + 4'd1 >= av_nbeats) begin
                         vec_cap_sub <= 3'd0;
                         state <= S_ADD_VEC_WB;
@@ -4610,8 +4631,8 @@ module npu_compute #(
                     gl_idx = {vec_ppu_sub[1:0], l[3:0]};
                     gl_act = ({1'b0, gl_idx} < rsz_vec_nch);
                     va = cfg_int16
-                       ? $signed({{(ACC_W-16){add_vec_a[16*gl_idx[4:0] + 15]}}, add_vec_a[16*gl_idx[4:0] +: 16]})
-                       : $signed({{(ACC_W-8){add_vec_a[8*gl_idx + 7]}},         add_vec_a[8*gl_idx +: 8]});
+                       ? $signed({{(ACC_W-16){add_veca_sub16_w[16*l + 15]}}, add_veca_sub16_w[16*l +: 16]})
+                       : $signed({{(ACC_W-8){add_veca_sub8_w[8*l + 7]}},     add_veca_sub8_w[8*l +: 8]});
                     ppu_acc_w[ACC_W*l +: ACC_W]  <= gl_act ? va                                 : {ACC_W{1'b0}};
                     ppu_mult_w[15*l +: 15]       <= gl_act ? pc_rd_flat_w[PC_W*l +  0 +: 15]    : 15'd0;
                     ppu_shift_w[6*l +: 6]        <= gl_act ? pc_rd_flat_w[PC_W*l + 15 +: 6]     : 6'd0;
@@ -4622,8 +4643,12 @@ module npu_compute #(
                 if (ppu_vout_w[0]) begin
                     if (vec_cap_sub == 3'd0)
                         obuf <= {768'd0, ppu_out_w};
-                    else
-                        obuf[{vec_cap_sub[1:0], 8'd0} +: 256] <= ppu_out_w;
+                    else case (vec_cap_sub[1:0])
+                        2'd0: obuf[ 255:  0] <= ppu_out_w;
+                        2'd1: obuf[ 511:256] <= ppu_out_w;
+                        2'd2: obuf[ 767:512] <= ppu_out_w;
+                        2'd3: obuf[1023:768] <= ppu_out_w;
+                    endcase
                     vec_cap_sub <= vec_cap_sub + 3'd1;
                 end
                 if ({1'b0, vec_ppu_sub} + 4'd1 >= rv_nbeats) begin
@@ -4661,8 +4686,12 @@ module npu_compute #(
                 if (ppu_vout_w[0]) begin
                     if (vec_cap_sub == 3'd0)
                         obuf <= {768'd0, ppu_out_w};
-                    else
-                        obuf[{vec_cap_sub[1:0], 8'd0} +: 256] <= ppu_out_w;
+                    else case (vec_cap_sub[1:0])
+                        2'd0: obuf[ 255:  0] <= ppu_out_w;
+                        2'd1: obuf[ 511:256] <= ppu_out_w;
+                        2'd2: obuf[ 767:512] <= ppu_out_w;
+                        2'd3: obuf[1023:768] <= ppu_out_w;
+                    endcase
                     if ({1'b0, vec_cap_sub} + 4'd1 >= rv_nbeats) begin
                         vec_cap_sub <= 3'd0;
                         state <= S_RSZ_VEC_WB;
@@ -5110,12 +5139,21 @@ module npu_compute #(
                 if ({1'b0, vec_cap_sub} + 4'd1 < q_nb) begin
                     if (vec_cap_sub == 3'd0)
                         obuf <= {768'd0, ppu_out_w};
-                    else
-                        obuf[{vec_cap_sub[1:0], 8'd0} +: 256] <= ppu_out_w;
+                    else case (vec_cap_sub[1:0])
+                        2'd0: obuf[ 255:  0] <= ppu_out_w;
+                        2'd1: obuf[ 511:256] <= ppu_out_w;
+                        2'd2: obuf[ 767:512] <= ppu_out_w;
+                        2'd3: obuf[1023:768] <= ppu_out_w;
+                    endcase
                     vec_cap_sub <= vec_cap_sub + 3'd1;
                 end else begin
                     cobuf = (vec_cap_sub == 3'd0) ? 1024'd0 : obuf;
-                    cobuf[{vec_cap_sub[1:0], 8'd0} +: 256] = ppu_out_w;
+                    case (vec_cap_sub[1:0])
+                        2'd0: cobuf[ 255:  0] = ppu_out_w;
+                        2'd1: cobuf[ 511:256] = ppu_out_w;
+                        2'd2: cobuf[ 767:512] = ppu_out_w;
+                        2'd3: cobuf[1023:768] = ppu_out_w;
+                    endcase
                     w16 = cobuf[511:0];
                     for (pl = 0; pl < 64; pl = pl + 1)
                         w8[8*pl +: 8] = cobuf[DATA_W*pl +: 8];
@@ -5158,17 +5196,31 @@ module npu_compute #(
                 if ({1'b0, row_cap_sub} + 4'd1 < row_cap_tgt) begin
                     if (row_cap_sub == 3'd0)
                         obuf <= cfg_int16 ? {768'd0, chunk16} : {896'd0, chunk8};
-                    else if (cfg_int16)
-                        obuf[{row_cap_sub[1:0], 8'd0} +: 256] <= chunk16;
-                    else
-                        obuf[{1'b0, row_cap_sub[1:0], 7'd0} +: 128] <= chunk8;
+                    else if (cfg_int16) case (row_cap_sub[1:0])
+                        2'd0: obuf[ 255:  0] <= chunk16;
+                        2'd1: obuf[ 511:256] <= chunk16;
+                        2'd2: obuf[ 767:512] <= chunk16;
+                        2'd3: obuf[1023:768] <= chunk16;
+                    endcase else case (row_cap_sub[1:0])
+                        2'd0: obuf[127:  0] <= chunk8;
+                        2'd1: obuf[255:128] <= chunk8;
+                        2'd2: obuf[383:256] <= chunk8;
+                        2'd3: obuf[511:384] <= chunk8;
+                    endcase
                     row_cap_sub <= row_cap_sub + 3'd1;
                 end else begin
                     cobuf = (row_cap_sub == 3'd0) ? 1024'd0 : obuf;
-                    if (cfg_int16)
-                        cobuf[{row_cap_sub[1:0], 8'd0} +: 256] = chunk16;
-                    else
-                        cobuf[{1'b0, row_cap_sub[1:0], 7'd0} +: 128] = chunk8;
+                    if (cfg_int16) case (row_cap_sub[1:0])
+                        2'd0: cobuf[ 255:  0] = chunk16;
+                        2'd1: cobuf[ 511:256] = chunk16;
+                        2'd2: cobuf[ 767:512] = chunk16;
+                        2'd3: cobuf[1023:768] = chunk16;
+                    endcase else case (row_cap_sub[1:0])
+                        2'd0: cobuf[127:  0] = chunk8;
+                        2'd1: cobuf[255:128] = chunk8;
+                        2'd2: cobuf[383:256] = chunk8;
+                        2'd3: cobuf[511:384] = chunk8;
+                    endcase
                     cwide       = cobuf[511:0];
                     row_cap_sub <= 3'd0;
                     cnbytes     = cfg_int16 ? {ppu_nlane[7:0], 1'b0} : ppu_nlane;
