@@ -238,6 +238,7 @@ module npu_compute #(
         S_WAIT_WGT_RELOAD = 7'd63, // Wait for controller to reload next oc_group weights
         S_RESIZE_INTERP1  = 7'd64, // Bilinear interp cycle 1 (4 mults: top/bot)
         S_RESIZE_INTERP2  = 7'd65, // Bilinear interp cycle 2 (2 mults: val64)
+        S_ROW_INIT2       = 7'd67, // Row-engine OC init stage 2 (decouples row_nch -> row_tpc/cache_cap)
         S_ROW_WGT         = 7'd68,
         S_ROW_MAC         = 7'd70,
         S_ROW_PUSH        = 7'd71,
@@ -278,10 +279,11 @@ module npu_compute #(
     reg [15:0] external_tile_in_w;
     reg        tile_done_r;
     reg        tile_wait_delay;  // DB_EN wait: skip 1 cycle, then wait for prefetch
+    reg        pool_stream_r;    // Registered pool_stream (breaks r_eff_desc -> u_ctrl path)
     assign tile_done = tile_done_r;
     // Pool stream iterates pool_ch (not oc_group) — report the pool group
     // base so the controller reloads the right slice.
-    assign oc_group_out = pool_stream ? pool_grp_base : oc_group;
+    assign oc_group_out = pool_stream_r ? pool_grp_base : oc_group;
     // Expose actual (border-clipped) tile output dims for per-tile store DMA
     assign tile_out_h_actual = out_tile_h;
     assign tile_out_w_actual = out_tile_w;
@@ -340,23 +342,26 @@ module npu_compute #(
     // ─── DW state ───
     reg [15:0] dw_ch_idx;
     reg [7:0]  dw_cnt;
-    reg        dw_read_issued;
+    reg [1:0]  dw_wgt_wait;            // 2-cycle SRAM read latency wait counter (ready at 2'd2)
     reg [1:0]  dw_init_phase;          // 0=setup, 1=acc_clear, 2=feeding
     reg [15:0] dw_oh, dw_ow;          // Output pixel coordinates
     reg [4:0]  dw_fh, dw_fw;          // Filter position (0..16)
     reg [8:0]  dw_kernel_size;         // kh * kw (cached, up to 16x16=256)
     reg [7:0]  dw_tap_idx;             // Active kernel tap index in S_DW_ACT_STREAM
     reg [1:0]  dw_wgt_bsel_base;       // starting byte offset for weight reads
-    // Act-read pipe for the OC-major / stream DW engine. SRAM data is
-    // visible two cycles after the issue, so iss is the newer request and
-    // ret is consumed this cycle. Pads skip the pipe when it is empty.
+    // Act-read pipe for the OC-major / stream DW engine. With RD_PIPE=1, SRAM
+    // data is visible three cycles after issue: iss -> mid -> ret.
     reg        dw_iss_vld;
+    reg        dw_mid_vld;
     reg        dw_ret_vld;
     reg [1:0]  dw_iss_bsel;
+    reg [1:0]  dw_mid_bsel;
     reg [1:0]  dw_ret_bsel;
     reg        dw_iss_last;
+    reg        dw_mid_last;
     reg        dw_ret_last;
     reg        dw_iss_clr;
+    reg        dw_mid_clr;
     reg        dw_ret_clr;
     reg        dw_kdone;              // last tap of this pixel has been issued
     reg [15:0] dw_grp_base;            // stream mode: first channel of resident 16-ch group
@@ -372,8 +377,10 @@ module npu_compute #(
 
     // ─── Pooling state ───
     // cfg_pool_cfg[1:0]: 0=MaxPool, 1=AvgPool (with reciprocal mul), 2=SumPool (1/N folded into PPU M,S)
-    wire        pool_mode     = (cfg_pool_cfg[1:0] != 2'b00); // 1=sum accumulate (AvgPool or SumPool)
-    wire        pool_need_div = (cfg_pool_cfg[1:0] == 2'b01); // 1=online divide, 0=bypass (MaxPool or SumPool)
+    wire        pool_mode       = (cfg_pool_cfg[1:0] != 2'b00); // 1=sum accumulate (AvgPool or SumPool)
+    wire        pool_need_div_c = (cfg_pool_cfg[1:0] == 2'b01); // 1=online divide, 0=bypass (MaxPool or SumPool)
+    reg         pool_need_div_r;
+    wire        pool_need_div   = pool_need_div_r;
     wire [3:0]  pool_cfg_h    = cfg_pool_cfg[7:4];
     wire [3:0]  pool_cfg_w    = cfg_pool_cfg[11:8];
     wire [3:0]  pool_cfg_sh   = cfg_pool_cfg[15:12];
@@ -384,11 +391,13 @@ module npu_compute #(
     // input/weight tensor (H*W*C words each) overflows act SRAM
     // (SPAD_KB*64 words). Streamed in 16-channel groups (see npu_ctrl).
     wire [31:0] dws_total_words = cfg_in_total_words;
-    wire        dw_stream = (cfg_op_type == 8'd1) && (cfg_tile_h == 16'd0)
-                         && ({8'd0, cfg_kernel_h} == cfg_in_h)
-                         && ({8'd0, cfg_kernel_w} == cfg_in_w)
-                         && (cfg_out_h == 16'd1) && (cfg_out_w == 16'd1)
-                         && (dws_total_words > `IFM_DEPTH);
+    wire        dw_stream_c = (cfg_op_type == 8'd1) && (cfg_tile_h == 16'd0)
+                           && ({8'd0, cfg_kernel_h} == cfg_in_h)
+                           && ({8'd0, cfg_kernel_w} == cfg_in_w)
+                           && (cfg_out_h == 16'd1) && (cfg_out_w == 16'd1)
+                           && (dws_total_words > `IFM_DEPTH);
+    reg         dw_stream_r;
+    wire        dw_stream = dw_stream_r;
 
     wire [15:0] ntap_cfg    = cfg_kernel_vol[15:0];
     wire [31:0] k_depth_cfg = cfg_k_depth;
@@ -468,20 +477,20 @@ module npu_compute #(
     reg [15:0] wst_sk;         // K indices written into the ring so far
     reg [6:0]  wst_sc;         // lane offset used by DW weight loader
     reg [5:0]  wst_skip;       // byte offset used by DW weight loader
-    reg [1:0]  wst_f_vld;
-    reg [1:0]  wst_f_skip [0:1];
-    reg [15:0] wst_f_k    [0:1];
-    reg [6:0]  wst_f_c0   [0:1];
-    reg [6:0]  wst_f_nch  [0:1];
-    reg [1:0]  wst_f_kend;
+    reg [2:0]  wst_f_vld;
+    reg [1:0]  wst_f_skip [0:2];
+    reg [15:0] wst_f_k    [0:2];
+    reg [6:0]  wst_f_c0   [0:2];
+    reg [6:0]  wst_f_nch  [0:2];
+    reg [2:0]  wst_f_kend;
     // DW weights are tap-major over all channels; streamed 1 beat/cycle via wst_f_*.
     reg [15:0] dwl_tap;
     reg [1:0]  dwl_ph;
     reg        dwl_on;
 
     // ─── activation gather ───
-    // Same two-stage pipeline: requests go out back to back and land in abuf
-    // (conv) or avec (depthwise) two cycles later.
+    // 3-stage pipeline (RD_PIPE=1): requests go out back to back and land in
+    // abuf (conv) or avec (depthwise) three cycles later.
     reg        ga_on;          // gather pipeline enabled for this OC group
     reg [4:0]  ga_p;           // pixel slot being requested
     reg [15:0] ga_t;           // tap within the chunk (or DW monotonic tap) being requested
@@ -489,15 +498,106 @@ module npu_compute #(
     reg [15:0] gs_t;
     reg [15:0] gs_e;           // element within the tap
     reg [15:0] gs_left;        // bytes of the tap not yet written
-    reg [1:0]  ga_f_vld;       // descriptor pipeline: issue -> +1 -> sample
-    reg [1:0]  ga_f_pad;
-    reg [5:0]  ga_f_skip [0:1];
-    reg [6:0]  ga_f_base [0:1]; // first lane this beat fills
-    reg [10:0] ga_f_nelt [0:1]; // elements in the whole read, not this beat
-    reg [4:0]  ga_f_step [0:1]; // dense taps / DW pixels covered by this read
-    reg [3:0]  ga_f_slot [0:1]; // 4-bit destination slot in avec_b[0:15]
-    reg [1:0]  ga_f_tend;       // this beat completes a depthwise tap
-    reg [1:0]  ga_f_cend;       // this beat completes a 3-row DW column
+    reg        gs_cont_r;      // registered (gs_left != 16'd0) flag
+    reg [7:0]  ga_kw_rem_r;    // remaining kernel_w taps: cfg_kernel_w - ga_fw
+    reg [7:0]  ga_kw0_rem_r;   // chunk start cfg_kernel_w - ga_fw0
+    reg [15:0] ga_tp_rem_r;    // remaining chunk taps: ga_tpc - ga_t
+    reg        in_c_is0_r;     // registered (cfg_in_c == 16'd0) for row_start_slice
+    reg [15:0] ga_k1_r;        // precomputed ga_k0 + ga_nch for row_start_slice
+    reg [15:0] ga_rem_k_r;     // precomputed remaining K after current slice
+    reg        ga_has_more_k_r;// precomputed (ga_rem_k_r != 0)
+    reg [15:0] row_kslen_r;    // precomputed row_ksend - row_ks0
+    reg        is_deconv_r;    // registered (cfg_op_type == 8'd6)
+    reg [1:0]  dec_sh_h_r, dec_sh_w_r;
+    reg [2:0]  dec_hole_mask_h_r, dec_hole_mask_w_r;
+    reg signed [19:0] dec_org_h_hi_r, dec_org_w_hi_r;
+    reg        giss_fw_run_r;
+    reg        tile_h_is0_r;
+    reg [1:0]  giss_rs_lo2_r;
+    reg        giss_le128_r;
+    reg [3:0]  giss_left_le64_by_skip_r;
+    reg        ga_left_nz_r;
+    reg        ga_left_le64_r;
+    reg [15:0] ga_next_room_r;
+    reg [15:0] ks0_room_r;
+    reg [ARRAY_SIZE-1:0] dw_nz_bmp_r; // pipelined fallback DW nonzero bitmap for mac1d_lanes
+    reg [7:0]  ob_rem;         // remaining pack bytes: ob_n - ob_i
+    reg [4:0]  ga_f_vld;       // descriptor pipeline: G0->G1a->G1b->BRAM->RD_PIPE->sample
+    reg [4:0]  ga_f_pad;
+    reg [5:0]  ga_f_skip [0:4];
+    reg [6:0]  ga_f_base [0:4]; // first lane this beat fills
+    reg [10:0] ga_f_nelt [0:4]; // elements in the whole read, not this beat
+    reg [4:0]  ga_f_step [0:4]; // dense taps / DW pixels covered by this read
+    reg [3:0]  ga_f_slot [0:4]; // 4-bit destination slot in avec_b[0:15]
+    reg [4:0]  ga_f_tend;       // this beat completes a depthwise tap
+    reg [4:0]  ga_f_cend;       // this beat completes a 3-row DW column
+    // 2-stage shared IFM address pipeline (ifm_a0 -> ifm_a1 -> act_rd_addr)
+    reg        ga_a0_vld, ga_a1_vld;
+    reg        ga_a0_cont, ga_a1_cont;
+    reg [15:0] ga_a0_ch, ga_a1_ch;
+    reg        pv_a0_vld, pv_a1_vld;
+    reg        dw_a0_vld, dw_a0_last, dw_a0_clr, dw_a0_pad;
+    reg        dw_a1_vld, dw_a1_last, dw_a1_clr, dw_a1_pad;
+    reg        dw_iss_pad, dw_mid_pad, dw_ret_pad;
+    reg        dw_mac_vld, dw_mac_clr, dw_mac_last;
+    reg signed [31:0] dw_mac_prod_r [0:ARRAY_SIZE-1];
+    reg [15:0] dw_oh_abs_r, dw_ow_abs_r, dw_oh_rel_r, dw_ow_rel_r, dw_fh_dil_r, dw_fw_dil_r;
+    reg [15:0] pool_oh_abs_r, pool_pix_abs_w_r, pool_oh_rel_r, pool_pix_rel_w_r;
+    reg [15:0] pool_org_h_sh_r, pool_org_w_sw_r;
+    reg signed [DATA_W-1:0] m_act_r  [0:ROW_N-1];
+    reg signed [DATA_W-1:0] m_wgt_r  [0:ROW_N-1];
+    reg signed [31:0]       m_prod_r [0:ROW_N-1];
+    reg [ROW_N-1:0]         row_nz_bmp_r;
+    reg signed [DATA_W-1:0] mac_s1_act0_r, mac_s2_act0_r;
+    reg                     mac_s1_vld, mac_s1_clr;
+    reg                     mac_s2_vld, mac_s2_clr;
+    reg        px_step_busy;
+    reg [3:0]  px_step_idx, px_step_tgt;
+    reg [15:0] px_cur_oh, px_cur_ow;
+    reg [19:0] px_cur_oh_sh, px_cur_ow_sw;
+    reg [31:0] dwl_tap_inc_r;
+    reg [10:0] gs_t_inc_r;
+    reg [31:0] cur_tile_vol_r;
+    reg [4:0]  giss_max_1beat_r;
+    reg [15:0] giss_single_nbyte_r;
+    reg        giss_gt64_r;
+    reg [3:0]  giss_multi_by_skip_r;
+    reg [15:0] giss_left_by_skip_r [0:3];
+    reg signed [16:0] add_op_a_r [0:PPU_N-1];
+    reg signed [16:0] add_op_b_r [0:PPU_N-1];
+    reg signed [16:0] add_op_c_r [0:PPU_N-1];
+    reg signed [16:0] add_op_d_r [0:PPU_N-1];
+    reg signed [33:0] sh_mul17_p0_r [0:PPU_N-1];
+    reg signed [33:0] sh_mul17_p1_r [0:PPU_N-1];
+    reg        av_iss_done, av_s1_vld, av_s2_vld, av_s3_vld;
+    reg [2:0]  av_s1_sub, av_s2_sub, av_s3_sub;
+    reg signed [33:0] av_ra34_r [0:PPU_N-1];
+    reg signed [33:0] av_rb34_r [0:PPU_N-1];
+    reg        av_pf_has_nx_r;
+    reg [ACT_ADDR_W-1:0] av_pf_act_addr_r;
+    reg [WGT_ADDR_W-1:0] av_pf_wgt_addr_r;
+    reg [1:0]  add_cmp_phase;
+    reg [15:0] sh_ofm_oh_r, sh_ofm_ow_r;
+    reg [31:0] sh_ofm_term_h_r, sh_ofm_term_w_r, sh_ofm_base_r;
+    reg [31:0] pv_q_base [0:3];
+    reg        pv_ofm_p0_vld, pv_ofm_p1_vld, pv_ofm_p2_vld;
+    reg [1:0]  pv_ofm_p0_ptr, pv_ofm_p1_ptr, pv_ofm_p2_ptr;
+    reg [31:0] scatter_pix_b_r, scatter_baddr_r;
+    reg [8:0]  scatter_rem_r;
+    reg [6:0]  scatter_srcb_r;
+    reg [4:0]  dw_nch_r;
+    reg [15:0] ifm_a0_r, ifm_a0_c;
+    // keep prevents Vivado from merging + ifm_a1_term_c into an unregistered DSP48E1
+    // MREG->P adder (1.635 ns CLK->P), preserving fast FF outputs on both MACs!
+    (* keep = "true" *) reg [ACT_ADDR_W+1:0] ifm_a1_term_r, ifm_a1_term_c;
+    reg [ACT_ADDR_W+1:0] act_base_elem_r;
+    reg        px_rem_nz_r;
+    reg        px_step_wrap_r;
+    reg signed [18:0] px_cur_oh_abs_sh, px_cur_oh_inb;
+    reg signed [18:0] px_cur_ow_abs_sw, px_cur_ow_inb, px_cur_ow_inb_m8, px_cur_ow_inb_m4;
+    reg [6:0]  wst_rem_ch_r;
+    reg        ga_t_last_r;
+    reg [31:0] add_nx_el_r, add_nx_tl_r;
     reg [6:0]  ga_base_r;       // held across the beats of one read
     reg [10:0] ga_nelt_r;
     reg        ga_tend_r;
@@ -509,17 +609,56 @@ module npu_compute #(
     // Continuous cross-pixel DW gather + 3x3 s=1 horizontal column reuse state
     reg [15:0] ga_oh, ga_ow;
     reg [15:0] ga_ic_col;
+    reg signed [18:0] ga_ic_col_abs_r;
     reg        ga_col_done;
     reg [15:0] dw_col_iss;
     reg [15:0] dw_col_smp;
     reg [15:0] dw_col_mac;
+    reg [4:0]  dw_col_diff_r;   // registered (dw_col_smp - dw_col_mac), bounded in 0..7
+    reg [15:0] ga_next_fh_dil_r, ga_next_fw_dil_r;
+    reg [15:0] ga_next_fh0_dil_r, ga_next_fw0_dil_r;
+    reg [15:0] ks0_fh_dil_r, ks0_fw_dil_r;
+    reg        gs_p_done_r;
+    reg        ga_p_last_r;
+    reg [15:0] dw_ch_eff_r;
+    reg [15:0] concat_nx_ch_r;
+    reg [15:0] rsz_in_h_m1_r, rsz_in_w_m1_r;
+    reg [4:0]  pv_tgt_r;
+    reg signed [18:0] ga_cur_dec_oh_r, ga_cur_dec_ow_r;
+    reg signed [19:0] ga_cur_dec_oh_hi_r, ga_cur_dec_ow_hi_r;
+    reg signed [18:0] ga_cur_oh_abs_sh_r, ga_cur_ow_abs_sw_r;
+    reg signed [18:0] ga_cur_oh_inb_r, ga_cur_ow_inb_r, ga_cur_ow_inb_m8_r, ga_cur_ow_inb_m4_r;
+    reg [23:0] sh_ifm_row_stride_r;
+    reg [15:0] sh_ifm_pc_r;
+    reg        pv_vec_ok_r;
+    reg        pv_fast_cache_hit_r;
+    reg [1:0]  av_nbeats_m1_r;
     reg [1:0]  dw_mac_fw, dw_mac_fh;
     reg [15:0] dw_mac_seq;
     // The P packed pixels are consecutive in raster order, so their outputs
     // are contiguous in NHWC and one origin plus row_pv describes them all.
     reg [15:0] grp_oh, grp_ow;
-    reg [15:0] gp_oh [0:7];
-    reg [15:0] gp_ow [0:7];
+    // Pre-folded signed coordinates (eliminates 3-input add/sub chains from G0)
+    reg signed [18:0] gp_dec_oh [0:7];
+    reg signed [18:0] gp_dec_ow [0:7];
+    reg signed [19:0] gp_dec_oh_hi [0:7];
+    reg signed [19:0] gp_dec_ow_hi [0:7];
+    reg [19:0] gp_oh_sh [0:7];
+    reg [19:0] gp_ow_sw [0:7];
+    reg signed [18:0] gp_oh_abs_sh [0:7];
+    reg signed [18:0] gp_ow_abs_sw [0:7];
+    reg signed [18:0] gp_oh_inb    [0:7];
+    reg signed [18:0] gp_ow_inb    [0:7];
+    reg signed [18:0] gp_ow_inb_m8 [0:7];
+    reg signed [18:0] gp_ow_inb_m4 [0:7];
+    reg [19:0] sp_oh_sh_r, sp_ow_sw_r;
+    reg signed [18:0] sp_oh_abs_sh_r, sp_ow_abs_sw_r, sp_oh_inb_r, sp_ow_inb_r;
+    reg signed [18:0] sp_ow_inb_m8_r, sp_ow_inb_m4_r;
+    reg [19:0] ga_oh_sh_r, ga_ow_sw_r, ga_p_sw_r;
+    reg signed [18:0] ga_oh_abs_sh_r, ga_ow_abs_sw_r, ga_oh_inb_r, ga_ow_inb_r, ga_p_abs_sw_r, ga_p_inb_r;
+    reg signed [18:0] ga_p_inb_m8_r, ga_p_inb_m4_r;
+    reg [15:0] ga_tap_end_r;
+    reg        ga_has_more_t_r;
     reg [4:0]  ga_pv;
     reg        row_grp_pf;
     reg [4:0]  pf_pv;
@@ -527,6 +666,12 @@ module npu_compute #(
     reg [15:0] ga_fh, ga_fw;   // issuer's spatial tap
     reg [15:0] ga_fh0, ga_fw0; // spatial tap the chunk starts at
     reg [15:0] ga_next_fh0, ga_next_fw0; // next chunk's starting (fh, fw)
+    // Pre-scaled (fh*dilation_h, fw*dilation_w) tracked incrementally with
+    // ga_fh/ga_fw so row_gather_issue never cascades two DSP48E1s in series.
+    reg [15:0] ga_fh_dil_r, ga_fw_dil_r;
+    reg [15:0] ga_fh0_dil_r, ga_fw0_dil_r;
+    (* max_fanout = 128 *) reg [10:0] mac_koff_r;
+    reg signed [32:0] add_rnd_a_r, add_rnd_b_r;
     reg [15:0] ga_next_tap, ga_next_ch, ga_next_fh, ga_next_fw; // next slice coords
     reg [15:0] ks0_tap_r, ks0_ch_r, ks0_fh_r, ks0_fw_r;         // saved coords at row_ks0
     reg [15:0] ga_tap0;        // first spatial tap of the chunk being gathered
@@ -564,48 +709,74 @@ module npu_compute #(
     wire        wgt_half_cap = cfg_wgt_per_oc[30] && !cfg_wgt_per_oc[31];
     wire [31:0] wgt_cap_bytes = wgt_half_cap ? (eff_wgt_bytes >> 1) : eff_wgt_bytes;
     wire [31:0] row_one_oc_bytes = k_depth_cfg << (cfg_int16 ? 1 : 0);
-    wire [6:0]  row_dense_grp =
-        ((row_one_oc_bytes << 6) <= wgt_cap_bytes) ? 7'd64 :
-        ((row_one_oc_bytes << 5) <= wgt_cap_bytes) ? 7'd32 :
-        ((row_one_oc_bytes << 4) <= wgt_cap_bytes) ? 7'd16 :
-        ((row_one_oc_bytes << 3) <= wgt_cap_bytes) ? 7'd8  :
-        ((row_one_oc_bytes << 2) <= wgt_cap_bytes) ? 7'd4  :
-        ((row_one_oc_bytes << 1) <= wgt_cap_bytes) ? 7'd2  :
-        ( row_one_oc_bytes       <= wgt_cap_bytes) ? 7'd1  : 7'd0;
-    wire [2:0]  row_dense_sh =
-        ((row_one_oc_bytes << 6) <= wgt_cap_bytes) ? 3'd6 :
-        ((row_one_oc_bytes << 5) <= wgt_cap_bytes) ? 3'd5 :
-        ((row_one_oc_bytes << 4) <= wgt_cap_bytes) ? 3'd4 :
-        ((row_one_oc_bytes << 3) <= wgt_cap_bytes) ? 3'd3 :
-        ((row_one_oc_bytes << 2) <= wgt_cap_bytes) ? 3'd2 :
-        ((row_one_oc_bytes << 1) <= wgt_cap_bytes) ? 3'd1 : 3'd0;
-    wire        is_deconv  = (cfg_op_type == 8'd6);
-    wire        row_kslice = cfg_wgt_per_oc[31] && cfg_wgt_layout
-                           && (cfg_op_type == 8'd0 || cfg_op_type == 8'd2
-                               || cfg_op_type == 8'd6);
-    wire [6:0]  row_group_ch = (cfg_op_type == 8'd1 || row_kslice)
-                              ? ROW_N[6:0] : row_dense_grp;
-    wire [2:0]  row_group_sh = (cfg_op_type == 8'd1 || row_kslice)
-                              ? 3'd6 : row_dense_sh;
+    // Narrow 18-bit capacity compare (max pool 160KB < 256KB) instead of
+    // seven 32-bit shifted comparators, then latch layer-constant row mode
+    // signals on S_IDLE->S_TILE_SETUP so r_eff_desc[31] never drives the
+    // active compute datapath.
+    wire        roc_hi_nz   = (row_one_oc_bytes[31:18] != 14'd0);
+    wire [17:0] roc_b18     = row_one_oc_bytes[17:0];
+    wire [17:0] wcap_b18    = wgt_cap_bytes[17:0];
+    wire        rdg_c_fit64 = !roc_hi_nz && (roc_b18 <= {6'd0, wcap_b18[17:6]});
+    wire        rdg_c_fit32 = !roc_hi_nz && (roc_b18 <= {5'd0, wcap_b18[17:5]});
+    wire        rdg_c_fit16 = !roc_hi_nz && (roc_b18 <= {4'd0, wcap_b18[17:4]});
+    wire        rdg_c_fit8  = !roc_hi_nz && (roc_b18 <= {3'd0, wcap_b18[17:3]});
+    wire        rdg_c_fit4  = !roc_hi_nz && (roc_b18 <= {2'd0, wcap_b18[17:2]});
+    wire        rdg_c_fit2  = !roc_hi_nz && (roc_b18 <= {1'd0, wcap_b18[17:1]});
+    wire        rdg_c_fit1  = !roc_hi_nz && (roc_b18 <= wcap_b18);
+    wire [6:0]  row_dense_grp_c =
+        rdg_c_fit64 ? 7'd64 :
+        rdg_c_fit32 ? 7'd32 :
+        rdg_c_fit16 ? 7'd16 :
+        rdg_c_fit8  ? 7'd8  :
+        rdg_c_fit4  ? 7'd4  :
+        rdg_c_fit2  ? 7'd2  :
+        rdg_c_fit1  ? 7'd1  : 7'd0;
+    wire [2:0]  row_dense_sh_c =
+        rdg_c_fit64 ? 3'd6 :
+        rdg_c_fit32 ? 3'd5 :
+        rdg_c_fit16 ? 3'd4 :
+        rdg_c_fit8  ? 3'd3 :
+        rdg_c_fit4  ? 3'd2 :
+        rdg_c_fit2  ? 3'd1 : 3'd0;
+    wire        is_deconv  = is_deconv_r;
+    wire        row_kslice_c = cfg_wgt_per_oc[31] && cfg_wgt_layout
+                             && (cfg_op_type == 8'd0 || cfg_op_type == 8'd2
+                                 || cfg_op_type == 8'd6);
+    wire [6:0]  row_group_ch_c = (cfg_op_type == 8'd1 || row_kslice_c)
+                               ? ROW_N[6:0] : row_dense_grp_c;
+    wire [2:0]  row_group_sh_c = (cfg_op_type == 8'd1 || row_kslice_c)
+                               ? 3'd6 : row_dense_sh_c;
+    wire        use_row_c = cfg_wgt_layout && !dw_stream_c
+                         && (cfg_op_type == 8'd0 || cfg_op_type == 8'd1
+                             || cfg_op_type == 8'd2 || cfg_op_type == 8'd6)
+                         && (row_k_need != 32'd0)
+                         && (cfg_op_type == 8'd1 || row_dense_grp_c != 7'd0)
+                         && (cfg_op_type == 8'd1 || cfg_op_type == 8'd2
+                             || {16'd0, cfg_in_c} <= (ABUF_WORDS / 2));
+    reg         use_row_r;
+    reg         row_kslice_r;
+    reg  [6:0]  row_group_ch_r;
+    reg  [2:0]  row_group_sh_r;
+    wire        use_row      = use_row_r;
+    wire        row_kslice   = row_kslice_r;
+    wire [6:0]  row_group_ch = row_group_ch_r;
+    wire [2:0]  row_group_sh = row_group_sh_r;
     wire [15:0] row_ks_cap_full = cfg_int16
                                 ? eff_wgt_depth[20:5]
                                 : eff_wgt_depth[19:4];
     wire [15:0] row_ks_cap = cfg_ks_pp_en ? {1'b0, row_ks_cap_full[15:1]}
                                           : row_ks_cap_full;
     assign wgt_k_start = row_ks0;
-    // FC is the same dot product as 1x1 conv. Its input vector may be longer
-    // than one abuf bank; the row then slices that vector and accumulates.
-    // Deconv (op_type=6) uses the exact same 64-lane K-major row engine with
-    // zero-insertion input coordinate mapping when cfg_wgt_layout=1.
-    wire        use_row = cfg_wgt_layout && !dw_stream
-                       && (cfg_op_type == 8'd0 || cfg_op_type == 8'd1
-                           || cfg_op_type == 8'd2 || cfg_op_type == 8'd6)
-                       && (row_k_need != 32'd0)
-                       && (cfg_op_type == 8'd1 || row_dense_grp != 7'd0)
-                       && (cfg_op_type == 8'd1 || cfg_op_type == 8'd2
-                           || {16'd0, cfg_in_c} <= (ABUF_WORDS / 2));
     wire [6:0]  param_nch = row_nch;
-    wire [8:0]  param_tgt = ({2'd0, param_nch} + 9'd3) >> 2; // ceil(nch / 4) 512b beats
+    reg  [8:0]  param_tgt_r;
+    wire [8:0]  param_tgt = param_tgt_r; // pre-registered ceil(nch / 4) 512b beats
+    reg         pool_cnt_nz_r;
+    reg  [4:0]  ga_p_rem_r;
+    reg  [3:0]  giss_dw_rem4_r, row_pv_rem4_r;
+    reg         giss_dw_fits_1b_r, giss_dw_is1_r, giss_dw_le4_r;
+    reg         row_pv_fits_1b_r, row_pv_is1_r, row_pv_le4_r;
+    reg  [15:0] giss_boff0_rc_lut_r, giss_boff1_rc_lut_r;
+    reg  [15:0] giss_multi_rc_lut_r, giss_le64_rc_lut_r;
     wire        param_feed_busy = bg_push_on || row_ppu || row_drain;
     wire        param_ready = !param_pend && !pc_rd_pipe[0] && !pc_rd_pipe[1]
                             && (cache_issue >= param_tgt)
@@ -616,11 +787,10 @@ module npu_compute #(
                             && (state == S_ROW_WGT || state == S_ROW_GRP
                                 || state == S_ROW_FILL
                                 || state == S_ROW_MAC || state == S_ROW_PUSH);
-    wire        dw_col_mode = row_dw && (row_pix == 5'd1)
-                            && (cfg_kernel_h == 8'd3) && (cfg_kernel_w == 8'd3)
-                            && (cfg_stride_w == 8'd1) && (cfg_dilation_w == 8'd1)
-                            && (out_tile_w >= 16'd2);
-    wire        dw_stream_1p = row_dw && !dw_col_mode && (row_pix == 5'd1);
+    // Registered per-tile DW row-engine mode flags (latched in S_OC_SETUP
+    // row_init; breaks combinational out_tile_w -> dw_col_mode -> ga_* path).
+    reg         dw_col_mode;
+    reg         dw_stream_1p;
     wire [15:0] dw_cur_col_w = dw_col_mac + {14'd0, dw_mac_fw};
     // Oldest 3x3 column still needed by the current or any subsequent pixel:
     // columns dw_col_mac+1 and dw_col_mac+2 are reused by the next pixel on the
@@ -628,14 +798,16 @@ module npu_compute #(
     wire [15:0] dw_oldest_col_w = (sp_ow + 16'd1 >= out_tile_w)
                                 ? ((state == S_ROW_PUSH) ? (dw_col_mac + 16'd3) : dw_cur_col_w)
                                 : (dw_col_mac + ((dw_mac_fw != 2'd0) ? 16'd1 : 16'd0));
+    reg  [15:0] dw_oldest_col_r;
     wire signed [15:0] dw_smp_ahead_w = $signed(dw_col_smp - dw_cur_col_w);
-    wire signed [15:0] dw_iss_ahead_w = $signed(dw_col_iss - dw_oldest_col_w);
+    wire signed [15:0] dw_iss_ahead_w = $signed(dw_col_iss - dw_oldest_col_r);
     wire signed [15:0] dw_1p_smp_w    = $signed(gs_t - dw_mac_seq);
     wire signed [15:0] dw_1p_iss_w    = $signed(ga_t - dw_mac_seq);
     wire [15:0] dw_ch_base = oc_group << COL_W;
-    wire [4:0]  dw_nch     = ((dw_ch_base + ARRAY_SIZE_16) > cfg_out_c)
+    wire [4:0]  dw_nch_c   = ((dw_ch_base + ARRAY_SIZE_16) > cfg_out_c)
                            ? (cfg_out_c - dw_ch_base)
                            : ARRAY_SIZE[4:0];
+    wire [4:0]  dw_nch     = dw_nch_r;
 
     // ─── Pool global-pool streaming detect ───
     // Same SRAM-capacity problem as dw_stream but on the Pool path
@@ -643,15 +815,19 @@ module npu_compute #(
     // 12288-word act SRAM; int8 6272 fits). Same 16-channel slice
     // streaming; Pool has no weights so the reload only refetches the
     // act slice.
-    wire        pool_stream = (cfg_op_type == 8'd3) && global_pool
-                           && (cfg_tile_h == 16'd0)
-                           && (dws_total_words > `IFM_DEPTH);
-    wire        pool_vec_aligned = cfg_int16
-                                 ? ((cfg_out_c >= 16'd32) && (cfg_out_c[4:0] == 5'd0))
-                                 : ((cfg_out_c >= 16'd64) && (cfg_out_c[5:0] == 6'd0));
-    wire        pool_vec_stream  = pool_stream && pool_vec_aligned
-                                 && (cfg_in_h <= 16'd16) && (cfg_in_w <= 16'd16);
-    wire        slice_stream = dw_stream | pool_stream;
+    wire        pool_stream_c      = (cfg_op_type == 8'd3) && global_pool
+                                  && (cfg_tile_h == 16'd0)
+                                  && (dws_total_words > `IFM_DEPTH);
+    wire        pool_vec_aligned_c = cfg_int16
+                                  ? ((cfg_out_c >= 16'd32) && (cfg_out_c[4:0] == 5'd0))
+                                  : ((cfg_out_c >= 16'd64) && (cfg_out_c[5:0] == 6'd0));
+    wire        pool_vec_stream_c  = pool_stream_c && pool_vec_aligned_c
+                                  && (cfg_in_h <= 16'd16) && (cfg_in_w <= 16'd16);
+    reg         pool_vec_aligned_r, pool_vec_stream_r;
+    wire        pool_stream      = pool_stream_r;
+    wire        pool_vec_aligned = pool_vec_aligned_r;
+    wire        pool_vec_stream  = pool_vec_stream_r;
+    wire        slice_stream     = dw_stream | pool_stream;
     wire        resize_mode   = cfg_resize_cfg[0];   // 0=nearest, 1=bilinear
     // ─── Concat state ───
     wire [15:0] concat_offset  = cfg_concat_cfg[15:0];
@@ -665,30 +841,44 @@ module npu_compute #(
     reg [15:0]             pool_ch;          // Current channel
     reg [7:0]              pool_kh, pool_kw; // Effective kernel size
     reg [7:0]              pool_sh, pool_sw; // Effective stride
-    reg [1:0]              pool_rd_phase;    // SRAM read phasing
+    reg [2:0]              pool_rd_phase;    // SRAM read phasing (a0 -> a1 -> issue -> wait -> cap)
     reg [1:0]              pool_wb_phase;    // Writeback phasing
     reg [ACT_ADDR_W-1:0]  pool_wb_addr;     // Writeback word address
     reg [1:0]              pool_wb_bytesel;  // Writeback byte select
     reg [15:0]             pool_wb_byte;     // PPU output to write
     reg [15:0]             pool_vec_ch_base;
     reg [6:0]              pool_vec_div_lane;
+    // 5-stage pipelined AvgPool reciprocal divider (breaks 14.4 ns racc->racc_sh path)
+    reg                    pd_iss_done, pd_wb_done;
+    reg                    pd_s0_vld, pd_s1_vld, pd_s2_vld, pd_s3_vld, pd_s4_vld;
+    reg                    pd_s0_last, pd_s1_last, pd_s2_last, pd_s3_last, pd_s4_last;
+    reg [5:0]              pd_s0_lane, pd_s1_lane, pd_s2_lane, pd_s3_lane, pd_s4_lane;
+    reg signed [ACC_W-1:0] pd_s0_src;
+    reg                    pd_s1_neg, pd_s2_neg, pd_s3_neg;
+    reg                    pd_s1_is1, pd_s2_is1, pd_s3_is1;
+    reg signed [ACC_W-1:0] pd_s1_src, pd_s2_src, pd_s3_src;
+    reg [31:0]             pd_s1_rnd, pd_s2_rnd;
+    reg [31:0]             pd_s1_rcp;
+    reg [31:0]             pd_s2_p00, pd_s2_p01, pd_s2_p10, pd_s2_p11;
+    reg [31:0]             pd_s3_quot;
+    reg signed [ACC_W-1:0] pd_s4_res;
     reg [2:0]              pool_vec_pix_idx;
     reg [2:0]              pool_vec_batch_n;
-    // 2-stage 1-tap/cyc IFM read pipeline + 4-entry background PPU/WB queue for Vector Pool
-    reg [1:0]              pv_f_vld;
-    reg [1:0]              pv_f_oob;
-    reg [2:0]              pv_f_pix  [0:1];
-    reg [1:0]              pv_f_pend;
-    reg [1:0]              pv_f_bend;
-    reg [15:0]             pv_f_oh   [0:1];
-    reg [15:0]             pv_f_ow   [0:1];
-    reg [2:0]              pv_f_bn   [0:1];
+    // 5-stage 1-tap/cyc IFM read pipeline (A0->A1->SRAM->BRAM->RD_PIPE) + 4-entry PPU/WB queue
+    reg [4:0]              pv_f_vld;
+    reg [4:0]              pv_f_oob;
+    reg [2:0]              pv_f_pix  [0:4];
+    reg [4:0]              pv_f_pend;
+    reg [4:0]              pv_f_bend;
+    reg [15:0]             pv_f_oh   [0:4];
+    reg [15:0]             pv_f_ow   [0:4];
+    reg [2:0]              pv_f_bn   [0:4];
     reg [1:0]              pv_b_cd;
     reg                    pv_chgrp_done;
     reg [15:0]             pv_div_oh, pv_div_ow;
     reg [15:0]             pv_q_oh   [0:3];
     reg [15:0]             pv_q_ow   [0:3];
-    reg [2:0]              pv_q_bn   [0:3];
+    reg [6:0]              pv_q_bch  [0:3];
     reg [3:0]              pv_q_nb   [0:3];
     reg [1:0]              pv_q_wptr, pv_q_rptr;
     reg [2:0]              pv_q_cnt, pv_inflight_cnt;
@@ -696,10 +886,13 @@ module npu_compute #(
     // Narrow-channel INT8 max-pool fills the 64-lane vector with adjacent
     // output pixels: 4x16ch or 2x32ch. Each source pixel still uses one wide
     // SRAM read, but comparison, PPU, and writeback are shared by the batch.
-    wire [2:0] pool_vec_pix_cap =
+    wire [2:0] pool_vec_pix_cap_c =
         (!cfg_int16 && cfg_out_c == 16'd16) ? 3'd4 :
         (!cfg_int16 && cfg_out_c == 16'd32) ? 3'd2 : 3'd1;
-    wire       pool_vec_multi = (pool_vec_pix_cap != 3'd1);
+    reg  [2:0] pool_vec_pix_cap_r;
+    reg        pool_vec_multi_r;
+    wire [2:0] pool_vec_pix_cap = pool_vec_pix_cap_r;
+    wire       pool_vec_multi   = pool_vec_multi_r;
 
     // ─── Eltwise Add / Mul / Concat state ───
     reg [14:0] add_M_A, add_M_B;
@@ -713,7 +906,7 @@ module npu_compute #(
     reg [15:0] concat_pixel_cnt;  // pixel = elem_cnt / in_c
     reg [15:0] concat_ch_cnt;     // ch = elem_cnt % in_c
     reg [31:0] add_total_elems;   // H * W * C
-    reg [1:0]  add_rd_phase;      // SRAM read phasing
+    reg [2:0]  add_rd_phase;      // SRAM read phasing (up to 0..4 for RD_PIPE=1)
     reg [1:0]  add_param_phase;   // Param read phasing
     reg [1:0]  add_param_idx;     // Which param word (0..3)
     reg [1:0]  add_wb_phase;      // Writeback phasing
@@ -753,7 +946,7 @@ module npu_compute #(
     reg signed [ACC_W-1:0] rsz_v00, rsz_v01, rsz_v10, rsz_v11;
     reg [7:0]              rsz_frac_h, rsz_frac_w;
     reg [15:0]             rsz_ih0, rsz_iw0, rsz_ih1, rsz_iw1;
-    reg [1:0]              rsz_rd_phase;
+    reg [2:0]              rsz_rd_phase;
     reg [1:0]              rsz_wb_phase;
     reg [ACT_ADDR_W-1:0]   rsz_wb_addr;
     reg [1:0]              rsz_wb_bytesel;
@@ -767,6 +960,8 @@ module npu_compute #(
     reg [15:0]             ga_k_base;
     reg [71:0]             rsz_tile_q40_h, rsz_tile_q40_w;
     reg [71:0]             rsz_cur_q40_h,  rsz_cur_q40_w;
+    reg [15:0]             rsz_pf_ow;
+    reg                    rsz_pf_wrap_r,  rsz_wrap_r;
     // Tile-origin hoist
     reg [15:0]             rsz_tile_ih_origin;  // first input row used by this output tile
     reg [15:0]             rsz_tile_iw_origin;  // first input column used by this output tile
@@ -795,42 +990,114 @@ module npu_compute #(
     endfunction
 
     // ─── Control & banked-memory write-port wires ───
-    wire [4:0]  grp_pv_raw_w = (px_remaining >= {11'd0, row_pix})
-                             ? row_pix : px_remaining[4:0];
-    wire [15:0] grp_room_w   = out_tile_w - sp_ow;
-    wire [4:0]  grp_pv_w     = (row_dw && (grp_room_w < {11'd0, grp_pv_raw_w}))
-                             ? grp_room_w[4:0] : grp_pv_raw_w;
-    wire [19:0] grp_w8_w     = {1'b0, out_tile_w, 3'b000};
-    wire [19:0] grp_w4_w     = {2'd0, out_tile_w, 2'b00};
-    wire [19:0] grp_w2_w     = {3'd0, out_tile_w, 1'b0};
-    wire [19:0] grp_w1_w     = {4'd0, out_tile_w};
-    wire [15:0] gp_nx_oh_w [0:7];
-    wire [15:0] gp_nx_ow_w [0:7];
-    wire [15:0] sp_nx_oh_w, sp_nx_ow_w;
-    genvar gq;
-    generate
-        for (gq = 0; gq < 9; gq = gq + 1) begin : g_grp_nx_coords
-            wire [4:0]  q_eff_w  = (gq == 8) ? grp_pv_w
-                                 : (gq == 0) ? 5'd0
-                                 : ((grp_pv_w < gq[4:0]) ? grp_pv_w : gq[4:0]);
-            wire [19:0] ow_sum_w = {4'd0, sp_ow} + {15'd0, q_eff_w};
-            wire        qb3_w    = (ow_sum_w >= grp_w8_w);
-            wire [19:0] qr3_w    = qb3_w ? (ow_sum_w - grp_w8_w) : ow_sum_w;
-            wire        qb2_w    = (qr3_w >= grp_w4_w);
-            wire [19:0] qr2_w    = qb2_w ? (qr3_w - grp_w4_w) : qr3_w;
-            wire        qb1_w    = (qr2_w >= grp_w2_w);
-            wire [19:0] qr1_w    = qb1_w ? (qr2_w - grp_w2_w) : qr2_w;
-            wire        qb0_w    = (qr1_w >= grp_w1_w);
-            wire [19:0] qr0_w    = qb0_w ? (qr1_w - grp_w1_w) : qr1_w;
-            if (gq < 8) begin : g_pix
-                assign gp_nx_oh_w[gq] = sp_oh + {12'd0, qb3_w, qb2_w, qb1_w, qb0_w};
-                assign gp_nx_ow_w[gq] = qr0_w[15:0];
-            end else begin : g_sp
-                assign sp_nx_oh_w = sp_oh + {12'd0, qb3_w, qb2_w, qb1_w, qb0_w};
-                assign sp_nx_ow_w = qr0_w[15:0];
-            end
+    // 3-way 5-bit parallel min for grp_pv_w (eliminates two serial 16-bit CARRY4 compares)
+    wire [4:0]  grp_px_c5_w   = (|px_remaining[15:5]) ? 5'd16 : px_remaining[4:0];
+    wire [15:0] grp_room_w    = out_tile_w - sp_ow;
+    wire [4:0]  grp_rm_c5_w   = (!row_dw || |grp_room_w[15:5]) ? 5'd16 : grp_room_w[4:0];
+    wire        gpv_pix_le_px = (row_pix <= grp_px_c5_w);
+    wire        gpv_pix_le_rm = (row_pix <= grp_rm_c5_w);
+    wire        gpv_px_le_rm  = (grp_px_c5_w <= grp_rm_c5_w);
+    wire [4:0]  grp_pv_w      = (gpv_pix_le_px && gpv_pix_le_rm) ? row_pix
+                              : gpv_px_le_rm                     ? grp_px_c5_w
+                                                                 : grp_rm_c5_w;
+
+    // 1-pixel/cycle coordinate stepper wires (registered px_step_wrap_r + 1-adder incremental coords)
+    wire [15:0] px_step_nx_oh_w  = px_step_wrap_r ? (px_cur_oh + 16'd1) : px_cur_oh;
+    wire [15:0] px_step_nx_ow_w  = px_step_wrap_r ? 16'd0               : (px_cur_ow + 16'd1);
+    wire [19:0] px_step_nx_oh_sh = px_step_wrap_r ? (px_cur_oh_sh + {12'd0, cfg_stride_h}) : px_cur_oh_sh;
+    wire [19:0] px_step_nx_ow_sw = px_step_wrap_r ? 20'd0 : (px_cur_ow_sw + {12'd0, cfg_stride_w});
+    wire signed [18:0] px_step_nx_oh_abs_sh = px_step_wrap_r ? (px_cur_oh_abs_sh + $signed({11'd0, cfg_stride_h})) : px_cur_oh_abs_sh;
+    wire signed [18:0] px_step_nx_oh_inb    = px_step_wrap_r ? (px_cur_oh_inb    - $signed({11'd0, cfg_stride_h})) : px_cur_oh_inb;
+    wire signed [18:0] px_step_nx_ow_abs_sw = px_step_wrap_r ? org_w_sub_pl_r      : (px_cur_ow_abs_sw + $signed({11'd0, cfg_stride_w}));
+    wire signed [18:0] px_step_nx_ow_inb    = px_step_wrap_r ? inw_sub_org_pl_r    : (px_cur_ow_inb    - $signed({11'd0, cfg_stride_w}));
+    wire signed [18:0] px_step_nx_ow_inb_m8 = px_step_wrap_r ? inw_sub_org_pl_m8_r : (px_cur_ow_inb_m8 - $signed({11'd0, cfg_stride_w}));
+    wire signed [18:0] px_step_nx_ow_inb_m4 = px_step_wrap_r ? inw_sub_org_pl_m4_r : (px_cur_ow_inb_m4 - $signed({11'd0, cfg_stride_w}));
+    // Parallel Deconv coordinate pre-adds (breaks px_step_wrap_w -> CARRY4 -> CARRY4 cascade)
+    wire signed [18:0] px_dec_oh_c     = dec_org_h_add_pt_r + $signed({3'd0, px_cur_oh});
+    wire signed [18:0] px_dec_oh_p1    = dec_org_h_add_pt_r + $signed({3'd0, px_cur_oh}) + 19'sd1;
+    wire signed [19:0] px_dec_oh_hi_c  = dec_org_h_hi_r     + $signed({4'd0, px_cur_oh});
+    wire signed [19:0] px_dec_oh_hi_p1 = dec_org_h_hi_r     + $signed({4'd0, px_cur_oh}) + 20'sd1;
+    wire signed [18:0] px_dec_ow_p1    = dec_org_w_add_pl_r + $signed({3'd0, px_cur_ow}) + 19'sd1;
+    wire signed [19:0] px_dec_ow_hi_p1 = dec_org_w_hi_r     + $signed({4'd0, px_cur_ow}) + 20'sd1;
+    // Stage-3->4 pre-registered gather sample attributes (removes row_slice & CARRY4 from Stage 4!)
+    reg        ga_f_fit0_r;
+    reg [6:0]  ga_f_take_b0_r;
+    reg [6:0]  ga_f_take_el0_r;
+    reg [11:0] ga_f_rem0_r;
+    reg        ga_f_rem0_le64_r;
+    reg        gs_left_le64_r;
+
+    // Precomputed tile-constant stride products & pad-folded offsets
+    // (settled >=1 cycle before any gather/DW/Pool coordinate calculation;
+    // removes DSP48E1s and multi-adder chains from G0 critical path).
+    reg signed [18:0] inh_add_pt_r;
+    reg signed [18:0] inw_add_pl_r;
+    reg signed [18:0] inw_add_pl_m8_r;
+    reg signed [18:0] inw_add_pl_m4_r;
+    reg signed [18:0] org_h_sh_r;
+    reg signed [18:0] org_w_sw_r;
+    reg signed [18:0] org_h_sub_pt_r;
+    reg signed [18:0] org_w_sub_pl_r;
+    reg signed [18:0] inh_sub_org_pt_r;
+    reg signed [18:0] inw_sub_org_pl_r;
+    reg signed [18:0] inw_sub_org_pl_m8_r;
+    reg signed [18:0] inw_sub_org_pl_m4_r;
+    reg signed [18:0] dec_org_h_add_pt_r;
+    reg signed [18:0] dec_org_w_add_pl_r;
+    wire signed [18:0] tile_org_h_s19 = external_origin_active
+                                      ? {{2{external_origin_h[16]}}, external_origin_h}
+                                      : $signed({3'd0, tile_oh_origin});
+    wire signed [18:0] tile_org_w_s19 = external_origin_active
+                                      ? {{2{external_origin_w[16]}}, external_origin_w}
+                                      : $signed({3'd0, tile_ow_origin});
+    wire signed [27:0] org_h_sh_p28 = tile_org_h_s19 * $signed({1'b0, cfg_stride_h});
+    wire signed [27:0] org_w_sw_p28 = tile_org_w_s19 * $signed({1'b0, cfg_stride_w});
+    wire [15:0] giss_ch_bytes_w = (row_dw ? {9'd0, row_nch} : cfg_in_c) << (cfg_int16 ? 1 : 0);
+    wire [4:0]  giss_max_1b_w   = (giss_ch_bytes_w <= 16'd7)  ? 5'd8
+                                : (giss_ch_bytes_w <= 16'd8)  ? 5'd7
+                                : (giss_ch_bytes_w <= 16'd10) ? 5'd6
+                                : (giss_ch_bytes_w <= 16'd12) ? 5'd5
+                                : (giss_ch_bytes_w <= 16'd15) ? 5'd4
+                                : (giss_ch_bytes_w <= 16'd20) ? 5'd3
+                                : (giss_ch_bytes_w <= 16'd30) ? 5'd2
+                                                              : 5'd1;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            inh_add_pt_r       <= 19'sd0;
+            inw_add_pl_r       <= 19'sd0;
+            inw_add_pl_m8_r    <= 19'sd0;
+            inw_add_pl_m4_r    <= 19'sd0;
+            org_h_sh_r         <= 19'sd0;
+            org_w_sw_r         <= 19'sd0;
+            org_h_sub_pt_r     <= 19'sd0;
+            org_w_sub_pl_r     <= 19'sd0;
+            inh_sub_org_pt_r   <= 19'sd0;
+            inw_sub_org_pl_r   <= 19'sd0;
+            inw_sub_org_pl_m8_r <= 19'sd0;
+            inw_sub_org_pl_m4_r <= 19'sd0;
+            dec_org_h_add_pt_r <= 19'sd0;
+            dec_org_w_add_pl_r <= 19'sd0;
+            giss_max_1beat_r   <= 5'd1;
+            cur_tile_vol_r     <= 32'd0;
+        end else begin
+            inh_add_pt_r       <= $signed({3'd0, cfg_in_h}) + $signed({11'd0, cfg_pad_top});
+            inw_add_pl_r       <= $signed({3'd0, cfg_in_w}) + $signed({11'd0, cfg_pad_left});
+            inw_add_pl_m8_r    <= $signed({3'd0, cfg_in_w}) + $signed({11'd0, cfg_pad_left}) - 19'sd8;
+            inw_add_pl_m4_r    <= $signed({3'd0, cfg_in_w}) + $signed({11'd0, cfg_pad_left}) - 19'sd4;
+            org_h_sh_r         <= org_h_sh_p28[18:0];
+            org_w_sw_r         <= org_w_sw_p28[18:0];
+            org_h_sub_pt_r     <= org_h_sh_r - $signed({11'd0, cfg_pad_top});
+            org_w_sub_pl_r     <= org_w_sw_r - $signed({11'd0, cfg_pad_left});
+            inh_sub_org_pt_r   <= inh_add_pt_r    - org_h_sh_r;
+            inw_sub_org_pl_r   <= inw_add_pl_r    - org_w_sw_r;
+            inw_sub_org_pl_m8_r <= inw_add_pl_m8_r - org_w_sw_r;
+            inw_sub_org_pl_m4_r <= inw_add_pl_m4_r - org_w_sw_r;
+            dec_org_h_add_pt_r <= tile_org_h_s19 + $signed({11'd0, cfg_pad_top});
+            dec_org_w_add_pl_r <= tile_org_w_s19 + $signed({11'd0, cfg_pad_left});
+            giss_max_1beat_r   <= giss_max_1b_w;
+            cur_tile_vol_r     <= cur_tile_vol_w;
         end
-    endgenerate
+    end
 
     wire [6:0]  pv_nch_w        = cfg_int16 ? 7'd32
                                 : (pool_vec_multi ? cfg_out_c[6:0] : 7'd64);
@@ -875,8 +1142,8 @@ module npu_compute #(
         for (gp_bl = 0; gp_bl < PPU_N; gp_bl = gp_bl + 1) begin : g_pc_ridx
             wire [5:0] bgl_i = {bg_push_sub, gp_bl[3:0]};
             wire [5:0] bg_ch = (!use_row)
-                             ? ((pool_vec_multi && cfg_out_c == 16'd16) ? {2'd0, bgl_i[3:0]}
-                                : ((pool_vec_multi && cfg_out_c == 16'd32) ? {1'b0, bgl_i[4:0]} : bgl_i))
+                             ? (pool_vec_pix_cap[2] ? {2'd0, bgl_i[3:0]}
+                                : (pool_vec_pix_cap[1] ? {1'b0, bgl_i[4:0]} : bgl_i))
                              : ((row_pix_sh == 3'd0) ? bgl_i : {1'b0, lane_c_r[bgl_i][4:0]});
             assign pc_ridx_flat_w[6*gp_bl +: 6] = bg_push_on               ? bg_ch
                                                 : (state == S_RSZ_VEC_PPU) ? {vec_ppu_sub[1:0], gp_bl[3:0]}
@@ -901,16 +1168,16 @@ module npu_compute #(
     );
 
     // ─── Banked Row Memories (64 independent single-write-port banks) ───
-    wire        wrow_we_any_w = rst_n && wst_f_vld[1];
-    wire [5:0]  wrow_wr_k_w   = wst_f_k[1][5:0];
-    wire [6:0]  wrow_wr_c0_w  = wst_f_c0[1];
-    wire [6:0]  wrow_wr_nch_w = wst_f_nch[1];
-    wire [1:0]  wrow_wr_sk_w  = wst_f_skip[1];
+    wire        wrow_we_any_w = rst_n && wst_f_vld[2];
+    wire [5:0]  wrow_wr_k_w   = wst_f_k[2][5:0];
+    wire [6:0]  wrow_wr_c0_w  = wst_f_c0[2];
+    wire [6:0]  wrow_wr_nch_w = wst_f_nch[2];
+    wire [1:0]  wrow_wr_sk_w  = wst_f_skip[2];
 
     // OC-major / stream DW reuses wrow_b[0..31][0..63] (8 channels × up to 256 taps),
     // eliminating the external 8×256×16-bit async-reset npu_dw_bank register array.
     wire        dw_wgt_we_w   = rst_n && (state == S_DW_WGT_LOAD)
-                             && (dw_init_phase == 2'd2) && dw_read_issued;
+                             && (dw_init_phase == 2'd2) && (dw_wgt_wait == 2'd2);
     wire [1:0]  dw_wgt_bs16_w = {dw_cnt[0], 1'b0} + dw_wgt_bsel_base;
     wire [1:0]  dw_wgt_bs8_w  = dw_cnt[1:0] + dw_wgt_bsel_base;
     wire signed [DATA_W-1:0] dw_wgt_val_w = cfg_int16
@@ -920,26 +1187,45 @@ module npu_compute #(
            (dw_wgt_bs8_w == 2'd2) ? {{8{wgt_rd_data[23]}}, wgt_rd_data[23:16]} :
                                     {{8{wgt_rd_data[31]}}, wgt_rd_data[31:24]});
 
-    wire        ga_smp_en_w   = rst_n && ga_f_vld[1];
-    wire [15:0] gs_nelt_w     = row_dw ? {5'd0, ga_f_nelt[1]}
-                              : (row_slice ? ga_nch : {5'd0, ga_f_nelt[1]});
-    wire [31:0] gs_left_w     = (gs_left != 16'd0) ? {16'd0, gs_left}
-                              : (cfg_int16 ? {15'd0, gs_nelt_w, 1'b0}
-                                           : {16'd0, gs_nelt_w});
-    wire [31:0] gs_avail_w    = 32'd64 - {30'd0, ga_f_skip[1][1:0]};
-    wire [31:0] gs_take_b_w   = (gs_left_w <= gs_avail_w) ? gs_left_w : gs_avail_w;
-    wire [6:0]  gs_take_el_w  = cfg_int16 ? gs_take_b_w[7:1] : gs_take_b_w[6:0];
-    // Shared row_dw ? dwl_tap : gs_t * cfg_in_c multiplier (row_dw is static per layer)
-    wire [31:0] row_tap_inc_prod_w = {16'd0, row_dw ? dwl_tap : gs_t} * {16'd0, cfg_in_c};
-    wire [31:0] gs_dbase_w    = row_dw
-        ? {25'd0, ga_f_base[1]}
-        : ((({31'd0, ga_bank} << row_pix_sh) + {27'd0, gs_p}) << row_bank_sh)
-          + row_tap_inc_prod_w;
-    wire [10:0] gs_dst0_w     = gs_dbase_w[10:0] + gs_e[10:0];
+    // Stage-3 -> Stage-4 pre-registered gather sample attributes (removes row_slice
+    // and 16-bit CARRY4 compare from Stage 4 abuf/avec write-enable and gs_e/gs_left!)
+    wire [11:0] ga_s3_totb_w    = cfg_int16 ? {ga_f_nelt[3], 1'b0} : {1'b0, ga_f_nelt[3]};
+    wire [6:0]  ga_s3_avail7_w  = 7'd64 - {5'd0, ga_f_skip[3][1:0]};
+    wire        ga_s3_fit0_w    = !(|ga_s3_totb_w[11:7]) && (ga_s3_totb_w[6:0] <= ga_s3_avail7_w);
+    wire [6:0]  ga_s3_take_b0_w = ga_s3_fit0_w ? ga_s3_totb_w[6:0] : ga_s3_avail7_w;
+    wire [6:0]  ga_s3_take_el0_w= cfg_int16 ? {1'b0, ga_s3_take_b0_w[6:1]} : ga_s3_take_b0_w;
+    wire [11:0] ga_s3_rem0_w    = ga_s3_totb_w - {5'd0, ga_s3_avail7_w};
 
-    wire [15:0] mac_koff_w    = row_ki - row_kc0;
+    wire        ga_smp_en_w       = rst_n && ga_f_vld[4];
+    wire        gs_fit_w          = gs_cont_r ? gs_left_le64_r : ga_f_fit0_r;
+    wire [6:0]  gs_take_b7_w      = gs_cont_r
+                                  ? (gs_left_le64_r ? gs_left[6:0] : 7'd64)
+                                  : ga_f_take_b0_r;
+    wire [6:0]  gs_take_el_w      = gs_cont_r
+                                  ? (gs_left_le64_r ? (cfg_int16 ? {1'b0, gs_left[6:1]} : gs_left[6:0])
+                                                    : (cfg_int16 ? 7'd32 : 7'd64))
+                                  : ga_f_take_el0_r;
+    wire [15:0] gs_left_nxt_w     = gs_cont_r ? (gs_left - 16'd64) : {4'd0, ga_f_rem0_r};
+    wire        gs_left_le64_nxt_w= gs_cont_r ? (gs_left <= 16'd128) : ga_f_rem0_le64_r;
+    // Zero-DSP incremental tap*in_c accumulators (gs_t_inc_r for Conv, dwl_tap_inc_r for DW).
+    // Since row_pix_sh is in {0..3} and row_bank_sh = 10 - row_pix_sh >= 7 ALWAYS,
+    // ((ga_bank << row_pix_sh) + gs_p) << row_bank_sh has bits [6:0] identically 0!
+    // Splitting bits [6:0] out removes row_pix_sh/ga_bank/gs_p and 2 CARRY4s from
+    // act_rot_b -> rotl512_b -> abuf_mem/avec_mem!
+    wire [3:0] gs_bank_p_hi_w =
+        (row_pix_sh == 3'd0) ? {ga_bank, 3'd0} :
+        (row_pix_sh == 3'd1) ? {ga_bank, gs_p[0],   2'd0} :
+        (row_pix_sh == 3'd2) ? {ga_bank, gs_p[1:0], 1'd0} :
+                               {ga_bank, gs_p[2:0]};
+    wire [6:0] gs_dbase_lo7_w  = row_dw ? ga_f_base[4] : gs_t_inc_r[6:0];
+    wire [3:0] gs_dbase_hi4_w  = row_dw ? 4'd0 : (gs_bank_p_hi_w + gs_t_inc_r[10:7]);
+    wire [7:0] gs_dst0_lo7_c_w = {1'b0, gs_dbase_lo7_w} + {1'b0, gs_e[6:0]};
+    wire [10:0] gs_dst0_w      = { gs_dbase_hi4_w + gs_e[10:7] + {3'd0, gs_dst0_lo7_c_w[7]},
+                                   gs_dst0_lo7_c_w[6:0] };
+
+    wire [15:0] mac_koff_w    = {5'd0, mac_koff_r};
     wire        mac_step_go_w = row_dw
-        ? (dw_col_mode ? (dw_smp_ahead_w > 16'sd0)
+        ? (dw_col_mode ? (dw_col_diff_r > {3'd0, dw_mac_fw})
                        : (dw_stream_1p ? (dw_1p_smp_w > 16'sd0) : (gs_t > row_ki)))
         : (row_ki < wst_sk || row_wfit);
 
@@ -947,12 +1233,21 @@ module npu_compute #(
                               : (dw_stream_1p ? dw_mac_seq[3:0] : row_ki[3:0]);
     wire [5:0]  wgt_k_m_w     = dw_col_mode ? ({3'd0, dw_mac_fh, 1'b0} + {4'd0, dw_mac_fh} + {4'd0, dw_mac_fw})
                               : row_ki[5:0];
-    wire [4:0]  abuf_rd_a_w [0:7];
-    genvar gl;
+    // Replicate abuf_rd_a across 8 lane groups (8 lanes/group) to cut per-bit
+    // fanout from 1,152 down to 144. Since row_pix_sh is in {0..3} and
+    // row_bank_sh = 10 - row_pix_sh >= 7, a_full[10:6] is a carry-free bit
+    // concatenation (zero CARRY4s, 1 LUT6 level) instead of an 11-bit adder.
+    (* dont_touch = "true" *) wire [4:0] abuf_rd_a_grp [0:7][0:7];
+    genvar gag, gl;
     generate
-        for (gl = 0; gl < 8; gl = gl + 1) begin : g_abuf_addr
-            wire [10:0] a_full = (((({10'd0, mac_bank} << row_pix_sh) + gl[10:0]) << row_bank_sh) + mac_koff_w[10:0]);
-            assign abuf_rd_a_w[gl] = a_full[10:6];
+        for (gag = 0; gag < 8; gag = gag + 1) begin : g_abuf_addr_grp
+            for (gl = 0; gl < 8; gl = gl + 1) begin : g_abuf_addr
+                assign abuf_rd_a_grp[gag][gl] =
+                    (row_pix_sh == 3'd0) ? {mac_bank, mac_koff_r[9:6]} :
+                    (row_pix_sh == 3'd1) ? {mac_bank, gl[0],   mac_koff_r[8:6]} :
+                    (row_pix_sh == 3'd2) ? {mac_bank, gl[1:0], mac_koff_r[7:6]} :
+                                           {mac_bank, gl[2:0], mac_koff_r[6]};
+            end
         end
     endgenerate
 
@@ -978,9 +1273,9 @@ module npu_compute #(
     wire [5:0]   wgt_rot_b = cfg_int16 ? {wrow_wr_c0_w[4:0], 1'b0} : wrow_wr_c0_w[5:0];
     wire [511:0] wgt_aln_w = rotl512_b(wgt_sk_w, wgt_rot_b);
 
-    wire [511:0] act_sk_w  = (ga_f_skip[1][1:0] == 2'd0) ? act_rd_data
-                           : (ga_f_skip[1][1:0] == 2'd1) ? { 8'd0, act_rd_data[511: 8]}
-                           : (ga_f_skip[1][1:0] == 2'd2) ? {16'd0, act_rd_data[511:16]}
+    wire [511:0] act_sk_w  = (ga_f_skip[4][1:0] == 2'd0) ? act_rd_data
+                           : (ga_f_skip[4][1:0] == 2'd1) ? { 8'd0, act_rd_data[511: 8]}
+                           : (ga_f_skip[4][1:0] == 2'd2) ? {16'd0, act_rd_data[511:16]}
                                                          : {24'd0, act_rd_data[511:24]};
     wire [5:0]   act_rot_b = cfg_int16 ? {gs_dst0_w[4:0], 1'b0} : gs_dst0_w[5:0];
     wire [511:0] act_aln_w = rotl512_b(act_sk_w, act_rot_b);
@@ -996,10 +1291,10 @@ module npu_compute #(
 
             assign wrow_rd_w[gb] = wrow_mem[wgt_k_m_w];
             assign avec_rd_w[gb] = avec_mem[dw_slot_m_w];
-            assign abuf_rd_w[gb] = { abuf_mem[abuf_rd_a_w[7]], abuf_mem[abuf_rd_a_w[6]],
-                                     abuf_mem[abuf_rd_a_w[5]], abuf_mem[abuf_rd_a_w[4]],
-                                     abuf_mem[abuf_rd_a_w[3]], abuf_mem[abuf_rd_a_w[2]],
-                                     abuf_mem[abuf_rd_a_w[1]], abuf_mem[abuf_rd_a_w[0]] };
+            assign abuf_rd_w[gb] = { abuf_mem[abuf_rd_a_grp[gb[5:3]][7]], abuf_mem[abuf_rd_a_grp[gb[5:3]][6]],
+                                     abuf_mem[abuf_rd_a_grp[gb[5:3]][5]], abuf_mem[abuf_rd_a_grp[gb[5:3]][4]],
+                                     abuf_mem[abuf_rd_a_grp[gb[5:3]][3]], abuf_mem[abuf_rd_a_grp[gb[5:3]][2]],
+                                     abuf_mem[abuf_rd_a_grp[gb[5:3]][1]], abuf_mem[abuf_rd_a_grp[gb[5:3]][0]] };
             if (gb < 32) begin : g_wrow_dw_rd
                 assign wrow_dw_rd_w[gb] = wrow_mem[dw_tap_idx[5:0]];
             end
@@ -1007,7 +1302,7 @@ module npu_compute #(
             wire signed [DATA_W-1:0] wrow_din_w = cfg_int16
                 ? $signed(wgt_aln_w[16*gb[4:0] +: 16])
                 : {{8{wgt_aln_w[8*gb + 7]}}, wgt_aln_w[8*gb +: 8]};
-            wire signed [DATA_W-1:0] act_din_w  = ga_f_pad[1]
+            wire signed [DATA_W-1:0] act_din_w  = ga_f_pad[4]
                 ? act_pad_val_w
                 : (cfg_int16
                     ? $signed(act_aln_w[16*gb[4:0] +: 16])
@@ -1030,7 +1325,7 @@ module npu_compute #(
             always @(posedge clk) begin
                 if (ga_smp_en_w && row_dw) begin
                     if (act_hit_w)
-                        avec_mem[ga_f_slot[1]] <= act_din_w;
+                        avec_mem[ga_f_slot[4]] <= act_din_w;
                 end
             end
 
@@ -1049,134 +1344,162 @@ module npu_compute #(
     wire [15:0] wiss_ahead_w   = wst_ik - row_ki;
     wire        wiss_go_w      = (wst_ik < wst_kend) && (wiss_ahead_w < WROW_K[15:0]);
     wire [1:0]  wiss_boff_w    = wst_iss_byte[1:0];
-    wire [6:0]  wiss_rem_ch_w  = row_nch - wst_ic;
-    wire [7:0]  wiss_rem_b_w   = cfg_int16 ? ({1'b0, wiss_rem_ch_w} << 1) : {1'b0, wiss_rem_ch_w};
+    wire [7:0]  wiss_rem_b_w   = cfg_int16 ? {wst_rem_ch_r, 1'b0} : {1'b0, wst_rem_ch_r};
     wire [7:0]  wiss_avail_b_w = 8'd64 - {6'd0, wiss_boff_w};
-    wire [7:0]  wiss_take_b_w  = (wiss_rem_b_w <= wiss_avail_b_w) ? wiss_rem_b_w : wiss_avail_b_w;
+    wire [6:0]  wiss_avail_ch_w = cfg_int16 ? wiss_avail_b_w[7:1] : wiss_avail_b_w[6:0];
+    wire        wiss_kend_w    = (wiss_rem_b_w <= wiss_avail_b_w);
+    wire [7:0]  wiss_take_b_w  = wiss_kend_w ? wiss_rem_b_w : wiss_avail_b_w;
     wire [6:0]  wiss_take_ch_w = cfg_int16 ? wiss_take_b_w[7:1] : wiss_take_b_w[6:0];
-    wire        wiss_kend_w    = (wiss_take_b_w == wiss_rem_b_w);
 
     // 1-beat/cycle pipelined DW weight issue wires (shared wst_f_* 2-stage pipe)
-    wire [31:0] dwl_elem_w      = row_tap_inc_prod_w
+    wire [31:0] dwl_elem_w      = dwl_tap_inc_r
                                 + ({16'd0, oc_group} << 6) + {25'd0, wst_ic};
     wire [31:0] dwl_boff_w      = cfg_int16 ? (dwl_elem_w << 1) : dwl_elem_w;
     wire [1:0]  dwl_iss_b2_w    = dwl_boff_w[1:0];
-    wire [6:0]  dwl_iss_rem_ch  = row_nch - wst_ic;
-    wire [7:0]  dwl_iss_rem_b   = cfg_int16 ? ({1'b0, dwl_iss_rem_ch} << 1) : {1'b0, dwl_iss_rem_ch};
+    wire [7:0]  dwl_iss_rem_b   = cfg_int16 ? {wst_rem_ch_r, 1'b0} : {1'b0, wst_rem_ch_r};
     wire [7:0]  dwl_iss_avail_b = 8'd64 - {6'd0, dwl_iss_b2_w};
-    wire [7:0]  dwl_iss_take_b  = (dwl_iss_rem_b <= dwl_iss_avail_b) ? dwl_iss_rem_b : dwl_iss_avail_b;
+    wire [6:0]  dwl_iss_avail_ch = cfg_int16 ? dwl_iss_avail_b[7:1] : dwl_iss_avail_b[6:0];
+    wire        dwl_iss_kend_w  = (dwl_iss_rem_b <= dwl_iss_avail_b);
+    wire [7:0]  dwl_iss_take_b  = dwl_iss_kend_w ? dwl_iss_rem_b : dwl_iss_avail_b;
     wire [6:0]  dwl_iss_take_ch = cfg_int16 ? dwl_iss_take_b[7:1] : dwl_iss_take_b[6:0];
-    wire        dwl_iss_kend_w  = (dwl_iss_take_b == dwl_iss_rem_b);
 
     wire        giss_go_w      = row_dw
         ? (!ga_col_done && (dw_col_mode ? (dw_iss_ahead_w < 16'sd4)
                                         : (dw_stream_1p ? (dw_1p_iss_w < 16'sd14)
                                                         : ((ga_t - row_ki) < 16'd14))))
         : ga_busy;
-    wire [15:0] giss_poh_w     = row_dw ? ((dw_col_mode || dw_stream_1p) ? ga_oh : sp_oh) : gp_oh[ga_p[2:0]];
-    wire [15:0] giss_pow_w     = row_dw
-        ? (dw_col_mode ? ga_ic_col : (dw_stream_1p ? ga_ow : (sp_ow + {11'd0, ga_p})))
-        : gp_ow[ga_p[2:0]];
-    wire [15:0] giss_fw_use    = dw_col_mode ? 16'd0 : ga_fw;
-    // ─── Unified 6-multiplier Tap/Pixel Coordinate Unit (shared across Row/DW/Pool) ───
-    wire        sh_c_is_dw    = (!use_row) && (state == S_DW_ACT_STREAM);
-    wire        sh_c_is_pool  = (!use_row) && ((state == S_POOL_VEC_READ) || (state == S_POOL_READ));
-    wire [15:0] pool_ow_eff_w = pool_ow
-                              + ((state == S_POOL_VEC_READ && pool_vec_multi)
-                                 ? {13'd0, pool_vec_pix_idx} : 16'd0);
-    wire [15:0] sh_c_fh       = sh_c_is_dw ? {11'd0, dw_fh} : sh_c_is_pool ? {12'd0, pool_fh} : ga_fh;
-    wire [15:0] sh_c_fw       = sh_c_is_dw ? {11'd0, dw_fw} : sh_c_is_pool ? {12'd0, pool_fw} : giss_fw_use;
-    wire [7:0]  sh_c_dh       = sh_c_is_pool ? 8'd1 : cfg_dilation_h;
-    wire [7:0]  sh_c_dw       = sh_c_is_pool ? 8'd1 : cfg_dilation_w;
-    wire [7:0]  sh_c_sh       = sh_c_is_pool ? pool_sh : cfg_stride_h;
-    wire [7:0]  sh_c_sw       = sh_c_is_pool ? pool_sw : cfg_stride_w;
-    wire [15:0] sh_c_poh      = sh_c_is_dw ? dw_oh : sh_c_is_pool ? pool_oh : giss_poh_w;
-    wire [15:0] sh_c_pow      = sh_c_is_dw ? dw_ow : sh_c_is_pool ? pool_ow_eff_w : giss_pow_w;
-    wire signed [31:0] sh_c_boh_s = (!sh_c_is_dw && !sh_c_is_pool && external_origin_active)
-        ? ({{15{external_origin_h[16]}}, external_origin_h} + $signed({16'd0, giss_poh_w}))
-        : $signed({16'd0, tile_oh_origin + sh_c_poh});
-    wire signed [31:0] sh_c_bow_s = (!sh_c_is_dw && !sh_c_is_pool && external_origin_active)
-        ? ({{15{external_origin_w[16]}}, external_origin_w} + $signed({16'd0, giss_pow_w}))
-        : $signed({16'd0, tile_ow_origin + sh_c_pow});
+    // (ga_fw and ga_fw_dil_r are always 0 in dw_col_mode; use ga_fw_dil_r directly!)
+    // ─── Dedicated Row-Engine Gather Coordinate Unit (decoupled from DW/Pool
+    // fallback sh_c_* so state_reg & !use_row muxing never sit on the ga_*
+    // critical path, and ga_fh_dil_r/ga_fw_dil_r remove the serial DSP cascade) ───
+    wire [7:0]  dec_ins_h      = cfg_resize_cfg[7:0];
+    wire [7:0]  dec_ins_w      = cfg_resize_cfg[15:8];
+    wire [1:0]  dec_sh_h       = (dec_ins_h == 8'd0) ? 2'd0
+                               : (dec_ins_h == 8'd1) ? 2'd1
+                               : (dec_ins_h == 8'd3) ? 2'd2 : 2'd3;
+    wire [1:0]  dec_sh_w       = (dec_ins_w == 8'd0) ? 2'd0
+                               : (dec_ins_w == 8'd1) ? 2'd1
+                               : (dec_ins_w == 8'd3) ? 2'd2 : 2'd3;
+    // Pre-folded signed coordinates, completely split into pure DW vs pure Conv/Deconv
+    // so Conv 8:1 muxes (gp_ow_inb / gp_dec_ow) NEVER leak into DW paths or vice versa.
+    // Note: ga_oh_*_r are initialized to sp_oh_*_r on every DW launch and only updated
+    // in dw_col_mode/dw_stream_1p, so they always match sp_oh_*_r in packed DW too!
+    wire [19:0] giss_dw_poh_sh_w  = ga_oh_sh_r;
+    wire [19:0] giss_dw_pow_sw_w  = dw_col_mode ? {4'd0, ga_ic_col}
+                                  : (dw_stream_1p ? ga_ow_sw_r : ga_p_sw_r);
+    wire signed [18:0] giss_dw_poh_abs_sh_w = ga_oh_abs_sh_r;
+    wire signed [18:0] giss_dw_pow_abs_sw_w = dw_col_mode ? ga_ic_col_abs_r
+                                            : (dw_stream_1p ? ga_ow_abs_sw_r : ga_p_abs_sw_r);
+    wire signed [18:0] giss_dw_poh_inb_w    = ga_oh_inb_r;
+    wire signed [18:0] giss_dw_pow_inb_w    = dw_stream_1p ? ga_ow_inb_r : ga_p_inb_r;
+    wire [15:0]        giss_dw_rel_h_w      = giss_dw_poh_sh_w[15:0] + ga_fh_dil_r;
+    wire [15:0]        giss_dw_rel_w_w      = giss_dw_pow_sw_w[15:0] + ga_fw_dil_r;
+    wire signed [18:0] giss_dw_ih_s19       = giss_dw_poh_abs_sh_w + $signed({3'd0, ga_fh_dil_r});
+    wire signed [18:0] giss_dw_iw_s19       = giss_dw_pow_abs_sw_w + $signed({3'd0, ga_fw_dil_r});
 
-    wire [31:0] sh_c_fh_dil   = {16'd0, sh_c_fh}  * {24'd0, sh_c_dh};
-    wire [31:0] sh_c_fw_dil   = {16'd0, sh_c_fw}  * {24'd0, sh_c_dw};
-    wire [7:0]  dec_ins_h     = cfg_resize_cfg[7:0];
-    wire [7:0]  dec_ins_w     = cfg_resize_cfg[15:8];
-    wire [1:0]  dec_sh_h      = (dec_ins_h == 8'd0) ? 2'd0
-                              : (dec_ins_h == 8'd1) ? 2'd1
-                              : (dec_ins_h == 8'd3) ? 2'd2 : 2'd3;
-    wire [1:0]  dec_sh_w      = (dec_ins_w == 8'd0) ? 2'd0
-                              : (dec_ins_w == 8'd1) ? 2'd1
-                              : (dec_ins_w == 8'd3) ? 2'd2 : 2'd3;
-    wire signed [31:0] dec_eh_s = sh_c_boh_s + $signed({24'd0, cfg_pad_top}) - $signed(sh_c_fh_dil);
-    wire signed [31:0] dec_ew_s = sh_c_bow_s + $signed({24'd0, cfg_pad_left}) - $signed(sh_c_fw_dil);
-    wire        dec_h_hole    = is_deconv && (
-                                  (dec_ins_h == 8'd1) ? dec_eh_s[0] :
-                                  (dec_ins_h == 8'd3) ? (dec_eh_s[1:0] != 2'd0) :
-                                  (dec_ins_h == 8'd7) ? (dec_eh_s[2:0] != 3'd0) : 1'b0);
-    wire        dec_w_hole    = is_deconv && (
-                                  (dec_ins_w == 8'd1) ? dec_ew_s[0] :
-                                  (dec_ins_w == 8'd3) ? (dec_ew_s[1:0] != 2'd0) :
-                                  (dec_ins_w == 8'd7) ? (dec_ew_s[2:0] != 3'd0) : 1'b0);
-    wire signed [31:0] dec_ih_s = dec_eh_s >>> dec_sh_h;
-    wire signed [31:0] dec_iw_s = dec_ew_s >>> dec_sh_w;
-    wire [31:0] sh_c_rel_h    = is_deconv ? dec_ih_s[31:0]
-                              : ({16'd0, sh_c_poh} * {24'd0, sh_c_sh} + sh_c_fh_dil);
-    wire [31:0] sh_c_rel_w    = is_deconv ? dec_iw_s[31:0]
-                              : ({16'd0, sh_c_pow} * {24'd0, sh_c_sw} + sh_c_fw_dil);
-    wire signed [31:0] sh_c_ih_s32 = is_deconv ? dec_ih_s
-                                   : (sh_c_boh_s * $signed({24'd0, sh_c_sh})
-                                      + $signed(sh_c_fh_dil) - $signed({24'd0, cfg_pad_top}));
-    wire signed [31:0] sh_c_iw_s32 = is_deconv ? dec_iw_s
-                                   : (sh_c_bow_s * $signed({24'd0, sh_c_sw})
-                                      + $signed(sh_c_fw_dil) - $signed({24'd0, cfg_pad_left}));
+    wire signed [18:0] dec_eh_s19   = ga_cur_dec_oh_r - $signed({3'd0, ga_fh_dil_r});
+    wire signed [18:0] dec_ew_s19   = ga_cur_dec_ow_r - $signed({3'd0, ga_fw_dil_r});
+    wire        dec_h_hole    = |(dec_eh_s19[2:0] & dec_hole_mask_h_r);
+    wire        dec_w_hole    = |(dec_ew_s19[2:0] & dec_hole_mask_w_r);
+    wire        dec_h_oob_hi  = ($signed({4'd0, ga_fh_dil_r}) <= ga_cur_dec_oh_hi_r);
+    wire        dec_w_oob_hi  = ($signed({4'd0, ga_fw_dil_r}) <= ga_cur_dec_ow_hi_r);
+    wire signed [18:0] dec_ih_s19 = dec_eh_s19 >>> dec_sh_h_r;
+    wire signed [18:0] dec_iw_s19 = dec_ew_s19 >>> dec_sh_w_r;
+    wire [1:0]  dec_ih_lo2_w = (dec_sh_h_r == 2'd0) ? dec_eh_s19[1:0]
+                             : (dec_sh_h_r == 2'd1) ? dec_eh_s19[2:1]
+                             : (dec_sh_h_r == 2'd2) ? dec_eh_s19[3:2] : dec_eh_s19[4:3];
+    wire [1:0]  dec_iw_lo2_w = (dec_sh_w_r == 2'd0) ? dec_ew_s19[1:0]
+                             : (dec_sh_w_r == 2'd1) ? dec_ew_s19[2:1]
+                             : (dec_sh_w_r == 2'd2) ? dec_ew_s19[3:2] : dec_ew_s19[4:3];
+    wire [15:0]        giss_c1_std_rel_h = gp_oh_sh[ga_p[2:0]][15:0] + ga_fh_dil_r;
+    wire [15:0]        giss_c1_std_rel_w = gp_ow_sw[ga_p[2:0]][15:0] + ga_fw_dil_r;
+    wire [15:0]        giss_c1_rel_h_w   = is_deconv ? dec_ih_s19[15:0] : giss_c1_std_rel_h;
+    wire [15:0]        giss_c1_rel_w_w   = is_deconv ? dec_iw_s19[15:0] : giss_c1_std_rel_w;
+    wire signed [18:0] giss_c1_std_ih_s19 = ga_cur_oh_abs_sh_r + $signed({3'd0, ga_fh_dil_r});
+    wire signed [18:0] giss_c1_std_iw_s19 = ga_cur_ow_abs_sw_r + $signed({3'd0, ga_fw_dil_r});
+    wire signed [18:0] giss_c1_ih_s19     = is_deconv ? dec_ih_s19 : giss_c1_std_ih_s19;
+    wire signed [18:0] giss_c1_iw_s19     = is_deconv ? dec_iw_s19 : giss_c1_std_iw_s19;
 
-    wire [31:0]        giss_rel_h_w = sh_c_rel_h;
-    wire [31:0]        giss_rel_w_w = sh_c_rel_w;
-    wire signed [31:0] giss_ih_w    = sh_c_ih_s32;
-    wire signed [31:0] giss_iw_w    = sh_c_iw_s32;
-    wire signed [15:0] pool_ih_s_w  = sh_c_ih_s32[15:0];
-    wire signed [15:0] pool_iw_s_w  = sh_c_iw_s32[15:0];
-    wire signed [15:0] dw_ih_s_w    = sh_c_ih_s32[15:0];
-    wire signed [15:0] dw_iw_s_w    = sh_c_iw_s32[15:0];
+    wire [15:0]        giss_rel_h_w = row_dw ? giss_dw_rel_h_w : giss_c1_rel_h_w;
+    wire [15:0]        giss_rel_w_w = row_dw ? giss_dw_rel_w_w : giss_c1_rel_w_w;
+    wire signed [18:0] giss_ih_s19  = row_dw ? giss_dw_ih_s19  : giss_c1_ih_s19;
+    wire signed [18:0] giss_iw_s19  = row_dw ? giss_dw_iw_s19  : giss_c1_iw_s19;
 
-    wire        giss_h_oob_w   = (giss_ih_w < 0) || (giss_ih_w >= $signed({1'b0, cfg_in_h}));
-    wire        giss_w_oob_hi  = (giss_iw_w >= $signed({1'b0, cfg_in_w}));
-    wire        giss_w_oob_lo  = (giss_iw_w < 0);
-    wire        giss_fw_run_w  = !row_dw && !row_slice && !is_deconv
-                               && (cfg_dilation_w == 8'd1)
-                               && (cfg_in_c <= (cfg_int16 ? 16'd8 : 16'd16));
-    wire signed [31:0] giss_dw_rem_raw = $signed({27'd0, row_pv}) - $signed({27'd0, ga_p});
-    wire signed [31:0] giss_dw_rem_w   = (giss_dw_rem_raw < 32'sd1) ? 32'sd1 : giss_dw_rem_raw;
-    wire signed [31:0] giss_c1_kw_rem  = $signed({24'd0, cfg_kernel_w}) - $signed({16'd0, ga_fw});
-    wire signed [31:0] giss_c1_tp_rem  = $signed({16'd0, ga_tpc}) - $signed({16'd0, ga_t});
-    wire signed [31:0] giss_c1_rem0    = (giss_c1_kw_rem > giss_c1_tp_rem) ? giss_c1_tp_rem : giss_c1_kw_rem;
-    wire signed [31:0] giss_fw_max_w   = (cfg_in_c > 16'd8) ? 32'sd4 : 32'sd8;
-    wire signed [31:0] giss_c1_rem_w   = (giss_c1_rem0 > giss_fw_max_w) ? giss_fw_max_w : giss_c1_rem0;
-    wire signed [31:0] giss_rem_w      = row_dw ? giss_dw_rem_w : giss_c1_rem_w;
-    wire signed [31:0] giss_niw_w      = -giss_iw_w;
-    wire signed [31:0] giss_inb_w      = $signed({1'b0, cfg_in_w}) - giss_iw_w;
-    wire signed [31:0] giss_run_raw    = (giss_h_oob_w || giss_w_oob_hi) ? giss_rem_w
-                                       : (giss_w_oob_lo ? ((giss_niw_w > giss_rem_w) ? giss_rem_w : giss_niw_w)
-                                                        : ((giss_inb_w > giss_rem_w) ? giss_rem_w : giss_inb_w));
-    wire [4:0]  giss_run_step  = (giss_run_raw < 32'sd1) ? 5'd1 : giss_run_raw[4:0];
-    wire        giss_is_pad_w  = giss_h_oob_w || giss_w_oob_hi || giss_w_oob_lo
-                               || dec_h_hole || dec_w_hole;
+    // ─── Fallback DW / Pool Zero-DSP Incremental Coordinate Unit (!use_row only) ───
+    // Both dw_oh_abs_r/dw_ow_abs_r and pool_oh_abs_r/pool_pix_abs_w_r already
+    // pre-fold tile origin and -pad_top/-pad_left, collapsing each coordinate
+    // into a single 16-bit add with zero use_row mux on act_rd_addr.
+    wire signed [15:0] pool_ih_s_w = $signed(pool_oh_abs_r) + $signed({12'd0, pool_fh});
+    wire signed [15:0] pool_iw_s_w = $signed(pool_pix_abs_w_r) + $signed({12'd0, pool_fw});
+    wire signed [15:0] dw_ih_s_w   = $signed(dw_oh_abs_r) + $signed(dw_fh_dil_r);
+    wire signed [15:0] dw_iw_s_w   = $signed(dw_ow_abs_r) + $signed(dw_fw_dil_r);
+
+    // Parallel 1-stage OOB & burst comparators (zero sub->OR-tree, split DW vs Conv!)
+    wire        giss_dw_h_oob    = giss_dw_ih_s19[18] || (giss_dw_poh_inb_w <= $signed({3'd0, ga_fh_dil_r}));
+    wire        giss_dw_w_oob_hi = dw_col_mode
+                                 ? (!ga_ic_col_abs_r[18] && (ga_ic_col_abs_r >= $signed({3'd0, cfg_in_w})))
+                                 : (giss_dw_pow_inb_w <= $signed({3'd0, ga_fw_dil_r}));
+    wire        giss_dw_w_oob_lo = giss_dw_iw_s19[18];
+    wire        giss_dw_inb_ge8  = (ga_p_inb_m8_r >= $signed({3'd0, ga_fw_dil_r}));
+    wire        giss_dw_inb_ge4  = (ga_p_inb_m4_r >= $signed({3'd0, ga_fw_dil_r}));
+    wire        giss_dw_is_pad_w = giss_dw_h_oob || giss_dw_w_oob_hi || giss_dw_w_oob_lo;
+
+    wire        giss_c1_h_oob    = giss_c1_std_ih_s19[18] || (ga_cur_oh_inb_r <= $signed({3'd0, ga_fh_dil_r}));
+    wire        giss_c1_w_oob_hi = (ga_cur_ow_inb_r <= $signed({3'd0, ga_fw_dil_r}));
+    wire        giss_c1_w_oob_lo = giss_c1_std_iw_s19[18];
+    wire        giss_c1_inb_ge8  = (ga_cur_ow_inb_m8_r >= $signed({3'd0, ga_fw_dil_r}));
+    wire        giss_c1_inb_ge4  = (ga_cur_ow_inb_m4_r >= $signed({3'd0, ga_fw_dil_r}));
+    wire        giss_c1_is_pad_w = is_deconv
+                                 ? (dec_eh_s19[18] || dec_h_oob_hi || dec_ew_s19[18] || dec_w_oob_hi
+                                    || dec_h_hole || dec_w_hole)
+                                 : (giss_c1_h_oob || giss_c1_w_oob_hi || giss_c1_w_oob_lo);
+    wire        giss_fw_run_w  = giss_fw_run_r;
+    // Decoupled DW 4-bit step from pre-registered ga_p_rem_r / giss_dw_rem4_r (0-LUT FF head!)
+    wire [3:0]  giss_dw_rem4   = giss_dw_rem4_r;
+    wire        giss_dw_le4    = giss_dw_le4_r;
+    wire        giss_dw_burst  = (giss_dw_h_oob || giss_dw_w_oob_hi)
+                               || (!giss_dw_w_oob_lo && (giss_dw_inb_ge8 || (giss_dw_le4 && giss_dw_inb_ge4)));
     wire        dw_contig_pix_w = row_dw && !dw_col_mode && (cfg_stride_w == 8'd1)
                                && (oc_group == 16'd0) && ({9'd0, row_nch} == cfg_in_c);
-    wire [4:0]  giss_step_new  = (dw_contig_pix_w || giss_fw_run_w)
-                               ? giss_run_step
-                               : ((row_dw && !dw_col_mode && giss_h_oob_w) ? giss_dw_rem_w[4:0] : 5'd1);
+    wire        giss_dw_use_b  = dw_contig_pix_w ? giss_dw_burst : (!dw_col_mode && giss_dw_h_oob);
+    wire [3:0]  giss_dw_step4  = giss_dw_use_b ? giss_dw_rem4 : 4'd1;
+    wire        giss_dw_fits_1b = giss_dw_fits_1b_r;
+    wire        giss_dw_is1    = giss_dw_is1_r;
+    // Decoupled Conv 4-bit step: 3-way parallel min + direct parallel le4 (zero serial m0/le4)
+    wire        giss_kw_gt8    = |ga_kw_rem_r[7:4] || (ga_kw_rem_r[3] && |ga_kw_rem_r[2:0]);
+    wire        giss_tp_gt8    = |ga_tp_rem_r[15:4] || (ga_tp_rem_r[3] && |ga_tp_rem_r[2:0]);
+    wire [3:0]  giss_kw_c4     = giss_kw_gt8 ? 4'd8 : ga_kw_rem_r[3:0];
+    wire [3:0]  giss_tp_c4     = giss_tp_gt8 ? 4'd8 : ga_tp_rem_r[3:0];
+    wire        giss_kw_le_tp  = (giss_kw_c4 <= giss_tp_c4);
+    wire        giss_kw_le_mb  = (giss_kw_c4 <= giss_max_1beat_r[3:0]);
+    wire        giss_tp_le_mb  = (giss_tp_c4 <= giss_max_1beat_r[3:0]);
+    wire [3:0]  giss_c1_rem4   = (giss_kw_le_tp && giss_kw_le_mb) ? giss_kw_c4
+                               : giss_tp_le_mb                    ? giss_tp_c4
+                                                                  : giss_max_1beat_r[3:0];
+    wire        giss_kw_le4    = (ga_kw_rem_r[7:2] == 6'd0) || (ga_kw_rem_r == 8'd4);
+    wire        giss_tp_le4    = (ga_tp_rem_r[15:2] == 14'd0) || (ga_tp_rem_r == 16'd4);
+    wire        giss_mb_le4    = !giss_max_1beat_r[3] && !(giss_max_1beat_r[2] && |giss_max_1beat_r[1:0]);
+    wire        giss_c1_le4    = giss_kw_le4 || giss_tp_le4 || giss_mb_le4;
+    wire        giss_c1_burst  = (giss_c1_h_oob || giss_c1_w_oob_hi)
+                               || (!giss_c1_w_oob_lo && (giss_c1_inb_ge8 || (giss_c1_le4 && giss_c1_inb_ge4)));
+    wire [3:0]  giss_c1_step4  = (giss_fw_run_w && giss_c1_burst) ? giss_c1_rem4 : 4'd1;
+    wire        giss_kw_wraps_b = !giss_kw_gt8 && giss_kw_le_tp && giss_kw_le_mb;
+    wire        giss_tp_wraps_b = !giss_tp_gt8 && (giss_tp_c4 <= giss_kw_c4) && giss_tp_le_mb;
+    wire        giss_is_pad_w  = row_dw ? giss_dw_is_pad_w : giss_c1_is_pad_w;
+    wire [4:0]  giss_step_new  = row_dw ? {1'b0, giss_dw_step4} : {1'b0, giss_c1_step4};
     wire [6:0]  giss_mul_c_w   = row_dw ? row_nch : cfg_in_c[6:0];
-    wire [10:0] giss_dw_nelt_w = mul7x4(giss_mul_c_w, giss_step_new[3:0]);
-    wire [15:0] giss_nelt_new  = (row_dw || giss_fw_run_w) ? {5'd0, giss_dw_nelt_w}
-                               : (row_slice ? ga_nch : cfg_in_c);
+    // Computed in G1a from registered ga_f_step[0] (removes mul7x4 from G0 critical path!)
+    wire [10:0] giss_g1a_nelt_w = (row_dw || giss_fw_run_w)
+                                ? mul7x4(giss_mul_c_w, ga_f_step[0][3:0])
+                                : (row_slice ? ga_nch[10:0] : cfg_in_c[10:0]);
     wire [10:0] giss_dw_base_w = mul7x4(row_nch, ga_p[3:0]);
     wire [6:0]  giss_base_new  = row_dw ? giss_dw_base_w[6:0] : 7'd0;
-    wire        giss_tend_new  = row_dw ? ({11'd0, ga_p} + {11'd0, giss_step_new} >= {11'd0, row_pv}) : 1'b1;
+    wire        giss_tend_new  = row_dw
+                               ? (giss_dw_is1 || (giss_dw_fits_1b
+                                                  && (dw_contig_pix_w ? giss_dw_burst
+                                                                      : (!dw_col_mode && giss_dw_h_oob))))
+                               : 1'b1;
     wire [3:0]  giss_slot_new  = dw_col_mode ? {dw_col_iss[1:0], ga_fh[1:0]} : ga_t[3:0];
-    wire [15:0] giss_nbyte_new = cfg_int16 ? (giss_nelt_new << 1) : giss_nelt_new;
 
     // ─── Offline Geometry Selectors & Multiplier-Free Raster Wires ───
     wire [15:0] tile_oh_w     = tile_oh_r;
@@ -1197,29 +1520,24 @@ module npu_compute #(
     wire [10:0] row_nlane_w   = mul7x4(row_nch, row_pv[3:0]);
 
     // Add/Concat element volume: normal tiled mode uses padded interior volume (cfg_tile_vol_00);
-    // Super-Block (single_tile_active) uses actual border-clipped volume (cur_tile_vol_w).
-    wire [31:0] add_ept_w        = single_tile_active ? cur_tile_vol_w : cfg_tile_vol_00;
+    // Super-Block (single_tile_active) uses registered border-clipped volume (cur_tile_vol_r).
+    wire [31:0] add_ept_w        = single_tile_active ? cur_tile_vol_r : cfg_tile_vol_00;
     wire [31:0] concat_wb_boff_w = (concat_pix_off_acc
                                   + {16'd0, concat_offset} + {16'd0, concat_ch_cnt})
                                  << (cfg_int16 ? 1 : 0);
 
-    // ─── Offline Resize Q40 Coordinate & Step Wires (zero dividers, zero Q40 multipliers) ───
+    // ─── Offline Resize Q40 Coordinate Wires (rsz_cur_q40_h/w pre-advanced in WAIT/READ) ───
     wire        rsz_h_en_w       = resize_mode ? (cfg_out_h > 16'd1) : (cfg_out_h != 16'd0);
     wire        rsz_w_en_w       = resize_mode ? (cfg_out_w > 16'd1) : (cfg_out_w != 16'd0);
-    wire        rsz_wrap_w       = ((rsz_ow + 16'd1) >= out_tile_w);
-    wire [71:0] rsz_nx_q40_w_w   = rsz_wrap_w ? rsz_tile_q40_w : (rsz_cur_q40_w + {8'd0, cfg_rsz_scale_w});
-    wire [71:0] rsz_nx_q40_h_w   = rsz_wrap_w ? (rsz_cur_q40_h + {8'd0, cfg_rsz_scale_h}) : rsz_cur_q40_h;
-    wire [71:0] rsz_eff_q40_h_w  = (state == S_RSZ_VEC_PPU) ? rsz_nx_q40_h_w : rsz_cur_q40_h;
-    wire [71:0] rsz_eff_q40_w_w  = (state == S_RSZ_VEC_PPU) ? rsz_nx_q40_w_w : rsz_cur_q40_w;
 
-    // ─── AvgPool Rounding & Offline Reciprocal Selector ───
+    // ─── AvgPool Offline Reciprocal Selector & 5-Stage Pipeline Wires ───
     wire [8:0]               rsz_omw_w        = 9'd256 - {1'b0, rsz_frac_w};
     wire [8:0]               rsz_omh_w        = 9'd256 - {1'b0, rsz_frac_h};
     wire signed [ACC_W-1:0]  pool_div_src_w   = (state == S_POOL_VEC_DIV)
                                               ? racc[pool_vec_div_lane[5:0]] : pool_acc;
-    wire                     pool_div_neg_w   = pool_div_src_w[ACC_W-1];
-    wire [ACC_W-1:0]         pool_div_abs_w   = pool_div_neg_w ? (-pool_div_src_w) : pool_div_src_w;
-    wire [31:0]              pool_abs_rnd_u32 = pool_div_abs_w[31:0] + {17'd0, pool_count[15:1]};
+    wire                     pd_s0_neg_w      = pd_s0_src[ACC_W-1];
+    wire [ACC_W-1:0]         pd_s0_abs_w      = pd_s0_neg_w ? (-pd_s0_src) : pd_s0_src;
+    wire [31:0]              pd_s0_rnd_w      = pd_s0_abs_w[31:0] + {17'd0, pool_count[15:1]};
     wire [31:0]              pool_div_rcp_u32 = (cfg_pool_recip != 32'd0) ? cfg_pool_recip
                                               : (pool_count == 16'd3)     ? 32'h5555_5556
                                               : (pool_count == 16'd6)     ? 32'h2AAA_AAAB
@@ -1259,6 +1577,29 @@ module npu_compute #(
                                                                : add_vec_b[511:384];
     wire [255:0] add_vecb_sub16_w = vec_ppu_sub[0] ? add_vec_b[511:256] : add_vec_b[255:0];
 
+    // Dedicated 8-lane DW fallback multiplier (decoupled from sh_mul17_p0 so
+    // act_rd_data RAMB36E1 in S_DW_ACT_STREAM never forms a false cross-mode
+    // timing path into S_ADD_VEC_COMPUTE -> ppu_acc_w).
+    wire signed [31:0] dw_fb_prod [0:ARRAY_SIZE-1];
+    generate
+        genvar dfm;
+        for (dfm = 0; dfm < ARRAY_SIZE; dfm = dfm + 1) begin : g_dw_fb_mul
+            wire signed [15:0] dw_fb_act = cfg_int16
+                ? $signed(dw_fb_sh[16*dfm +: 16])
+                : $signed({{8{dw_fb_sh[8*dfm + 7]}}, dw_fb_sh[8*dfm +: 8]});
+            wire signed [15:0] dw_fb_val = dw_ret_pad ? dw_fb_zp : dw_fb_act;
+            wire signed [15:0] dw_fb_wgt = (dw_tap_idx[7:6] == 2'd0) ? wrow_dw_rd_w[{3'd0, dfm[2:0]}]
+                                         : (dw_tap_idx[7:6] == 2'd1) ? wrow_dw_rd_w[{3'd1, dfm[2:0]}]
+                                         : (dw_tap_idx[7:6] == 2'd2) ? wrow_dw_rd_w[{3'd2, dfm[2:0]}]
+                                                                     : wrow_dw_rd_w[{3'd3, dfm[2:0]}];
+            assign dw_fb_prod[dfm] = dw_fb_val * dw_fb_wgt;
+        end
+    endgenerate
+
+    wire signed [16:0] add_def_a_w [0:PPU_N-1];
+    wire signed [16:0] add_def_b_w [0:PPU_N-1];
+    wire signed [16:0] add_def_c_w [0:PPU_N-1];
+    wire signed [16:0] add_def_d_w [0:PPU_N-1];
     wire signed [33:0] sh_mul17_p0 [0:PPU_N-1];
     wire signed [33:0] sh_mul17_p1 [0:PPU_N-1];
     generate
@@ -1278,139 +1619,133 @@ module npu_compute #(
                                       : (m_da18 < -18'sd65536) ? -17'sd65536 : m_da18[16:0];
             wire signed [16:0] m_db17 = (m_db18 > 18'sd65535)  ? 17'sd65535
                                       : (m_db18 < -18'sd65536) ? -17'sd65536 : m_db18[16:0];
-            wire signed [16:0] def_a  = is_mul ? m_da17 : {m_va16[15], m_va16};
-            wire signed [16:0] def_b  = is_mul ? m_db17 : {2'b00, add_M_A};
-            wire signed [16:0] def_c  = {m_vb16[15], m_vb16};
-            wire signed [16:0] def_d  = {2'b00, add_M_B};
-            wire signed [16:0] op_a, op_b, op_c, op_d;
-            if (ml < ARRAY_SIZE) begin : g_dw_fb_lane
-                wire signed [15:0] dw_fb_act = cfg_int16
-                    ? $signed(dw_fb_sh[16*ml +: 16])
-                    : $signed({{8{dw_fb_sh[8*ml + 7]}}, dw_fb_sh[8*ml +: 8]});
-                wire signed [15:0] dw_fb_val = dw_ret_vld ? dw_fb_act : dw_fb_zp;
-                wire signed [15:0] dw_fb_wgt = (dw_tap_idx[7:6] == 2'd0) ? wrow_dw_rd_w[{3'd0, ml[2:0]}]
-                                             : (dw_tap_idx[7:6] == 2'd1) ? wrow_dw_rd_w[{3'd1, ml[2:0]}]
-                                             : (dw_tap_idx[7:6] == 2'd2) ? wrow_dw_rd_w[{3'd2, ml[2:0]}]
-                                                                         : wrow_dw_rd_w[{3'd3, ml[2:0]}];
-                if (ml == 0) begin : g_m0
-                    assign op_a = (state == S_DW_ACT_STREAM)  ? {dw_fb_val[15], dw_fb_val}
-                                : (state == S_ADD_COMPUTE)    ? (is_mul ? mul_sc_da17 : {add_val_a[15], add_val_a[15:0]})
-                                : (state == S_RESIZE_INTERP1) ? {rsz_v00[15], rsz_v00[15:0]}
-                                : (state == S_RESIZE_INTERP2) ? {{6{rsz_top_r[25]}}, rsz_top_r[25:15]}
-                                : ((state == S_POOL_VEC_DIV) || (state == S_POOL_DIV))
-                                  ? {1'b0, pool_abs_rnd_u32[31:16]} : def_a;
-                    assign op_b = (state == S_DW_ACT_STREAM)  ? {dw_fb_wgt[15], dw_fb_wgt}
-                                : (state == S_ADD_COMPUTE)    ? (is_mul ? mul_sc_db17 : {2'b00, add_M_A})
-                                : (state == S_RESIZE_INTERP1) ? {8'd0, rsz_omw_w}
-                                : (state == S_RESIZE_INTERP2) ? {8'd0, rsz_omh_w}
-                                : ((state == S_POOL_VEC_DIV) || (state == S_POOL_DIV))
-                                  ? {1'b0, pool_div_rcp_u32[31:16]} : def_b;
-                    assign op_c = (state == S_ADD_COMPUTE)    ? {add_val_b[15], add_val_b[15:0]}
-                                : (state == S_RESIZE_INTERP1) ? {rsz_v01[15], rsz_v01[15:0]}
-                                : (state == S_RESIZE_INTERP2) ? {2'b00, rsz_top_r[14:0]}
-                                : ((state == S_POOL_VEC_DIV) || (state == S_POOL_DIV))
-                                  ? {1'b0, pool_abs_rnd_u32[31:16]} : def_c;
-                    assign op_d = (state == S_ADD_COMPUTE)    ? {2'b00, add_M_B}
-                                : (state == S_RESIZE_INTERP1) ? {9'd0, rsz_frac_w}
-                                : (state == S_RESIZE_INTERP2) ? {8'd0, rsz_omh_w}
-                                : ((state == S_POOL_VEC_DIV) || (state == S_POOL_DIV))
-                                  ? {1'b0, pool_div_rcp_u32[15:0]} : def_d;
-                end else if (ml == 1) begin : g_m1
-                    assign op_a = (state == S_DW_ACT_STREAM)  ? {dw_fb_val[15], dw_fb_val}
-                                : (state == S_RESIZE_INTERP1) ? {rsz_v10[15], rsz_v10[15:0]}
-                                : (state == S_RESIZE_INTERP2) ? {{6{rsz_bot_r[25]}}, rsz_bot_r[25:15]}
-                                : ((state == S_POOL_VEC_DIV) || (state == S_POOL_DIV))
-                                  ? {1'b0, pool_abs_rnd_u32[15:0]} : def_a;
-                    assign op_b = (state == S_DW_ACT_STREAM)  ? {dw_fb_wgt[15], dw_fb_wgt}
-                                : (state == S_RESIZE_INTERP1) ? {8'd0, rsz_omw_w}
-                                : (state == S_RESIZE_INTERP2) ? {9'd0, rsz_frac_h}
-                                : ((state == S_POOL_VEC_DIV) || (state == S_POOL_DIV))
-                                  ? {1'b0, pool_div_rcp_u32[31:16]} : def_b;
-                    assign op_c = (state == S_RESIZE_INTERP1) ? {rsz_v11[15], rsz_v11[15:0]}
-                                : (state == S_RESIZE_INTERP2) ? {2'b00, rsz_bot_r[14:0]}
-                                : ((state == S_POOL_VEC_DIV) || (state == S_POOL_DIV))
-                                  ? {1'b0, pool_abs_rnd_u32[15:0]} : def_c;
-                    assign op_d = (state == S_RESIZE_INTERP1) ? {9'd0, rsz_frac_w}
-                                : (state == S_RESIZE_INTERP2) ? {9'd0, rsz_frac_h}
-                                : ((state == S_POOL_VEC_DIV) || (state == S_POOL_DIV))
-                                  ? {1'b0, pool_div_rcp_u32[15:0]} : def_d;
-                end else begin : g_mdw
-                    assign op_a = (state == S_DW_ACT_STREAM) ? {dw_fb_val[15], dw_fb_val} : def_a;
-                    assign op_b = (state == S_DW_ACT_STREAM) ? {dw_fb_wgt[15], dw_fb_wgt} : def_b;
-                    assign op_c = def_c;
-                    assign op_d = def_d;
-                end
-            end else begin : g_mn
-                assign op_a = def_a;
-                assign op_b = def_b;
-                assign op_c = def_c;
-                assign op_d = def_d;
-            end
-            assign sh_mul17_p0[ml] = op_a * op_b;
-            assign sh_mul17_p1[ml] = op_c * op_d;
+            assign add_def_a_w[ml] = is_mul ? m_da17 : {m_va16[15], m_va16};
+            assign add_def_b_w[ml] = is_mul ? m_db17 : {2'b00, add_M_A};
+            assign add_def_c_w[ml] = {m_vb16[15], m_vb16};
+            assign add_def_d_w[ml] = {2'b00, add_M_B};
+            // Pure registered DSP48E1 inputs (Add/Mul/Resize all stage add_op_*_r
+            // and consume registered sh_mul17_p0_r/p1_r — zero combinational DSPs).
+            assign sh_mul17_p0[ml] = add_op_a_r[ml] * add_op_b_r[ml];
+            assign sh_mul17_p1[ml] = add_op_c_r[ml] * add_op_d_r[ml];
         end
     endgenerate
 
-    wire signed [25:0] rsz_ip_top_w   = sh_mul17_p0[0][25:0] + sh_mul17_p1[0][25:0];
-    wire signed [25:0] rsz_ip_bot_w   = sh_mul17_p0[1][25:0] + sh_mul17_p1[1][25:0];
-    wire signed [36:0] rsz_ip2_t_w    = ($signed({{3{sh_mul17_p0[0][33]}}, sh_mul17_p0[0]}) <<< 15)
-                                      + $signed({{3{sh_mul17_p1[0][33]}}, sh_mul17_p1[0]});
-    wire signed [36:0] rsz_ip2_b_w    = ($signed({{3{sh_mul17_p0[1][33]}}, sh_mul17_p0[1]}) <<< 15)
-                                      + $signed({{3{sh_mul17_p1[1][33]}}, sh_mul17_p1[1]});
+    wire signed [25:0] rsz_ip_top_w   = sh_mul17_p0_r[0][25:0] + sh_mul17_p1_r[0][25:0];
+    wire signed [25:0] rsz_ip_bot_w   = sh_mul17_p0_r[1][25:0] + sh_mul17_p1_r[1][25:0];
+    wire signed [36:0] rsz_ip2_t_w    = ($signed({{3{sh_mul17_p0_r[0][33]}}, sh_mul17_p0_r[0]}) <<< 15)
+                                      + $signed({{3{sh_mul17_p1_r[0][33]}}, sh_mul17_p1_r[0]});
+    wire signed [36:0] rsz_ip2_b_w    = ($signed({{3{sh_mul17_p0_r[1][33]}}, sh_mul17_p0_r[1]}) <<< 15)
+                                      + $signed({{3{sh_mul17_p1_r[1][33]}}, sh_mul17_p1_r[1]});
     wire signed [36:0] rsz_ip_rnd_w   = (rsz_ip2_t_w + rsz_ip2_b_w + 37'sd32768) >>> 16;
 
-    wire [63:0] pool_div_prod64 = ({32'd0, sh_mul17_p0[0][31:0]} << 32)
-                                + (({31'd0, sh_mul17_p1[0][31:0]} + {31'd0, sh_mul17_p0[1][31:0]}) << 16)
-                                + {32'd0, sh_mul17_p1[1][31:0]};
-    wire [31:0] pool_div_quot_u32 =
-        (pool_count == 16'd1)  ? pool_div_abs_w[31:0] :
-        (pool_count == 16'd2)  ? (pool_abs_rnd_u32 >> 1) :
-        (pool_count == 16'd4)  ? (pool_abs_rnd_u32 >> 2) :
-        (pool_count == 16'd8)  ? (pool_abs_rnd_u32 >> 3) :
-        (pool_count == 16'd16) ? (pool_abs_rnd_u32 >> 4) :
-        (pool_count == 16'd32) ? (pool_abs_rnd_u32 >> 5) :
-        (pool_count == 16'd64) ? (pool_abs_rnd_u32 >> 6) :
-                                 pool_div_prod64[63:32];
-    wire signed [ACC_W-1:0] pool_div_quot_s = $signed({{(ACC_W-32){1'b0}}, pool_div_quot_u32});
-    wire signed [ACC_W-1:0] pool_div_res_w  = (pool_count == 16'd1) ? pool_div_src_w
-                                            : (pool_div_neg_w ? (-pool_div_quot_s) : pool_div_quot_s);
+    // Stage 3 & 4 combinational legs of the 5-stage AvgPool reciprocal divider.
+    // All 4 16x16 multiplies are registered in pd_s2_p* (standalone DSP48E1s).
+    wire [63:0] pd_s2_prod64_w = ({32'd0, pd_s2_p00} << 32)
+                               + (({31'd0, pd_s2_p01} + {31'd0, pd_s2_p10}) << 16)
+                               + {32'd0, pd_s2_p11};
+    wire [31:0] pd_s2_quot_w =
+        (pool_count == 16'd2)  ? (pd_s2_rnd >> 1) :
+        (pool_count == 16'd4)  ? (pd_s2_rnd >> 2) :
+        (pool_count == 16'd8)  ? (pd_s2_rnd >> 3) :
+        (pool_count == 16'd16) ? (pd_s2_rnd >> 4) :
+        (pool_count == 16'd32) ? (pd_s2_rnd >> 5) :
+        (pool_count == 16'd64) ? (pd_s2_rnd >> 6) :
+                                 pd_s2_prod64_w[63:32];
+    wire signed [ACC_W-1:0] pd_s3_quot_s = $signed({{(ACC_W-32){1'b0}}, pd_s3_quot});
+    wire signed [ACC_W-1:0] pd_s3_res_w  = pd_s3_is1 ? pd_s3_src
+                                         : (pd_s3_neg ? (-pd_s3_quot_s) : pd_s3_quot_s);
 
-    // Shared IFM (row * pitch_w + col) * pitch_c address unit across Row/DW/Pool/Resize
+    // Shared IFM (row * pitch_w + col) * pitch_c 2-stage pipelined address unit
+    // across Row/DW/Pool/Resize (ifm_a0_r/c -> 2 parallel single-DSP multiplies -> ifm_a1_term_r/c).
     wire [15:0] rsz_ifm_ih_w = ((state == S_RSZ_VEC_READ) || (state == S_RSZ_VEC_PPU))
-                               ? rsz_eff_q40_h_w[55:40]
+                               ? rsz_cur_q40_h[55:40]
                                : ((state == S_RESIZE_READ2) || (state == S_RESIZE_READ3))
                                  ? rsz_ih1 : rsz_ih0;
     wire [15:0] rsz_ifm_iw_w = ((state == S_RSZ_VEC_READ) || (state == S_RSZ_VEC_PPU))
-                               ? rsz_eff_q40_w_w[55:40]
+                               ? rsz_cur_q40_w[55:40]
                                : ((state == S_RESIZE_READ1) || (state == S_RESIZE_READ3))
                                  ? rsz_iw1 : rsz_iw0;
     wire        sh_ifm_stream_w = (!use_row) && (((state == S_DW_ACT_STREAM) && dw_stream)
                                               || ((state == S_POOL_READ) && pool_stream)
-                                              || ((state == S_POOL_VEC_READ) && pool_vec_stream));
+                                              || (((state == S_POOL_VEC_READ) || (state == S_POOL_VEC_WAIT)) && pool_vec_stream));
     wire        sh_ifm_abs_w    = (cfg_tile_h == 16'd0) || sh_ifm_stream_w;
-    wire [15:0] sh_ifm_r_w = (use_row || sh_c_is_dw || sh_c_is_pool)
-        ? (sh_ifm_abs_w ? sh_c_ih_s32[15:0] : sh_c_rel_h[15:0])
-        : (sh_ifm_abs_w ? rsz_ifm_ih_w : (rsz_ifm_ih_w - rsz_tile_ih_origin));
-    wire [15:0] sh_ifm_c_w = (use_row || sh_c_is_dw || sh_c_is_pool)
-        ? (sh_ifm_abs_w ? sh_c_iw_s32[15:0] : sh_c_rel_w[15:0])
-        : (sh_ifm_abs_w ? rsz_ifm_iw_w : (rsz_ifm_iw_w - rsz_tile_iw_origin));
+    wire        dw_ifm_abs_w    = (cfg_tile_h == 16'd0) || dw_stream;
+    wire        pool_ifm_abs_w  = (cfg_tile_h == 16'd0) || pool_stream || pool_vec_stream;
+    wire [15:0] dw_r_w          = (dw_ifm_abs_w ? dw_oh_abs_r : dw_oh_rel_r) + dw_fh_dil_r;
+    wire [15:0] dw_c_w          = (dw_ifm_abs_w ? dw_ow_abs_r : dw_ow_rel_r) + dw_fw_dil_r;
+    wire [15:0] pool_r_w        = (pool_ifm_abs_w ? pool_oh_abs_r : pool_oh_rel_r) + {12'd0, pool_fh};
+    wire [15:0] pool_c_w        = (pool_ifm_abs_w ? pool_pix_abs_w_r : pool_pix_rel_w_r) + {12'd0, pool_fw};
+    wire [15:0] rsz_r_w         = sh_ifm_abs_w ? rsz_ifm_ih_w : (rsz_ifm_ih_w - rsz_tile_ih_origin);
+    wire [15:0] rsz_c_w         = sh_ifm_abs_w ? rsz_ifm_iw_w : (rsz_ifm_iw_w - rsz_tile_iw_origin);
     wire [15:0] sh_ifm_pw_w = sh_ifm_abs_w ? cfg_in_w : tile_in_w;
     wire [15:0] sh_ifm_pc_w = sh_ifm_stream_w
                             ? (pool_vec_stream ? (cfg_int16 ? 16'd32 : 16'd64) : ARRAY_SIZE_16)
                             : cfg_in_c;
-    wire [31:0] shared_ifm_base_w = ({16'd0, sh_ifm_r_w} * {16'd0, sh_ifm_pw_w}
-                                   + {16'd0, sh_ifm_c_w}) * {16'd0, sh_ifm_pc_w};
+    // Precomputed tile-constant row element strides (always settled >=1 cycle
+    // before any IFM read or OFM writeback) turn serial (row*W + col)*C
+    // 3-DSP cascades into parallel single-DSP products: row*(W*C) + col*C.
+    reg [31:0] ifm_row_elems_abs_r;
+    reg [31:0] ifm_row_elems_tile_r;
+    reg [31:0] out_tile_row_c;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ifm_row_elems_abs_r  <= 32'd0;
+            ifm_row_elems_tile_r <= 32'd0;
+            out_tile_row_c       <= 32'd0;
+        end else begin
+            ifm_row_elems_abs_r  <= cfg_in_w   * cfg_in_c;
+            ifm_row_elems_tile_r <= tile_in_w  * cfg_in_c;
+            out_tile_row_c       <= out_tile_w * cfg_out_c;
+        end
+    end
 
-    // Shared OFM (oh * out_tile_w + ow + sp) * cfg_out_c address unit across Row/DW/Pool/Resize
-    wire        pv_ofm_sel_w = (!use_row) && (pv_q_cnt != 3'd0);
+    wire [23:0] sh_ifm_stream_row_w = pool_vec_stream
+                                    ? (cfg_int16 ? {3'd0, sh_ifm_pw_w, 5'd0} : {2'd0, sh_ifm_pw_w, 6'd0})
+                                    : {5'd0, sh_ifm_pw_w, 3'd0}; // ARRAY_SIZE == 8
+    wire [23:0] sh_ifm_row_stride_w = sh_ifm_stream_w
+                                    ? sh_ifm_stream_row_w
+                                    : (sh_ifm_abs_w ? ifm_row_elems_abs_r[23:0]
+                                                    : ifm_row_elems_tile_r[23:0]);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sh_ifm_row_stride_r <= 24'd0;
+            sh_ifm_pc_r         <= 16'd0;
+            act_base_elem_r     <= {(ACT_ADDR_W+2){1'b0}};
+        end else begin
+            sh_ifm_row_stride_r <= sh_ifm_row_stride_w;
+            sh_ifm_pc_r         <= sh_ifm_pc_w;
+            act_base_elem_r     <= cfg_int16 ? {1'b0, act_base, 1'b0} : {act_base, 2'b00};
+        end
+    end
+    // Fold act_base_elem_r & active A0 channel offset into DSP48E1 C-ports so Stage A1
+    // reduces from 3 serial adders + 10-way mux to ONE single (ACT_ADDR_W+2)-bit adder!
+    wire [15:0] sh_ifm_a0_ch_w = ga_a0_vld              ? ga_a0_ch
+                               : pv_a0_vld              ? (pool_vec_stream ? 16'd0 : pool_vec_ch_base)
+                               : (state == S_DW_COMPUTE) ? dw_ch_eff_r
+                               : (state == S_POOL_READ) ? (pool_stream ? {{(16-COL_W){1'b0}}, pool_ch[COL_W-1:0]} : pool_ch)
+                                                        : rsz_ch;
+    wire [39:0] ifm_base_40_w  = {{(40-ACT_ADDR_W-2){1'b0}}, act_base_elem_r};
+    wire [31:0] ifm_ch_32_w    = {16'd0, sh_ifm_a0_ch_w};
+    (* use_dsp = "yes" *) wire [39:0] ifm_m_term_r_w = ifm_a0_r * sh_ifm_row_stride_r + ifm_base_40_w;
+    (* use_dsp = "yes" *) wire [31:0] ifm_m_term_c_w = ifm_a0_c * sh_ifm_pc_r + ifm_ch_32_w;
+    always @(posedge clk) begin
+        ifm_a1_term_r <= ifm_m_term_r_w[ACT_ADDR_W+1:0];
+        ifm_a1_term_c <= ifm_m_term_c_w[ACT_ADDR_W+1:0];
+    end
+    wire [ACT_ADDR_W+1:0] ifm_a1_tot_w   = ifm_a1_term_r + ifm_a1_term_c;
+    wire [ACT_ADDR_W-1:0] ifm_a1_waddr_w = cfg_int16 ? ifm_a1_tot_w[ACT_ADDR_W:1]
+                                                     : ifm_a1_tot_w[ACT_ADDR_W+1:2];
+    wire [1:0]            ifm_a1_bsel_w  = cfg_int16 ? {ifm_a1_tot_w[0], 1'b0}
+                                                     : ifm_a1_tot_w[1:0];
+
+    // Shared 3-stage pipelined OFM (oh * out_tile_w + ow) * cfg_out_c address unit
+    // (sh_ofm_oh_r/ow_r -> parallel single-DSP sh_ofm_term_h_r/w_r -> sh_ofm_base_r)
     wire [15:0] sh_ofm_oh_w = use_row ? ppu_oh
                             : (state == S_DW_PPU_WAIT) ? dw_oh
-                            : pv_ofm_sel_w ? pv_q_oh[pv_q_rptr]
                             : (state == S_POOL_PPU_WAIT) ? pool_oh
                             : rsz_oh;
     wire [15:0] sh_ofm_ow_w = use_row ? ppu_ow
                             : (state == S_DW_PPU_WAIT) ? dw_ow
-                            : pv_ofm_sel_w ? pv_q_ow[pv_q_rptr]
                             : (state == S_POOL_PPU_WAIT) ? pool_ow
                             : rsz_ow;
 
@@ -1423,18 +1758,18 @@ module npu_compute #(
     wire        pv_iss_go_w   = (state == S_POOL_VEC_READ)
                               && (!pv_bend_w || ((pv_b_cd == 2'd0) && (pv_inflight_cnt < 3'd4)));
     wire        pv_inf_inc_w  = pv_iss_go_w && pv_bend_w;
-    wire [15:0] pv_next_cnt_w = pv_f_oob[1] ? pool_count : (pool_count + 16'd1);
-    wire        pv_smp_act_w  = ((state == S_POOL_VEC_READ) || (state == S_POOL_VEC_WAIT)) && pv_f_vld[1];
-    wire        pv_smp_div_w  = pv_smp_act_w && pv_f_bend[1] && pool_need_div && (pv_next_cnt_w != 16'd0);
-    wire        pv_smp_snap_w = pv_smp_act_w && pv_f_bend[1] && !pv_smp_div_w;
+    wire [15:0] pv_next_cnt_w = pv_f_oob[4] ? pool_count : (pool_count + 16'd1);
+    wire        pv_smp_act_w  = ((state == S_POOL_VEC_READ) || (state == S_POOL_VEC_WAIT)) && pv_f_vld[4];
+    wire        pv_smp_div_w  = pv_smp_act_w && pv_f_bend[4] && pool_need_div && (pool_cnt_nz_r || !pv_f_oob[4]);
+    wire        pv_smp_snap_w = pv_smp_act_w && pv_f_bend[4] && !pv_smp_div_w;
     wire        pv_div_last_w = (pool_vec_div_lane + 7'd1 >= (cfg_int16 ? 7'd32 : 7'd64));
-    wire        pv_div_snap_w = (state == S_POOL_VEC_DIV) && pv_div_last_w && !bg_push_on;
+    wire        pv_div_snap_w = (state == S_POOL_VEC_DIV) && pd_wb_done && !bg_push_on;
     wire        pv_q_push_w   = pv_smp_snap_w || pv_div_snap_w;
     wire        pv_q_pop_w    = (!use_row) && (pv_q_cnt != 3'd0) && ppu_vout_w[0]
                               && (({1'b0, vec_cap_sub} + 4'd1) >= pv_q_nb[pv_q_rptr]);
-    wire [2:0]  pv_snap_bn_w  = pv_div_snap_w ? 3'd1      : pv_f_bn[1];
-    wire [15:0] pv_snap_oh_w  = pv_div_snap_w ? pv_div_oh : pv_f_oh[1];
-    wire [15:0] pv_snap_ow_w  = pv_div_snap_w ? pv_div_ow : pv_f_ow[1];
+    wire [2:0]  pv_snap_bn_w  = pv_div_snap_w ? 3'd1      : pv_f_bn[4];
+    wire [15:0] pv_snap_oh_w  = pv_div_snap_w ? pv_div_oh : pv_f_oh[4];
+    wire [15:0] pv_snap_ow_w  = pv_div_snap_w ? pv_div_ow : pv_f_ow[4];
     wire [15:0] pv_snap_mch_w = (pv_snap_bn_w[0] ? cfg_out_c : 16'd0)
                               + (pv_snap_bn_w[1] ? (cfg_out_c << 1) : 16'd0)
                               + (pv_snap_bn_w[2] ? (cfg_out_c << 2) : 16'd0);
@@ -1448,46 +1783,54 @@ module npu_compute #(
         genvar pvl;
         for (pvl = 0; pvl < `MAC_LANES; pvl = pvl + 1) begin : g_pv_acc
             wire                    pv_pen  = pool_vec_multi
-                ? ((cfg_out_c == 16'd16) ? (pv_f_pix[1] == {1'b0, pvl[5:4]})
-                                         : (pv_f_pix[1] == {2'd0, pvl[5]}))
+                ? (pool_vec_pix_cap[2] ? (pv_f_pix[4] == {1'b0, pvl[5:4]})
+                                       : (pv_f_pix[4] == {2'd0, pvl[5]}))
                 : (!cfg_int16 || (pvl < 32));
             // Explicit 3-way constant byte mux avoids 96 per-lane 512-bit dynamic shifters.
             wire [7:0]              pv_b8   = pool_vec_multi
-                ? ((cfg_out_c == 16'd16) ? act_rd_data[8*pvl[3:0] +: 8]
-                                         : act_rd_data[8*pvl[4:0] +: 8])
+                ? (pool_vec_pix_cap[2] ? act_rd_data[8*pvl[3:0] +: 8]
+                                       : act_rd_data[8*pvl[4:0] +: 8])
                 : act_rd_data[8*pvl[5:0] +: 8];
             wire signed [ACC_W-1:0] pv_v8   = $signed({{(ACC_W-8){pv_b8[7]}}, pv_b8});
             wire signed [ACC_W-1:0] pv_v16  = (pvl < 32)
                 ? $signed({{(ACC_W-16){act_rd_data[16*pvl[4:0] + 15]}}, act_rd_data[16*pvl[4:0] +: 16]})
                 : $signed({ACC_W{1'b0}});
             wire signed [ACC_W-1:0] pv_val  = (!pool_vec_multi && cfg_int16) ? pv_v16 : pv_v8;
-            assign pv_next_racc_w[pvl] = (!pv_f_oob[1] && pv_pen)
+            assign pv_next_racc_w[pvl] = (!pv_f_oob[4] && pv_pen)
                 ? (pool_mode ? (racc[pvl] + pv_val) : ((pv_val > racc[pvl]) ? pv_val : racc[pvl]))
                 : racc[pvl];
         end
     endgenerate
-    wire [31:0] sh_ofm_sp_w = (use_row && row_drain && row_scatter) ? {27'd0, scatter_p} : 32'd0;
-    wire [31:0] shared_ofm_base_w = ({16'd0, sh_ofm_oh_w} * {16'd0, out_tile_w}
-                                   + {16'd0, sh_ofm_ow_w} + sh_ofm_sp_w)
-                                  * {16'd0, cfg_out_c};
+    wire [39:0] sh_ofm_term_h_w = sh_ofm_oh_r * out_tile_row_c[23:0];
+    wire [32:0] sh_ofm_term_w_w = sh_ofm_ow_r * cfg_out_c;
+    wire [31:0] shared_ofm_base_w = sh_ofm_base_r;
+    wire [1:0]  sh_ofm_base_lo2   = sh_ofm_base_r[1:0];
 
-    // ─── Dedicated 64-lane MAC Datapath & Unified racc / racc_sh Registers ───
-    // Factoring racc/racc_sh out of the main 50-state FSM case eliminates multi-branch
-    // $pmux trees and shares the 8-lane DW fallback accumulator adder with lanes 0..7.
+    // 1-LUT6-level thermometer mask: bit i is 1 iff i < n (replaces 64-bit
+    // ((64'h1 << n) - 64'h1) which synthesized a 16-deep CARRY4 subtractor).
+    function [63:0] mask64_lt;
+        input [6:0] n;
+        integer mi;
+        begin
+            for (mi = 0; mi < 64; mi = mi + 1)
+                mask64_lt[mi] = (mi[6:0] < n);
+        end
+    endfunction
+
+    // ─── Dedicated 64-lane 3-Stage Pipelined MAC Datapath & Unified racc / racc_sh ───
+    // Stage M0 (row_mac_fire_w): RAMD32/mux -> m_act_r / m_wgt_r (DSP48E1 AREG/BREG)
+    // Stage M1 (mac_s1_vld):     m_act_r * m_wgt_r -> m_prod_r (DSP48E1 PREG) + popcnt64
+    // Stage M2 (mac_s2_vld):     m_prod_r + racc -> racc (pure 44-bit CARRY4)
+    // Zero throughput loss (1 MAC/cycle); S_ROW_PUSH drains 2 pipeline cycles safely.
     wire        row_mac_fire_w  = (state == S_ROW_MAC) && mac_step_go_w;
     wire        row_mac_kdone_w = row_dw ? (row_ki + 16'd1 >= row_klen)
                                 : ((row_ki + 16'd1 >= (row_kslice ? row_ksend : row_klen))
                                    && !(row_kslice && row_ksend < row_klen));
-    wire        row_mac_snap_w  = row_mac_fire_w && row_mac_kdone_w && !row_bg_busy_w;
-    wire        row_push_snap_w = (state == S_ROW_PUSH) && !row_bg_busy_w;
+    wire        row_push_snap_w = (state == S_ROW_PUSH) && !row_bg_busy_w
+                               && !mac_s1_vld && !mac_s2_vld;
 
-    wire        dw_is_pad_w     = (dw_ih_s_w < 0) || (dw_ih_s_w >= $signed({1'b0, cfg_in_h}))
-                               || (dw_iw_s_w < 0) || (dw_iw_s_w >= $signed({1'b0, cfg_in_w}));
-    wire        dw_is_first_w   = (dw_fh == 5'd0) && (dw_fw == 5'd0);
-    wire        dw_pad_fire_w   = !(dw_ret_vld && dw_ret_last) && !dw_kdone
-                               && dw_is_pad_w && !dw_ret_vld && !dw_iss_vld;
-    wire        dw_mac_fire_w   = (state == S_DW_ACT_STREAM) && (dw_ret_vld || dw_pad_fire_w);
-    wire        dw_clr_w        = dw_ret_vld ? dw_ret_clr : dw_is_first_w;
+    wire        dw_mac_fire_w   = (state == S_DW_ACT_STREAM) && dw_mac_vld;
+    wire        dw_clr_w        = dw_mac_clr;
 
     wire        pv_vec_ok_w     = pool_vec_stream
         || (!pool_stream
@@ -1498,17 +1841,15 @@ module npu_compute #(
                     && pool_cfg_h == 4'd2 && pool_cfg_w == 4'd2
                     && pool_cfg_sh == 4'd2 && pool_cfg_sw == 4'd2
                     && cfg_pad_top == 8'd0 && cfg_pad_left == 8'd0)));
-    wire        pv_fast_path_w  = (state == S_POOL_SETUP) && pv_vec_ok_w
-                               && (!pool_vec_stream && cached_param_vld
-                                   && (cached_param_base == cfg_param_base)
-                                   && (cached_param_nch >= pv_nch_w));
+    wire        pv_fast_path_w  = (state == S_POOL_SETUP) && pv_vec_ok_r && pv_fast_cache_hit_r;
     wire        pv_param_done_w = (state == S_POOL_VEC_PARAM) && pc_rd_pipe[1]
-                               && (cache_cap < pv_tgt_w) && (cache_cap + 9'd1 >= pv_tgt_w);
-    wire        pv_racc_acc_w   = pv_smp_act_w && (!pv_f_bend[1] || pv_smp_div_w);
+                               && (cache_cap < {4'd0, pv_tgt_r})
+                               && (cache_cap + 9'd1 >= {4'd0, pv_tgt_r});
+    wire        pv_racc_acc_w   = pv_smp_act_w && (!pv_f_bend[4] || pv_smp_div_w);
     wire        pv_racc_clr_w   = pv_fast_path_w || pv_param_done_w
                                || pv_smp_snap_w || pv_div_snap_w;
-    wire        pv_div_step_w   = (state == S_POOL_VEC_DIV) && !pv_div_last_w;
-    wire        racc_sh_we_w    = row_mac_snap_w || row_push_snap_w
+    wire        pv_div_step_w   = (state == S_POOL_VEC_DIV) && pd_s4_vld;
+    wire        racc_sh_we_w    = row_push_snap_w
                                || pv_smp_snap_w || pv_div_snap_w;
 
     wire signed [DATA_W-1:0] row_pix_act_w [0:7];
@@ -1526,49 +1867,53 @@ module npu_compute #(
                                                       : row_pix_act_w[lane_p_r[gl_acc]];
             wire signed [DATA_W-1:0] m_wgt_l = (row_pix_sh == 3'd0)
                 ? wrow_rd_w[gl_acc] : wrow_rd_w[{1'b0, lane_c_r[gl_acc][4:0]}];
-            wire signed [31:0]       m_prod_l = m_act_l * m_wgt_l;
             wire                     lane_act_l = (gl_acc[10:0] < row_nlane_w);
-            wire                     div_hit_l  = (pool_vec_div_lane[5:0] == gl_acc[5:0]);
+            wire                     div_hit_l  = (pd_s4_lane == gl_acc[5:0]);
             wire signed [ACC_W-1:0]  m_sum_l;
             wire                     racc_we_l;
             wire signed [ACC_W-1:0]  racc_nxt_l;
             wire signed [ACC_W-1:0]  racc_sh_nxt_l;
 
-            assign row_nz_bmp_w[gl_acc] = lane_act_l && (m_act_l != 0);
+            // Computed from Stage-M1 registered m_act_r (cuts RAMD32->MUX->OR path)
+            assign row_nz_bmp_w[gl_acc] = lane_act_l && (m_act_r[gl_acc] != 0);
+
+            // Stage M0 -> M1 (DSP48E1 AREG/BREG + PREG, unconditional clock enable)
+            always @(posedge clk) begin
+                m_act_r[gl_acc]  <= m_act_l;
+                m_wgt_r[gl_acc]  <= m_wgt_l;
+                m_prod_r[gl_acc] <= m_act_r[gl_acc] * m_wgt_r[gl_acc];
+            end
 
             if (gl_acc < ARRAY_SIZE) begin : g_acc_dw_share
                 wire signed [ACC_W-1:0] addend_l = dw_mac_fire_w
-                    ? {{(ACC_W-34){sh_mul17_p0[gl_acc][33]}}, sh_mul17_p0[gl_acc]}
-                    : {{(ACC_W-32){m_prod_l[31]}}, m_prod_l};
-                wire                    clr_l    = dw_mac_fire_w ? dw_clr_w : (row_ki == 16'd0);
+                    ? {{(ACC_W-32){dw_mac_prod_r[gl_acc][31]}}, dw_mac_prod_r[gl_acc]}
+                    : {{(ACC_W-32){m_prod_r[gl_acc][31]}}, m_prod_r[gl_acc]};
+                wire                    clr_l    = dw_mac_fire_w ? dw_clr_w : mac_s2_clr;
                 assign m_sum_l   = (clr_l ? $signed({ACC_W{1'b0}}) : racc[gl_acc]) + addend_l;
-                assign racc_we_l = dw_mac_fire_w || (row_mac_fire_w && lane_act_l)
+                assign racc_we_l = dw_mac_fire_w || (mac_s2_vld && lane_act_l)
                                 || pv_racc_acc_w || pv_racc_clr_w
                                 || (pv_div_step_w && div_hit_l);
                 assign racc_nxt_l = pv_racc_acc_w ? pv_next_racc_w[gl_acc]
                                   : pv_racc_clr_w ? pv_init_acc_w
-                                  : pv_div_step_w ? pool_div_res_w
+                                  : pv_div_step_w ? pd_s4_res
                                   : ((dw_mac_fire_w && (gl_acc[4:0] >= dw_nch))
                                      ? $signed({ACC_W{1'b0}}) : m_sum_l);
             end else begin : g_acc_row_only
-                assign m_sum_l   = ((row_ki == 16'd0) ? $signed({ACC_W{1'b0}}) : racc[gl_acc])
-                                 + {{(ACC_W-32){m_prod_l[31]}}, m_prod_l};
-                assign racc_we_l = (row_mac_fire_w && lane_act_l)
+                assign m_sum_l   = (mac_s2_clr ? $signed({ACC_W{1'b0}}) : racc[gl_acc])
+                                 + {{(ACC_W-32){m_prod_r[gl_acc][31]}}, m_prod_r[gl_acc]};
+                assign racc_we_l = (mac_s2_vld && lane_act_l)
                                 || pv_racc_acc_w || pv_racc_clr_w
                                 || (pv_div_step_w && div_hit_l);
                 assign racc_nxt_l = pv_racc_acc_w ? pv_next_racc_w[gl_acc]
                                   : pv_racc_clr_w ? pv_init_acc_w
-                                  : pv_div_step_w ? pool_div_res_w
+                                  : pv_div_step_w ? pd_s4_res
                                                   : m_sum_l;
             end
 
-            assign racc_sh_nxt_l = row_mac_snap_w  ? (lane_act_l ? m_sum_l      : $signed({ACC_W{1'b0}}))
-                                 : row_push_snap_w ? (lane_act_l ? racc[gl_acc] : $signed({ACC_W{1'b0}}))
+            assign racc_sh_nxt_l = row_push_snap_w ? (lane_act_l ? racc[gl_acc] : $signed({ACC_W{1'b0}}))
                                  : pv_smp_snap_w   ? pv_next_racc_w[gl_acc]
-                                 : ((gl_acc[6:0] == pool_vec_div_lane)
-                                    ? pool_div_res_w
-                                    : ((cfg_int16 && (gl_acc >= 32))
-                                       ? $signed({ACC_W{1'b0}}) : racc[gl_acc]));
+                                 : ((cfg_int16 && (gl_acc >= 32))
+                                    ? $signed({ACC_W{1'b0}}) : racc[gl_acc]);
 
             always @(posedge clk) begin
                 if (rst_n && racc_we_l)
@@ -1603,33 +1948,228 @@ module npu_compute #(
     endfunction
 
     wire [8:0]   obuf_snbytes_w = cfg_int16 ? ({2'd0, ppu_nch} << 1) : {2'd0, ppu_nch};
-    wire [15:0]  obuf_ssrcb_w   = ({11'd0, scatter_p} * obuf_snbytes_w) + {8'd0, scatter_bi};
-    wire [6:0]   obuf_rsh_w     = row_scatter ? obuf_ssrcb_w[6:0] : ob_i[6:0];
+    wire [6:0]   obuf_rsh_w     = row_scatter ? scatter_srcb_r : ob_i[6:0];
     wire [511:0] obuf_sh512_w   = shr1024to512_b(obuf, obuf_rsh_w);
 
-    wire [31:0] giss_elem_base = shared_ifm_base_w;
-    wire [31:0] giss_elem_w    = row_dw ? (giss_elem_base + ({16'd0, oc_group} << 6))
-                               : (row_slice ? (giss_elem_base + {16'd0, ga_ch0}) : giss_elem_base);
-    wire [31:0] giss_boff_w    = cfg_int16 ? (giss_elem_w << 1) : giss_elem_w;
-    wire [5:0]  giss_skip_w    = {4'd0, giss_boff_w[1:0]};
-    wire        giss_multi_new = giss_is_pad_w ? (giss_nbyte_new > 16'd64)
-                                               : (({10'd0, giss_skip_w} + giss_nbyte_new) > 16'd64);
-    wire [15:0] giss_left_new  = giss_multi_new
-        ? (giss_is_pad_w ? (giss_nbyte_new - 16'd64) : (giss_nbyte_new - (16'd64 - {10'd0, giss_skip_w})))
-        : 16'd0;
-    wire        giss_last_w    = (ga_left != 16'd0) ? (ga_left <= 16'd64) : ~giss_multi_new;
-    wire        giss_tdone_w   = (ga_left != 16'd0) ? ga_tend_r : giss_tend_new;
-    wire [4:0]  giss_step_eff  = (ga_left != 16'd0) ? ga_step_r : giss_step_new;
-    wire [15:0] giss_fw_inc    = ga_fw + (row_dw ? 16'd1 : {11'd0, giss_step_eff});
-    wire        giss_fw_wrap   = (giss_fw_inc >= {8'd0, cfg_kernel_w});
-    wire [15:0] giss_nfh_w     = giss_fw_wrap
-                               ? ((ga_fh + 16'd1 >= {8'd0, cfg_kernel_h}) ? 16'd0 : (ga_fh + 16'd1))
-                               : ga_fh;
-    wire [15:0] giss_nfw_w     = giss_fw_wrap ? 16'd0 : giss_fw_inc;
+    // Fast 2-bit modulo-4 byte skip via pre-registered 16-bit (r_lo2, c_lo2) LUTs,
+    // split cleanly between DW and Conv (eliminates 2-bit muls, 3-input add, cfg_int16
+    // shift, and 4:1 skip muxes from G0 critical paths!).
+    wire [1:0]  giss_dw_r_lo2     = tile_h_is0_r ? giss_dw_ih_s19[1:0] : giss_dw_rel_h_w[1:0];
+    wire [1:0]  giss_dw_c_lo2     = tile_h_is0_r ? giss_dw_iw_s19[1:0] : giss_dw_rel_w_w[1:0];
+    wire [3:0]  giss_dw_rc_idx    = {giss_dw_r_lo2, giss_dw_c_lo2};
+    wire [1:0]  giss_dw_boff_lo2  = {giss_boff1_rc_lut_r[giss_dw_rc_idx],
+                                     giss_boff0_rc_lut_r[giss_dw_rc_idx]};
+    wire        giss_dw_multi_new = giss_dw_is_pad_w ? giss_gt64_r
+                                                     : giss_multi_rc_lut_r[giss_dw_rc_idx];
+    wire        giss_dw_le64_new  = giss_dw_is_pad_w ? giss_le128_r
+                                                     : giss_le64_rc_lut_r[giss_dw_rc_idx];
+    wire        giss_dw_last_w    = ga_left_nz_r ? ga_left_le64_r : ~giss_dw_multi_new;
+
+    wire [1:0]  giss_c1_r_lo2     = is_deconv ? dec_ih_lo2_w
+                                  : (tile_h_is0_r ? giss_c1_std_ih_s19[1:0] : giss_c1_std_rel_h[1:0]);
+    wire [1:0]  giss_c1_c_lo2     = is_deconv ? dec_iw_lo2_w
+                                  : (tile_h_is0_r ? giss_c1_std_iw_s19[1:0] : giss_c1_std_rel_w[1:0]);
+    wire [3:0]  giss_c1_rc_idx    = {giss_c1_r_lo2, giss_c1_c_lo2};
+    wire [1:0]  giss_c1_boff_lo2  = {giss_boff1_rc_lut_r[giss_c1_rc_idx],
+                                     giss_boff0_rc_lut_r[giss_c1_rc_idx]};
+    wire        giss_c1_multi_new = giss_c1_is_pad_w ? giss_gt64_r
+                                                     : giss_multi_rc_lut_r[giss_c1_rc_idx];
+    wire        giss_c1_le64_new  = giss_c1_is_pad_w ? giss_le128_r
+                                                     : giss_le64_rc_lut_r[giss_c1_rc_idx];
+    wire        giss_c1_last_w    = ga_left_nz_r ? ga_left_le64_r : ~giss_c1_multi_new;
+    // When giss_fw_run_r == 1, nb_s <= 16 <= 61 so giss_c1_last_w == 1 ALWAYS;
+    // decoupling removes giss_c1_multi_new from the Conv burst advance path!
+    wire        giss_c1_adv_w     = giss_fw_run_r ? 1'b1 : giss_c1_last_w;
+
+    wire [1:0]  giss_boff_lo2     = row_dw ? giss_dw_boff_lo2  : giss_c1_boff_lo2;
+    wire [5:0]  giss_skip_w       = {4'd0, giss_boff_lo2};
+    wire        giss_multi_new    = row_dw ? giss_dw_multi_new : giss_c1_multi_new;
+    wire [15:0] giss_left_new     = giss_is_pad_w ? giss_left_by_skip_r[0]
+                                                  : giss_left_by_skip_r[giss_boff_lo2];
+    wire        giss_left_le64_new = row_dw ? giss_dw_le64_new : giss_c1_le64_new;
+    wire        giss_fh_last_w    = (ga_fh[7:0] + 8'd1 >= cfg_kernel_h);
+    wire        giss_tdone_w      = ga_left_nz_r ? ga_tend_r : giss_tend_new;
+    wire        giss_dw_use_b_eff = !ga_left_nz_r && giss_dw_use_b;
+    wire [3:0]  giss_dw_step_eff  = ga_left_nz_r ? ga_step_r[3:0] : giss_dw_step4;
+    // Parallel next-cycle DW remaining-pixel attributes (removes row_pv-ga_p from G0!)
+    wire [4:0]  giss_dw_rem_m1    = ga_p_rem_r - 5'd1;
+    wire        giss_dw_gt8_m1    = giss_dw_rem_m1[4] || (giss_dw_rem_m1[3] && |giss_dw_rem_m1[2:0]);
+    wire [3:0]  giss_dw_c4_m1     = giss_dw_gt8_m1 ? 4'd8 : giss_dw_rem_m1[3:0];
+    wire [3:0]  giss_dw_r4_m1     = (giss_dw_c4_m1 > giss_max_1beat_r[3:0]) ? giss_max_1beat_r[3:0] : giss_dw_c4_m1;
+    wire        giss_dw_f1_m1     = !giss_dw_gt8_m1 && (giss_dw_rem_m1[3:0] <= giss_max_1beat_r[3:0]);
+    wire        giss_dw_i1_m1     = (giss_dw_rem_m1 == 5'd1);
+    wire        giss_dw_l4_m1     = !giss_dw_r4_m1[3] && !(giss_dw_r4_m1[2] && |giss_dw_r4_m1[1:0]);
+    wire [4:0]  giss_dw_rem_mb    = ga_p_rem_r - {1'b0, giss_dw_rem4_r};
+    wire        giss_dw_gt8_mb    = giss_dw_rem_mb[4] || (giss_dw_rem_mb[3] && |giss_dw_rem_mb[2:0]);
+    wire [3:0]  giss_dw_c4_mb     = giss_dw_gt8_mb ? 4'd8 : giss_dw_rem_mb[3:0];
+    wire [3:0]  giss_dw_r4_mb     = (giss_dw_c4_mb > giss_max_1beat_r[3:0]) ? giss_max_1beat_r[3:0] : giss_dw_c4_mb;
+    wire        giss_dw_f1_mb     = !giss_dw_gt8_mb && (giss_dw_rem_mb[3:0] <= giss_max_1beat_r[3:0]);
+    wire        giss_dw_i1_mb     = (giss_dw_rem_mb == 5'd1);
+    wire        giss_dw_l4_mb     = !giss_dw_r4_mb[3] && !(giss_dw_r4_mb[2] && |giss_dw_r4_mb[1:0]);
+    wire        giss_c1_burst_eff = !ga_left_nz_r && giss_fw_run_r && giss_c1_burst;
+    wire        giss_dw_fw_wrap   = (ga_kw_rem_r <= 8'd1);
+    wire        giss_c1_fw_wrap   = giss_c1_burst_eff ? giss_kw_wraps_b : (ga_kw_rem_r <= 8'd1);
+    wire        giss_tp_wrap      = giss_c1_burst_eff ? giss_tp_wraps_b : (ga_tp_rem_r <= 16'd1);
+    wire [15:0] giss_nfh_dw_w     = giss_dw_fw_wrap
+                                  ? (giss_fh_last_w ? 16'd0 : (ga_fh + 16'd1))
+                                  : ga_fh;
+    wire [15:0] giss_nfh_dil_dw_w = giss_dw_fw_wrap
+                                  ? (giss_fh_last_w ? 16'd0 : (ga_fh_dil_r + {8'd0, cfg_dilation_h}))
+                                  : ga_fh_dil_r;
+    wire [15:0] giss_nfh_c1_w     = giss_c1_fw_wrap
+                                  ? (giss_fh_last_w ? 16'd0 : (ga_fh + 16'd1))
+                                  : ga_fh;
+    wire [15:0] giss_nfh_dil_c1_w = giss_c1_fw_wrap
+                                  ? (giss_fh_last_w ? 16'd0 : (ga_fh_dil_r + {8'd0, cfg_dilation_h}))
+                                  : ga_fh_dil_r;
+    // Parallel burst vs single-step pre-adds/subs (decouples giss_c1_burst_eff
+    // from CARRY4 arithmetic into ga_kw_rem_r / ga_tp_rem_r / ga_fw / ga_t / ga_fw_dil_r)
+    wire [15:0] giss_c1_t_b      = ga_t + {12'd0, giss_c1_rem4};
+    wire [15:0] giss_c1_t_1      = ga_t + 16'd1;
+    wire [15:0] giss_c1_tp_rem_b = ga_tp_rem_r - {12'd0, giss_c1_rem4};
+    wire [15:0] giss_c1_tp_rem_1 = ga_tp_rem_r - 16'd1;
+    // keep prevents Vivado from factoring giss_c1_burst back in front of the CARRY4;
+    // giss_fw_run_r guarantees cfg_dilation_w == 1 so ga_fw_dil_r == ga_fw (8-bit) on burst!
+    (* keep = "true" *) wire [7:0] giss_c1_fw_b8 = ga_fw[7:0] + {4'd0, giss_c1_rem4};
+    wire [15:0] giss_c1_fw_b     = {8'd0, giss_c1_fw_b8};
+    wire [15:0] giss_c1_fw_1     = {8'd0, ga_fw[7:0] + 8'd1};
+    wire [7:0]  giss_c1_kw_rem_b = ga_kw_rem_r - {4'd0, giss_c1_rem4};
+    wire [7:0]  giss_c1_kw_rem_1 = ga_kw_rem_r - 8'd1;
+    wire [15:0] giss_c1_fwd_b    = {8'd0, giss_c1_fw_b8};
+    wire [15:0] giss_c1_fwd_1    = ga_fw_dil_r + {8'd0, cfg_dilation_w};
+    wire [15:0] giss_nfw_dw_w     = giss_dw_fw_wrap ? 16'd0 : giss_c1_fw_1;
+    wire [15:0] giss_nfw_dil_dw_w = giss_dw_fw_wrap ? 16'd0 : giss_c1_fwd_1;
+    wire [15:0] giss_nfw_c1_w     = giss_c1_fw_wrap ? 16'd0 : (giss_c1_burst_eff ? giss_c1_fw_b  : giss_c1_fw_1);
+    wire [15:0] giss_nfw_dil_c1_w = giss_c1_fw_wrap ? 16'd0 : (giss_c1_burst_eff ? giss_c1_fwd_b : giss_c1_fwd_1);
+
+    // Unified Row-Engine Gather Launch & Pixel-Group Init decode (collapses 7
+    // inlined task call sites & 3 gp_*[0] copies into 1 clean launch path so
+    // the 50-state case(state) priority tree never sits on ga_*/gs_*/gp_* FFs!)
+    wire        row_grp_go_w      = (state == S_ROW_GRP) && !row_grp_pf && !(!row_dw && px_step_busy);
+    wire        row_fill_go_w     = (state == S_ROW_FILL) && !ga_busy && (ga_f_vld == 5'd0)
+                                  && gs_p_done_r && !px_step_busy;
+    wire        row_ks_go_w       = (state == S_WAIT_WGT_RELOAD) && wgt_reload_done && row_ks_reload;
+    wire        ga_launch_dw_w    = row_grp_go_w && row_dw;
+    wire        ga_l_sl_grp_w     = row_grp_go_w && !row_dw && row_slice;
+    wire        ga_l_sl_more_w    = row_fill_go_w && row_slice && ga_has_more_k_r;
+    wire        ga_l_sl_next_w    = row_fill_go_w && row_slice && !ga_has_more_k_r
+                                  && !row_kslice && px_rem_nz_r;
+    wire        ga_launch_slice_w = ga_l_sl_grp_w || ga_l_sl_more_w || ga_l_sl_next_w || row_ks_go_w;
+    wire        ga_l_ch_grp_w     = row_grp_go_w && !row_dw && !row_slice;
+    wire        ga_l_ch_more_w    = row_fill_go_w && !row_slice && ga_has_more_t_r;
+    wire        ga_l_ch_next_w    = row_fill_go_w && !row_slice && !ga_has_more_t_r
+                                  && !row_kslice && px_rem_nz_r;
+    wire        ga_launch_chunk_w = ga_l_ch_grp_w || ga_l_ch_more_w || ga_l_ch_next_w;
+    wire        ga_launch_any_w   = ga_launch_dw_w || ga_launch_slice_w || ga_launch_chunk_w;
+    wire        px_init0_w        = (row_grp_go_w && !row_dw) || ga_l_sl_next_w || ga_l_ch_next_w;
+    wire        ga_pv_is1_launch_w = px_init0_w ? (grp_pv_w <= 5'd1) : (ga_pv <= 5'd1);
+
+    // Decouple launch DATA muxes from row_fill_go_w (gs_p_done_r / ga_busy / ga_f_vld / px_step_busy):
+    // when ga_launch_slice_w / ga_launch_chunk_w fires, state + ga_has_more_*_r alone select the source!
+    wire        sl_is_more_w      = (state == S_ROW_FILL) && ga_has_more_k_r;
+    wire        sl_use_ks0_w      = (state == S_WAIT_WGT_RELOAD) || ((state == S_ROW_GRP) && row_kslice);
+    wire [15:0] sl_k0_w           = sl_is_more_w ? ga_k1_r          : (sl_use_ks0_w ? row_ks0      : 16'd0);
+    wire [15:0] sl_rem_k_w        = sl_is_more_w ? ga_rem_k_r       : (sl_use_ks0_w ? row_kslen_r  : row_klen);
+    wire [15:0] sl_tap_w          = sl_is_more_w ? ga_next_tap      : (sl_use_ks0_w ? ks0_tap_r    : 16'd0);
+    wire [15:0] sl_ch_w           = sl_is_more_w ? ga_next_ch       : (sl_use_ks0_w ? ks0_ch_r     : 16'd0);
+    wire [15:0] sl_room_w         = sl_is_more_w ? ga_next_room_r   : (sl_use_ks0_w ? ks0_room_r   : cfg_in_c);
+    wire [15:0] sl_fh_w           = sl_is_more_w ? ga_next_fh       : (sl_use_ks0_w ? ks0_fh_r     : 16'd0);
+    wire [15:0] sl_fw_w           = sl_is_more_w ? ga_next_fw       : (sl_use_ks0_w ? ks0_fw_r     : 16'd0);
+    wire [15:0] sl_fh_dil_w       = sl_is_more_w ? ga_next_fh_dil_r : (sl_use_ks0_w ? ks0_fh_dil_r : 16'd0);
+    wire [15:0] sl_fw_dil_w       = sl_is_more_w ? ga_next_fw_dil_r : (sl_use_ks0_w ? ks0_fw_dil_r : 16'd0);
+    wire        sl_bank_w         = (state == S_ROW_FILL) ? ~ga_bank : 1'b0;
+
+    wire        ch_is_more_w      = (state == S_ROW_FILL) && ga_has_more_t_r;
+    wire [15:0] ch_tap0_w         = ch_is_more_w ? ga_tap_end_r      : 16'd0;
+    wire [15:0] ch_fh0_w          = ch_is_more_w ? ga_next_fh0       : 16'd0;
+    wire [15:0] ch_fw0_w          = ch_is_more_w ? ga_next_fw0       : 16'd0;
+    wire [15:0] ch_fh0_dil_w      = ch_is_more_w ? ga_next_fh0_dil_r : 16'd0;
+    wire [15:0] ch_fw0_dil_w      = ch_is_more_w ? ga_next_fw0_dil_r : 16'd0;
+    wire        ch_bank_w         = (state == S_ROW_FILL) ? ~ga_bank : 1'b0;
+    wire [15:0] ga_tv_inc_w       = (row_tpc == 16'd9) ? ((cfg_in_c << 3) + cfg_in_c)
+                                  : (row_tpc == 16'd8) ? (cfg_in_c << 3)
+                                  : (row_tpc == 16'd4) ? (cfg_in_c << 2)
+                                  : (row_tpc == 16'd3) ? ((cfg_in_c << 1) + cfg_in_c)
+                                  : (row_tpc == 16'd2) ? (cfg_in_c << 1)
+                                                       : cfg_in_c;
+    wire        ga_k_base_en_w    = (row_grp_go_w && !row_dw && !row_slice)
+                                 || (row_fill_go_w && !row_slice);
+
+    // 5-bit incremental tracker for (dw_col_smp - dw_col_mac) so mac_step_go_w
+    // replaces 5 serial CARRY4s with a 1-LUT compare (dw_col_diff_r > dw_mac_fw).
+    wire        dw_col_smp_inc_w  = !ga_launch_any_w && ga_f_vld[4] && gs_fit_w && row_dw && ga_f_cend[4];
+    wire        dw_col_mac_go_w   = row_push_snap_w && row_dw && dw_col_mode
+                                  && !(px_remaining <= {11'd0, row_pv});
+    wire [4:0]  dw_col_mac_sub_w  = dw_col_mac_go_w ? ((sp_ow + 16'd1 >= out_tile_w) ? 5'd3 : 5'd1) : 5'd0;
+
+    // Constant-threshold byte-count predicates for parallel min-free LUT fill
+    function [3:0] gt61_64_of;
+        input [15:0] x;
+        input        is_i16;
+        begin
+            if (is_i16)
+                gt61_64_of = { (x > 16'd30), (x > 16'd31), (x > 16'd31), (x > 16'd32) };
+            else
+                gt61_64_of = { (x > 16'd61), (x > 16'd62), (x > 16'd63), (x > 16'd64) };
+        end
+    endfunction
+
+    function [3:0] le125_128_of;
+        input [15:0] x;
+        input        is_i16;
+        begin
+            if (is_i16)
+                le125_128_of = { (x <= 16'd62), (x <= 16'd63), (x <= 16'd63), (x <= 16'd64) };
+            else
+                le125_128_of = { (x <= 16'd125), (x <= 16'd126), (x <= 16'd127), (x <= 16'd128) };
+        end
+    endfunction
 
     // ════════════════════════════════════════════════════════════════════
     // Main FSM
     // ════════════════════════════════════════════════════════════════════
+
+    // Populate precomputed 16-entry (r_lo2, c_lo2) byte-offset / multi-beat LUTs
+    task giss_fill_rc_luts_pre;
+        input [15:0] nb;
+        input [3:0]  multi_by_s;
+        input [3:0]  le64_by_s;
+        input [1:0]  ch0_lo2;
+        integer idx;
+        reg [1:0] rl, cl, el, bo;
+        begin
+            giss_single_nbyte_r      <= nb;
+            giss_gt64_r              <= multi_by_s[0];
+            giss_multi_by_skip_r     <= multi_by_s;
+            giss_le128_r             <= le64_by_s[0];
+            giss_left_le64_by_skip_r <= le64_by_s;
+            giss_left_by_skip_r[0]   <= multi_by_s[0] ? (nb - 16'd64) : 16'd0;
+            giss_left_by_skip_r[1]   <= multi_by_s[1] ? (nb - 16'd63) : 16'd0;
+            giss_left_by_skip_r[2]   <= multi_by_s[2] ? (nb - 16'd62) : 16'd0;
+            giss_left_by_skip_r[3]   <= multi_by_s[3] ? (nb - 16'd61) : 16'd0;
+            for (idx = 0; idx < 16; idx = idx + 1) begin
+                rl = idx[3:2];
+                cl = idx[1:0];
+                el = (rl * giss_rs_lo2_r) + (cl * cfg_in_c[1:0]) + ch0_lo2;
+                bo = cfg_int16 ? {el[0], 1'b0} : el;
+                giss_boff0_rc_lut_r[idx] <= bo[0];
+                giss_boff1_rc_lut_r[idx] <= bo[1];
+                giss_multi_rc_lut_r[idx] <= multi_by_s[bo];
+                giss_le64_rc_lut_r[idx]  <= le64_by_s[bo];
+            end
+        end
+    endtask
+
+    task giss_fill_rc_luts;
+        input [15:0] nb;
+        input [1:0]  ch0_lo2;
+        reg [3:0] multi_by_s, le64_by_s;
+        begin
+            multi_by_s = { (nb > 16'd61), (nb > 16'd62), (nb > 16'd63), (nb > 16'd64) };
+            le64_by_s  = { (nb <= 16'd125), (nb <= 16'd126), (nb <= 16'd127), (nb <= 16'd128) };
+            giss_fill_rc_luts_pre(nb, multi_by_s, le64_by_s, ch0_lo2);
+        end
+    endtask
 
     // Point the gather at a fresh chunk: taps [tap0, tap0+row_tpc) of every
     // packed pixel, landing in abuf bank `bank`. (fh0, fw0) are tracked
@@ -1638,78 +2178,144 @@ module npu_compute #(
         input [15:0] tap0;
         input [15:0] fh0;
         input [15:0] fw0;
+        input [15:0] fh0_dil;
+        input [15:0] fw0_dil;
         input        bank;
+        reg [15:0] nb_c, tpc_c;
         begin
+            nb_c  = cfg_int16 ? {cfg_in_c[14:0], 1'b0} : cfg_in_c;
+            tpc_c = ((tap0 + row_tpc) > row_ntap) ? (row_ntap - tap0) : row_tpc;
             ga_tap0 <= tap0;
-            if (tap0 == 16'd0)
-                ga_k_base <= 16'd0;
-            ga_tpc  <= ((tap0 + row_tpc) > row_ntap) ? (row_ntap - tap0) : row_tpc;
+            ga_tap_end_r    <= tap0 + row_tpc;
+            ga_has_more_t_r <= ((tap0 + row_tpc) < row_ntap);
+            ga_tpc      <= tpc_c;
+            ga_tp_rem_r <= tpc_c;
             ga_bank <= bank;
             ga_p    <= 5'd0;
             ga_t    <= 16'd0;
             gs_p    <= 5'd0;
+            gs_p_done_r <= 1'b0;
             gs_t    <= 16'd0;
-            gs_e    <= 16'd0;
-            gs_left <= 16'd0;
-            ga_left <= 16'd0;
+            gs_t_inc_r <= 11'd0;
+            giss_fill_rc_luts(nb_c, 2'd0);
+            gs_e           <= 16'd0;
+            gs_left        <= 16'd0;
+            gs_left_le64_r <= 1'b1;
+            gs_cont_r      <= 1'b0;
+            ga_left        <= 16'd0;
+            ga_left_nz_r   <= 1'b0;
+            ga_left_le64_r <= 1'b1;
             ga_pad_r<= 1'b0;
             ga_fh   <= fh0;
             ga_fw   <= fw0;
             ga_fh0  <= fh0;
             ga_fw0  <= fw0;
+            ga_kw_rem_r  <= cfg_kernel_w - fw0[7:0];
+            ga_kw0_rem_r <= cfg_kernel_w - fw0[7:0];
+            ga_fh_dil_r  <= fh0_dil;
+            ga_fw_dil_r  <= fw0_dil;
+            ga_fh0_dil_r <= fh0_dil;
+            ga_fw0_dil_r <= fw0_dil;
             ga_busy <= 1'b1;
             ga_on   <= 1'b1;
         end
     endtask
 
-    // One channel slice of a single tap. Coordinates (tap, ch, fh, fw) are
-    // stepped incrementally across slices without division or modulo.
+    // One channel slice of a single tap. Coordinates (tap, ch, fh, fw),
+    // remaining K (rem_k), and remaining tap room (room_in = cfg_in_c - ch)
+    // are stepped incrementally without division, modulo, or serial subtractors.
     task row_start_slice;
         input [15:0] k0;
+        input [15:0] rem_k;
         input [15:0] tap;
         input [15:0] ch;
+        input [15:0] room_in;
         input [15:0] fh;
         input [15:0] fw;
+        input [15:0] fh_dil;
+        input [15:0] fw_dil;
         input        bank;
-        reg [15:0] room, len_raw, lim, len;
+        reg [15:0] room, bsz16, len, nb_s;
+        reg [3:0]  sl_multi_s, sl_le64_s;
+        reg        cmp_r_le_k, cmp_r_le_b, cmp_k_le_b, tap_fin;
         begin
-            room    = (cfg_in_c == 16'd0) ? 16'd0 : (cfg_in_c - ch);
-            len_raw = ({3'd0, row_bank_sz} < room) ? {3'd0, row_bank_sz} : room;
-            lim     = row_kslice ? row_ksend : row_klen;
-            len     = ((k0 + len_raw) > lim) ? (lim - k0) : len_raw;
-            ga_k0   <= k0;
+            // Pre-registered room_in + 3-way parallel min eliminates both
+            // (cfg_in_c - ch) and serial min(min(room, rem_k), row_bank_sz)!
+            room       = in_c_is0_r ? 16'd0 : room_in;
+            bsz16      = {3'd0, row_bank_sz};
+            cmp_r_le_k = (room <= rem_k);
+            cmp_r_le_b = (room <= bsz16);
+            cmp_k_le_b = (rem_k <= bsz16);
+            len        = (cmp_r_le_k && cmp_r_le_b) ? room
+                       : cmp_k_le_b                 ? rem_k
+                                                    : bsz16;
+            tap_fin    = !in_c_is0_r && cmp_r_le_k && cmp_r_le_b;
+            nb_s       = cfg_int16 ? {len[14:0], 1'b0} : len;
+            // Min-free parallel threshold checks cut CARRY4 compare out of RC LUTs!
+            sl_multi_s = gt61_64_of(room, cfg_int16)
+                       & gt61_64_of(rem_k, cfg_int16)
+                       & gt61_64_of(bsz16, cfg_int16);
+            sl_le64_s  = le125_128_of(room, cfg_int16)
+                       | le125_128_of(rem_k, cfg_int16)
+                       | le125_128_of(bsz16, cfg_int16);
+            ga_k0           <= k0;
+            ga_k1_r         <= k0 + len;
+            ga_rem_k_r      <= rem_k - len;
+            ga_has_more_k_r <= (rem_k > len);
             ga_ch0  <= ch;
             ga_nch  <= len;
+            giss_fill_rc_luts_pre(nb_s, sl_multi_s, sl_le64_s, ch[1:0]);
             ga_tap0 <= tap;
-            ga_tpc  <= 16'd1;
+            ga_tpc      <= 16'd1;
+            ga_tp_rem_r <= 16'd1;
             ga_bank <= bank;
             ga_p    <= 5'd0;
             ga_t    <= 16'd0;
             gs_p    <= 5'd0;
+            gs_p_done_r <= 1'b0;
             gs_t    <= 16'd0;
-            gs_e    <= 16'd0;
-            gs_left <= 16'd0;
-            ga_left <= 16'd0;
+            gs_t_inc_r <= 11'd0;
+            gs_e           <= 16'd0;
+            gs_left        <= 16'd0;
+            gs_left_le64_r <= 1'b1;
+            gs_cont_r      <= 1'b0;
+            ga_left        <= 16'd0;
+            ga_left_nz_r   <= 1'b0;
+            ga_left_le64_r <= 1'b1;
             ga_pad_r<= 1'b0;
             ga_fh   <= fh;
             ga_fw   <= fw;
             ga_fh0  <= fh;
             ga_fw0  <= fw;
-            if (cfg_in_c != 16'd0 && (ch + len >= cfg_in_c)) begin
-                ga_next_ch  <= 16'd0;
-                ga_next_tap <= tap + 16'd1;
+            ga_kw_rem_r  <= cfg_kernel_w - fw[7:0];
+            ga_kw0_rem_r <= cfg_kernel_w - fw[7:0];
+            ga_fh_dil_r  <= fh_dil;
+            ga_fw_dil_r  <= fw_dil;
+            ga_fh0_dil_r <= fh_dil;
+            ga_fw0_dil_r <= fw_dil;
+            if (tap_fin) begin
+                ga_next_ch     <= 16'd0;
+                ga_next_room_r <= cfg_in_c;
+                ga_next_tap    <= tap + 16'd1;
                 if (fw + 16'd1 >= {8'd0, cfg_kernel_w}) begin
-                    ga_next_fw <= 16'd0;
-                    ga_next_fh <= fh + 16'd1;
+                    ga_next_fw       <= 16'd0;
+                    ga_next_fh       <= fh + 16'd1;
+                    ga_next_fw_dil_r <= 16'd0;
+                    ga_next_fh_dil_r <= fh_dil + {8'd0, cfg_dilation_h};
                 end else begin
-                    ga_next_fw <= fw + 16'd1;
-                    ga_next_fh <= fh;
+                    ga_next_fw       <= fw + 16'd1;
+                    ga_next_fh       <= fh;
+                    ga_next_fw_dil_r <= fw_dil + {8'd0, cfg_dilation_w};
+                    ga_next_fh_dil_r <= fh_dil;
                 end
             end else begin
-                ga_next_ch  <= ch + len;
-                ga_next_tap <= tap;
-                ga_next_fh  <= fh;
-                ga_next_fw  <= fw;
+                ga_next_ch       <= ch + len;
+                ga_next_room_r   <= room - len;
+                ga_next_tap      <= tap;
+                ga_next_fh       <= fh;
+                ga_next_fw       <= fw;
+                ga_next_fh_dil_r <= fh_dil;
+                ga_next_fw_dil_r <= fw_dil;
             end
             ga_busy <= 1'b1;
             ga_on   <= 1'b1;
@@ -1750,6 +2356,18 @@ module npu_compute #(
             ppu_zp_w     <= 0;
             // Internal state
             tile_y <= 0; tile_x <= 0; oc_group <= 0;
+            pool_stream_r <= 1'b0;
+            dw_stream_r <= 1'b0;
+            pool_vec_aligned_r <= 1'b0;
+            pool_vec_stream_r <= 1'b0;
+            pool_vec_pix_cap_r <= 3'd1;
+            pool_vec_multi_r <= 1'b0;
+            pool_need_div_r <= 1'b0;
+            row_nz_bmp_r <= {ROW_N{1'b0}};
+            mac_s1_act0_r <= {DATA_W{1'b0}};
+            mac_s2_act0_r <= {DATA_W{1'b0}};
+            mac_s1_vld <= 1'b0; mac_s1_clr <= 1'b0;
+            mac_s2_vld <= 1'b0; mac_s2_clr <= 1'b0;
             single_tile_active <= 1'b0;
             single_tile_h_actual <= 16'd0;
             single_tile_w_actual <= 16'd0;
@@ -1765,15 +2383,68 @@ module npu_compute #(
             ppu_wait_cnt <= 0;
             param_word_idx <= 0; param_read_issued <= 0;
             wgt_base <= 0; act_base <= 0; param_base <= 0; out_base <= 0;
-            dw_ch_idx <= 0; dw_cnt <= 0; dw_read_issued <= 0; dw_init_phase <= 0;
+            dw_ch_idx <= 0; dw_cnt <= 0; dw_wgt_wait <= 2'd0; dw_init_phase <= 0;
             dw_oh <= 0; dw_ow <= 0; dw_fh <= 0; dw_fw <= 0;
             dw_kernel_size <= 0; dw_tap_idx <= 8'd0;
             dw_wgt_bsel_base <= 0;
-            dw_iss_vld <= 1'b0; dw_ret_vld <= 1'b0;
-            dw_iss_bsel <= 2'd0; dw_ret_bsel <= 2'd0;
-            dw_iss_last <= 1'b0; dw_ret_last <= 1'b0;
-            dw_iss_clr <= 1'b0; dw_ret_clr <= 1'b0;
+            dw_iss_vld <= 1'b0; dw_mid_vld <= 1'b0; dw_ret_vld <= 1'b0;
+            dw_a0_pad <= 1'b0; dw_a1_pad <= 1'b0;
+            dw_iss_pad <= 1'b0; dw_mid_pad <= 1'b0; dw_ret_pad <= 1'b0;
+            dw_mac_vld <= 1'b0; dw_mac_clr <= 1'b0; dw_mac_last <= 1'b0;
+            dw_oh_abs_r <= 16'd0; dw_ow_abs_r <= 16'd0;
+            dw_oh_rel_r <= 16'd0; dw_ow_rel_r <= 16'd0;
+            dw_fh_dil_r <= 16'd0; dw_fw_dil_r <= 16'd0;
+            pool_oh_abs_r <= 16'd0; pool_pix_abs_w_r <= 16'd0;
+            pool_oh_rel_r <= 16'd0; pool_pix_rel_w_r <= 16'd0;
+            pool_org_h_sh_r <= 16'd0; pool_org_w_sw_r <= 16'd0;
+            px_step_busy <= 1'b0; px_step_idx <= 4'd0; px_step_tgt <= 4'd0;
+            px_cur_oh <= 16'd0; px_cur_ow <= 16'd0;
+            px_cur_oh_sh <= 20'd0; px_cur_ow_sw <= 20'd0;
+            dwl_tap_inc_r <= 32'd0;
+            gs_t_inc_r <= 11'd0;
+            gs_cont_r <= 1'b0;
+            ga_kw_rem_r <= 8'd1; ga_kw0_rem_r <= 8'd1; ga_tp_rem_r <= 16'd1;
+            in_c_is0_r <= 1'b0;
+            ga_k1_r <= 16'd0; ga_rem_k_r <= 16'd0; ga_has_more_k_r <= 1'b0;
+            row_kslen_r <= 16'd0;
+            is_deconv_r <= 1'b0;
+            dec_sh_h_r <= 2'd0; dec_sh_w_r <= 2'd0;
+            dec_hole_mask_h_r <= 3'd0; dec_hole_mask_w_r <= 3'd0;
+            dec_org_h_hi_r <= 20'sd0; dec_org_w_hi_r <= 20'sd0;
+            giss_fw_run_r <= 1'b0;
+            tile_h_is0_r <= 1'b0;
+            giss_rs_lo2_r <= 2'd0;
+            giss_le128_r <= 1'b1;
+            giss_left_le64_by_skip_r <= 4'hF;
+            ga_left_nz_r <= 1'b0;
+            ga_left_le64_r <= 1'b1;
+            ga_next_room_r <= 16'd0;
+            ks0_room_r <= 16'd0;
+            dw_nz_bmp_r <= {ARRAY_SIZE{1'b0}};
+            ob_rem <= 8'd0;
+            dw_oldest_col_r <= 16'd0;
+            giss_single_nbyte_r <= 16'd0;
+            giss_gt64_r <= 1'b0; giss_multi_by_skip_r <= 4'd0;
+            giss_left_by_skip_r[0] <= 16'd0; giss_left_by_skip_r[1] <= 16'd0;
+            giss_left_by_skip_r[2] <= 16'd0; giss_left_by_skip_r[3] <= 16'd0;
+            av_iss_done <= 1'b0; av_s1_vld <= 1'b0; av_s2_vld <= 1'b0; av_s3_vld <= 1'b0;
+            av_s1_sub <= 3'd0; av_s2_sub <= 3'd0; av_s3_sub <= 3'd0;
+            av_pf_has_nx_r <= 1'b0;
+            av_pf_act_addr_r <= {ACT_ADDR_W{1'b0}};
+            av_pf_wgt_addr_r <= {WGT_ADDR_W{1'b0}};
+            add_cmp_phase <= 2'd0;
+            sh_ofm_oh_r <= 16'd0; sh_ofm_ow_r <= 16'd0;
+            sh_ofm_term_h_r <= 32'd0; sh_ofm_term_w_r <= 32'd0; sh_ofm_base_r <= 32'd0;
+            pv_ofm_p0_vld <= 1'b0; pv_ofm_p1_vld <= 1'b0; pv_ofm_p2_vld <= 1'b0;
+            pv_ofm_p0_ptr <= 2'd0; pv_ofm_p1_ptr <= 2'd0; pv_ofm_p2_ptr <= 2'd0;
+            scatter_pix_b_r <= 32'd0; scatter_baddr_r <= 32'd0; scatter_rem_r <= 9'd0;
+            scatter_srcb_r <= 7'd0;
+            dw_nch_r <= ARRAY_SIZE[4:0];
+            dw_iss_bsel <= 2'd0; dw_mid_bsel <= 2'd0; dw_ret_bsel <= 2'd0;
+            dw_iss_last <= 1'b0; dw_mid_last <= 1'b0; dw_ret_last <= 1'b0;
+            dw_iss_clr <= 1'b0; dw_mid_clr <= 1'b0; dw_ret_clr <= 1'b0;
             dw_kdone <= 1'b0;
+            dw_col_mode <= 1'b0; dw_stream_1p <= 1'b0;
             dw_grp_base <= 0;
             pool_grp_base <= 0;
             mac1d_fire <= 1'b0;
@@ -1786,15 +2457,27 @@ module npu_compute #(
             wst_ik <= 16'd0;
             wst_ic <= 7'd0;
             wst_kend <= 16'd0;
-            wst_f_kend <= 2'd0;
+            wst_f_kend <= 3'd0;
             row_ki <= 16'd0;
             row_kc0 <= 16'd0;
+            mac_koff_r <= 11'd0;
+            use_row_r <= 1'b0;
+            row_kslice_r <= 1'b0;
+            row_group_ch_r <= 7'd0;
+            row_group_sh_r <= 3'd0;
+            ga_fh_dil_r <= 16'd0;
+            ga_fw_dil_r <= 16'd0;
+            ga_fh0_dil_r <= 16'd0;
+            ga_fw0_dil_r <= 16'd0;
+            add_rnd_a_r <= 33'sd0;
+            add_rnd_b_r <= 33'sd0;
             ga_pad_r <= 1'b0;
             ga_cend_r <= 1'b0;
             ga_slot_r <= 4'd0;
             ga_oh <= 16'd0;
             ga_ow <= 16'd0;
             ga_ic_col <= 16'd0;
+            ga_ic_col_abs_r <= 19'sd0;
             ga_col_done <= 1'b0;
             dw_col_iss <= 16'd0;
             dw_col_smp <= 16'd0;
@@ -1822,17 +2505,71 @@ module npu_compute #(
             ga_on <= 1'b0;
             ga_busy <= 1'b0;
             ga_pv <= 5'd1;
+            ga_p_last_r <= 1'b1;
+            dw_ch_eff_r <= 16'd0;
+            concat_nx_ch_r <= 16'd0;
+            rsz_in_h_m1_r <= 16'd0;
+            rsz_in_w_m1_r <= 16'd0;
             row_grp_pf <= 1'b0;
             pf_pv <= 5'd1;
             pf_oh <= 16'd0;
             pf_ow <= 16'd0;
             row_slice <= 1'b0;
-            ga_f_vld <= 2'd0;
-            ga_f_cend <= 2'd0;
-            ga_f_slot[0] <= 4'd0; ga_f_slot[1] <= 4'd0;
-            ga_f_step[0] <= 5'd1; ga_f_step[1] <= 5'd1;
+            ga_f_vld <= 5'd0;
+            ga_f_cend <= 5'd0;
+            ga_f_pad  <= 5'd0;
+            ga_f_tend <= 5'd0;
+            for (i = 0; i < 5; i = i + 1) begin
+                ga_f_skip[i] <= 6'd0;
+                ga_f_base[i] <= 7'd0;
+                ga_f_nelt[i] <= 11'd0;
+                ga_f_slot[i] <= 4'd0;
+                ga_f_step[i] <= 5'd1;
+            end
+            ga_a0_vld <= 1'b0; ga_a1_vld <= 1'b0;
+            ga_a0_cont <= 1'b0; ga_a1_cont <= 1'b0;
+            ga_a0_ch <= 16'd0; ga_a1_ch <= 16'd0;
+            pv_a0_vld <= 1'b0; pv_a1_vld <= 1'b0;
+            dw_a0_vld <= 1'b0; dw_a0_last <= 1'b0; dw_a0_clr <= 1'b0;
+            dw_a1_vld <= 1'b0; dw_a1_last <= 1'b0; dw_a1_clr <= 1'b0;
+            ifm_a0_r <= 16'd0; ifm_a0_c <= 16'd0;
+            pv_tgt_r <= 5'd1;
+            ga_cur_dec_oh_r <= 19'sd0; ga_cur_dec_ow_r <= 19'sd0;
+            ga_cur_dec_oh_hi_r <= 20'sd0; ga_cur_dec_ow_hi_r <= 20'sd0;
+            ga_cur_oh_abs_sh_r <= 19'sd0; ga_cur_ow_abs_sw_r <= 19'sd0;
+            ga_cur_oh_inb_r <= 19'sd0; ga_cur_ow_inb_r <= 19'sd0;
+            ga_cur_ow_inb_m8_r <= 19'sd0; ga_cur_ow_inb_m4_r <= 19'sd0;
+            px_step_wrap_r <= 1'b0;
+            px_cur_oh_abs_sh <= 19'sd0; px_cur_oh_inb <= 19'sd0;
+            px_cur_ow_abs_sw <= 19'sd0; px_cur_ow_inb <= 19'sd0;
+            px_cur_ow_inb_m8 <= 19'sd0; px_cur_ow_inb_m4 <= 19'sd0;
+            wst_rem_ch_r <= 7'd0;
+            ga_t_last_r <= 1'b0;
+            add_nx_el_r <= 32'd0; add_nx_tl_r <= 32'd0;
+            sp_oh_sh_r <= 20'd0; sp_ow_sw_r <= 20'd0;
+            sp_oh_abs_sh_r <= 19'sd0; sp_ow_abs_sw_r <= 19'sd0; sp_oh_inb_r <= 19'sd0; sp_ow_inb_r <= 19'sd0;
+            sp_ow_inb_m8_r <= 19'sd0; sp_ow_inb_m4_r <= 19'sd0;
+            ga_oh_sh_r <= 20'd0; ga_ow_sw_r <= 20'd0; ga_p_sw_r <= 20'd0;
+            ga_oh_abs_sh_r <= 19'sd0; ga_ow_abs_sw_r <= 19'sd0; ga_oh_inb_r <= 19'sd0; ga_ow_inb_r <= 19'sd0;
+            ga_p_abs_sw_r <= 19'sd0; ga_p_inb_r <= 19'sd0;
+            ga_p_inb_m8_r <= 19'sd0; ga_p_inb_m4_r <= 19'sd0;
+            ga_tap_end_r <= 16'd0; ga_has_more_t_r <= 1'b0;
+            for (i = 0; i < 8; i = i + 1) begin
+                gp_dec_oh[i] <= 19'sd0;
+                gp_dec_ow[i] <= 19'sd0;
+                gp_dec_oh_hi[i] <= 20'sd0;
+                gp_dec_ow_hi[i] <= 20'sd0;
+                gp_oh_sh[i] <= 20'd0;
+                gp_ow_sw[i] <= 20'd0;
+                gp_oh_abs_sh[i] <= 19'sd0;
+                gp_ow_abs_sw[i] <= 19'sd0;
+                gp_oh_inb[i] <= 19'sd0;
+                gp_ow_inb[i] <= 19'sd0;
+                gp_ow_inb_m8[i] <= 19'sd0;
+                gp_ow_inb_m4[i] <= 19'sd0;
+            end
             wst_on <= 1'b0;
-            wst_f_vld <= 2'd0;
+            wst_f_vld <= 3'd0;
             dwl_on <= 1'b0;
             ppu_npix <= 5'd1;
             ppu_nch <= 7'd1;
@@ -1854,29 +2591,73 @@ module npu_compute #(
             cached_param_vld <= 1'b0;
             cached_param_base <= {PARAM_ADDR_W{1'b0}};
             cached_param_nch <= 7'd0;
+            param_tgt_r <= 9'd0;
+            ga_f_fit0_r <= 1'b1;
+            ga_f_take_b0_r <= 7'd0;
+            ga_f_take_el0_r <= 7'd0;
+            ga_f_rem0_r <= 12'd0;
+            ga_f_rem0_le64_r <= 1'b1;
+            gs_left_le64_r <= 1'b1;
+            gs_p_done_r <= 1'b0;
+            dw_col_diff_r <= 5'd0;
+            ga_next_fh_dil_r <= 16'd0;
+            ga_next_fw_dil_r <= 16'd0;
+            ga_next_fh0_dil_r <= 16'd0;
+            ga_next_fw0_dil_r <= 16'd0;
+            ks0_fh_dil_r <= 16'd0;
+            ks0_fw_dil_r <= 16'd0;
+            pv_vec_ok_r <= 1'b0;
+            pv_fast_cache_hit_r <= 1'b0;
+            av_nbeats_m1_r <= 2'd0;
+            ga_p_rem_r <= 5'd1;
+            giss_dw_rem4_r <= 4'd1;
+            row_pv_rem4_r <= 4'd1;
+            giss_dw_fits_1b_r <= 1'b1;
+            giss_dw_is1_r <= 1'b1;
+            giss_dw_le4_r <= 1'b1;
+            row_pv_fits_1b_r <= 1'b1;
+            row_pv_is1_r <= 1'b1;
+            row_pv_le4_r <= 1'b1;
+            giss_boff0_rc_lut_r <= 16'd0;
+            giss_boff1_rc_lut_r <= 16'd0;
+            giss_multi_rc_lut_r <= 16'd0;
+            giss_le64_rc_lut_r  <= 16'hFFFF;
             sp_oh <= 0; sp_ow <= 0; tile_oh_origin <= 0; tile_ow_origin <= 0;
             // Pooling resets
-            pool_acc <= 0; pool_count <= 0;
+            pool_acc <= 0; pool_count <= 0; pool_cnt_nz_r <= 1'b0;
             pool_fh <= 0; pool_fw <= 0; pool_oh <= 0; pool_ow <= 0;
             pool_ch <= 0; pool_kh <= 0; pool_kw <= 0; pool_sh <= 0; pool_sw <= 0;
             pool_rd_phase <= 0; pool_wb_phase <= 0;
             pool_wb_addr <= 0; pool_wb_bytesel <= 0; pool_wb_byte <= 0;
             pool_vec_ch_base <= 0; pool_vec_div_lane <= 0;
+            pd_iss_done <= 1'b0; pd_wb_done <= 1'b0;
+            pd_s0_vld <= 1'b0; pd_s1_vld <= 1'b0; pd_s2_vld <= 1'b0; pd_s3_vld <= 1'b0; pd_s4_vld <= 1'b0;
+            pd_s0_last <= 1'b0; pd_s1_last <= 1'b0; pd_s2_last <= 1'b0; pd_s3_last <= 1'b0; pd_s4_last <= 1'b0;
+            pd_s0_lane <= 6'd0; pd_s1_lane <= 6'd0; pd_s2_lane <= 6'd0; pd_s3_lane <= 6'd0; pd_s4_lane <= 6'd0;
+            pd_s0_src <= {ACC_W{1'b0}}; pd_s1_src <= {ACC_W{1'b0}}; pd_s2_src <= {ACC_W{1'b0}}; pd_s3_src <= {ACC_W{1'b0}};
+            pd_s1_neg <= 1'b0; pd_s2_neg <= 1'b0; pd_s3_neg <= 1'b0;
+            pd_s1_is1 <= 1'b0; pd_s2_is1 <= 1'b0; pd_s3_is1 <= 1'b0;
+            pd_s1_rnd <= 32'd0; pd_s2_rnd <= 32'd0; pd_s1_rcp <= 32'd0;
+            pd_s2_p00 <= 32'd0; pd_s2_p01 <= 32'd0; pd_s2_p10 <= 32'd0; pd_s2_p11 <= 32'd0;
+            pd_s3_quot <= 32'd0; pd_s4_res <= {ACC_W{1'b0}};
             pool_vec_pix_idx <= 0; pool_vec_batch_n <= 1;
-            pv_f_vld <= 2'b00; pv_f_oob <= 2'b00;
-            pv_f_pix[0] <= 3'd0; pv_f_pix[1] <= 3'd0;
-            pv_f_pend <= 2'b00; pv_f_bend <= 2'b00;
-            pv_f_oh[0] <= 16'd0; pv_f_oh[1] <= 16'd0;
-            pv_f_ow[0] <= 16'd0; pv_f_ow[1] <= 16'd0;
-            pv_f_bn[0] <= 3'd1;  pv_f_bn[1] <= 3'd1;
+            pv_f_vld <= 5'd0; pv_f_oob <= 5'd0;
+            pv_f_pend <= 5'd0; pv_f_bend <= 5'd0;
+            for (i = 0; i < 5; i = i + 1) begin
+                pv_f_pix[i] <= 3'd0;
+                pv_f_oh[i]  <= 16'd0;
+                pv_f_ow[i]  <= 16'd0;
+                pv_f_bn[i]  <= 3'd1;
+            end
             pv_b_cd <= 2'd0; pv_chgrp_done <= 1'b0;
             pv_div_oh <= 16'd0; pv_div_ow <= 16'd0;
             for (i = 0; i < 4; i = i + 1) begin
-                pv_q_oh[i] <= 16'd0;
-                pv_q_ow[i] <= 16'd0;
-                pv_q_bn[i] <= 3'd1;
-                pv_q_nb[i] <= 4'd1;
+                pv_q_oh[i]  <= 16'd0;
+                pv_q_ow[i]  <= 16'd0;
+                pv_q_bch[i] <= 7'd64;
+                pv_q_nb[i]  <= 4'd1;
             end
+            px_rem_nz_r <= 1'b0;
             pv_q_wptr <= 2'd0; pv_q_rptr <= 2'd0;
             pv_q_cnt <= 3'd0; pv_inflight_cnt <= 3'd0;
             // Add / Mul resets
@@ -1902,6 +2683,8 @@ module npu_compute #(
             concat_pix_off_acc <= 32'd0; ga_k_base <= 16'd0;
             rsz_tile_q40_h <= 72'd0; rsz_tile_q40_w <= 72'd0;
             rsz_cur_q40_h  <= 72'd0; rsz_cur_q40_w  <= 72'd0;
+            rsz_pf_ow      <= 16'd0;
+            rsz_pf_wrap_r  <= 1'b0;  rsz_wrap_r     <= 1'b0;
             rsz_tile_ih_origin <= 16'd0; rsz_tile_iw_origin <= 16'd0;
             rsz_top_r <= 26'sd0; rsz_bot_r <= 26'sd0;
         end else begin
@@ -1965,6 +2748,12 @@ module npu_compute #(
             // old full-layer scatter into registers is gone. Same two-stage
             // pipeline as the gather: request every cycle, sample two later.
             // ══════════════════════════════════════════════════════════════
+            wst_f_vld[2]  <= wst_f_vld[1];
+            wst_f_skip[2] <= wst_f_skip[1];
+            wst_f_k[2]    <= wst_f_k[1];
+            wst_f_c0[2]   <= wst_f_c0[1];
+            wst_f_nch[2]  <= wst_f_nch[1];
+            wst_f_kend[2] <= wst_f_kend[1];
             wst_f_vld[1]  <= wst_f_vld[0];
             wst_f_skip[1] <= wst_f_skip[0];
             wst_f_k[1]    <= wst_f_k[0];
@@ -1986,16 +2775,19 @@ module npu_compute #(
                     wst_f_kend[0] <= wiss_kend_w;
                     wst_iss_byte  <= wst_iss_byte + {24'd0, wiss_take_b_w};
                     if (wiss_kend_w) begin
-                        wst_ic <= 7'd0;
-                        wst_ik <= wst_ik + 16'd1;
-                    end else
-                        wst_ic <= wst_ic + wiss_take_ch_w;
+                        wst_ic       <= 7'd0;
+                        wst_rem_ch_r <= row_nch;
+                        wst_ik       <= wst_ik + 16'd1;
+                    end else begin
+                        wst_ic       <= wst_ic + wiss_avail_ch_w;
+                        wst_rem_ch_r <= wst_rem_ch_r - wiss_avail_ch_w;
+                    end
                 end else
                     wgt_rd_en <= 1'b0;
             end
 
-            if (wst_f_vld[1] && wst_f_kend[1]) begin
-                wst_sk <= wst_f_k[1] + 16'd1;
+            if (wst_f_vld[2] && wst_f_kend[2]) begin
+                wst_sk <= wst_f_k[2] + 16'd1;
             end
 
             // Depthwise weight load: 1 beat per cycle pipelined via wst_f_*.
@@ -2009,25 +2801,165 @@ module npu_compute #(
                 wst_f_nch[0]  <= dwl_iss_take_ch;
                 wst_f_kend[0] <= dwl_iss_kend_w;
                 if (dwl_iss_kend_w) begin
-                    wst_ic <= 7'd0;
+                    wst_ic       <= 7'd0;
+                    wst_rem_ch_r <= row_nch;
                     if (dwl_tap + 16'd1 >= row_klen)
                         dwl_on <= 1'b0;
-                    else
-                        dwl_tap <= dwl_tap + 16'd1;
+                    else begin
+                        dwl_tap       <= dwl_tap + 16'd1;
+                        dwl_tap_inc_r <= dwl_tap_inc_r + {16'd0, cfg_in_c};
+                    end
                 end else begin
-                    wst_ic <= wst_ic + dwl_iss_take_ch;
+                    wst_ic       <= wst_ic + dwl_iss_avail_ch;
+                    wst_rem_ch_r <= wst_rem_ch_r - dwl_iss_avail_ch;
                 end
             end
 
-            ga_f_vld[1]  <= ga_f_vld[0];
-            ga_f_pad[1]  <= ga_f_pad[0];
-            ga_f_skip[1] <= ga_f_skip[0];
-            ga_f_base[1] <= ga_f_base[0];
-            ga_f_nelt[1] <= ga_f_nelt[0];
-            ga_f_step[1] <= ga_f_step[0];
-            ga_f_slot[1] <= ga_f_slot[0];
-            ga_f_tend[1] <= ga_f_tend[0];
-            ga_f_cend[1] <= ga_f_cend[0];
+            // (ifm_a1_term_r/c moved to dedicated sync-only DSP48E1 PREG block above)
+
+            // ─── Shared 3-Stage OFM Address Pipeline (oh/ow -> parallel DSPs -> sh_ofm_base_r) ───
+            sh_ofm_oh_r     <= pv_q_push_w ? pv_snap_oh_w : sh_ofm_oh_w;
+            sh_ofm_ow_r     <= pv_q_push_w ? pv_snap_ow_w : sh_ofm_ow_w;
+            sh_ofm_term_h_r <= sh_ofm_term_h_w[31:0];
+            sh_ofm_term_w_r <= sh_ofm_term_w_w[31:0];
+            sh_ofm_base_r   <= sh_ofm_term_h_r + sh_ofm_term_w_r;
+            pv_ofm_p0_vld   <= pv_q_push_w;
+            pv_ofm_p0_ptr   <= pv_q_wptr;
+            pv_ofm_p1_vld   <= pv_ofm_p0_vld;
+            pv_ofm_p1_ptr   <= pv_ofm_p0_ptr;
+            pv_ofm_p2_vld   <= pv_ofm_p1_vld;
+            pv_ofm_p2_ptr   <= pv_ofm_p1_ptr;
+            if (pv_ofm_p2_vld)
+                pv_q_base[pv_ofm_p2_ptr] <= sh_ofm_base_r;
+
+            // ─── 1-Pixel/Cycle Group Coordinate Stepper (replaces 9-copy divider) ───
+            if (px_init0_w) begin
+                gp_dec_oh[0]    <= dec_org_h_add_pt_r + $signed({3'd0, sp_oh});
+                gp_dec_ow[0]    <= dec_org_w_add_pl_r + $signed({3'd0, sp_ow});
+                gp_dec_oh_hi[0] <= dec_org_h_hi_r     + $signed({4'd0, sp_oh});
+                gp_dec_ow_hi[0] <= dec_org_w_hi_r     + $signed({4'd0, sp_ow});
+                gp_oh_sh[0]     <= sp_oh_sh_r;
+                gp_ow_sw[0]     <= sp_ow_sw_r;
+                gp_oh_abs_sh[0] <= sp_oh_abs_sh_r;
+                gp_ow_abs_sw[0] <= sp_ow_abs_sw_r;
+                gp_oh_inb[0]    <= sp_oh_inb_r;
+                gp_ow_inb[0]    <= sp_ow_inb_r;
+                gp_ow_inb_m8[0] <= sp_ow_inb_m8_r;
+                gp_ow_inb_m4[0] <= sp_ow_inb_m4_r;
+                px_cur_oh        <= sp_oh;
+                px_cur_ow        <= sp_ow;
+                px_cur_oh_sh     <= sp_oh_sh_r;
+                px_cur_ow_sw     <= sp_ow_sw_r;
+                px_cur_oh_abs_sh <= sp_oh_abs_sh_r;
+                px_cur_oh_inb    <= sp_oh_inb_r;
+                px_cur_ow_abs_sw <= sp_ow_abs_sw_r;
+                px_cur_ow_inb    <= sp_ow_inb_r;
+                px_cur_ow_inb_m8 <= sp_ow_inb_m8_r;
+                px_cur_ow_inb_m4 <= sp_ow_inb_m4_r;
+                px_step_wrap_r   <= ((sp_ow + 16'd1) >= out_tile_w);
+                px_step_idx      <= 4'd1;
+                px_step_tgt      <= grp_pv_w[3:0];
+                px_step_busy     <= 1'b1;
+            end else if (px_step_busy) begin
+                if (px_step_idx < px_step_tgt) begin
+                    gp_dec_oh[px_step_idx[2:0]]    <= px_step_wrap_r ? px_dec_oh_p1    : px_dec_oh_c;
+                    gp_dec_ow[px_step_idx[2:0]]    <= px_step_wrap_r ? dec_org_w_add_pl_r : px_dec_ow_p1;
+                    gp_dec_oh_hi[px_step_idx[2:0]] <= px_step_wrap_r ? px_dec_oh_hi_p1 : px_dec_oh_hi_c;
+                    gp_dec_ow_hi[px_step_idx[2:0]] <= px_step_wrap_r ? dec_org_w_hi_r  : px_dec_ow_hi_p1;
+                    gp_oh_sh[px_step_idx[2:0]]     <= px_step_nx_oh_sh;
+                    gp_ow_sw[px_step_idx[2:0]]     <= px_step_nx_ow_sw;
+                    gp_oh_abs_sh[px_step_idx[2:0]] <= px_step_nx_oh_abs_sh;
+                    gp_ow_abs_sw[px_step_idx[2:0]] <= px_step_nx_ow_abs_sw;
+                    gp_oh_inb[px_step_idx[2:0]]    <= px_step_nx_oh_inb;
+                    gp_ow_inb[px_step_idx[2:0]]    <= px_step_nx_ow_inb;
+                    gp_ow_inb_m8[px_step_idx[2:0]] <= px_step_nx_ow_inb_m8;
+                    gp_ow_inb_m4[px_step_idx[2:0]] <= px_step_nx_ow_inb_m4;
+                    px_cur_oh                      <= px_step_nx_oh_w;
+                    px_cur_ow                      <= px_step_nx_ow_w;
+                    px_cur_oh_sh                   <= px_step_nx_oh_sh;
+                    px_cur_ow_sw                   <= px_step_nx_ow_sw;
+                    px_cur_oh_abs_sh               <= px_step_nx_oh_abs_sh;
+                    px_cur_oh_inb                  <= px_step_nx_oh_inb;
+                    px_cur_ow_abs_sw               <= px_step_nx_ow_abs_sw;
+                    px_cur_ow_inb                  <= px_step_nx_ow_inb;
+                    px_cur_ow_inb_m8               <= px_step_nx_ow_inb_m8;
+                    px_cur_ow_inb_m4               <= px_step_nx_ow_inb_m4;
+                    px_step_wrap_r                 <= px_step_wrap_r ? (16'd1 >= out_tile_w) : ((px_cur_ow + 16'd2) >= out_tile_w);
+                    px_step_idx                    <= px_step_idx + 4'd1;
+                end else begin
+                    sp_oh          <= px_step_nx_oh_w;
+                    sp_ow          <= px_step_nx_ow_w;
+                    sp_oh_sh_r     <= px_step_nx_oh_sh;
+                    sp_ow_sw_r     <= px_step_nx_ow_sw;
+                    sp_oh_abs_sh_r <= px_step_nx_oh_abs_sh;
+                    sp_ow_abs_sw_r <= px_step_nx_ow_abs_sw;
+                    sp_oh_inb_r    <= px_step_nx_oh_inb;
+                    sp_ow_inb_r    <= px_step_nx_ow_inb;
+                    sp_ow_inb_m8_r <= px_step_nx_ow_inb_m8;
+                    sp_ow_inb_m4_r <= px_step_nx_ow_inb_m4;
+                    px_step_busy   <= 1'b0;
+                end
+            end
+
+            // ─── 64-lane Row-Engine MAC Pipeline Control & Perf Counters ───
+            mac_s1_vld    <= row_mac_fire_w;
+            mac_s1_clr    <= (row_ki == 16'd0);
+            mac_s1_act0_r <= row_dw ? {DATA_W{1'b0}} : row_pix_act_w[0];
+            mac_s2_vld    <= mac_s1_vld;
+            mac_s2_clr    <= mac_s1_clr;
+            mac_s2_act0_r <= mac_s1_act0_r;
+            row_nz_bmp_r  <= row_nz_bmp_w;
+            if (mac_s2_vld) begin
+                mac1d_fire  <= 1'b1;
+                mac1d_act   <= mac_s2_act0_r;
+                mac1d_lanes <= popcnt64(row_nz_bmp_r);
+            end
+
+            // ─── Shared 17x17 DSP Output Pipeline (Vivado packs into DSP48E1 PREG) ───
+            for (i = 0; i < PPU_N; i = i + 1) begin
+                sh_mul17_p0_r[i] <= sh_mul17_p0[i];
+                sh_mul17_p1_r[i] <= sh_mul17_p1[i];
+            end
+            if (state != S_ADD_VEC_COMPUTE) begin
+                av_iss_done <= 1'b0;
+                av_s1_vld   <= 1'b0;
+                av_s2_vld   <= 1'b0;
+                av_s3_vld   <= 1'b0;
+            end
+            if (state != S_ADD_COMPUTE)
+                add_cmp_phase <= 2'd0;
+            dw_oldest_col_r <= dw_oldest_col_w;
+
+            // Row Gather G1a -> G1b & Vector Pool A0 -> A1 pipeline shift
+            // (SRAM act_rd_addr issue moved after endcase so it sits at top of mux!)
+            ga_a1_vld  <= ga_a0_vld;
+            ga_a1_cont <= ga_a0_cont;
+            ga_a1_ch   <= ga_a0_ch;
+            ga_a0_vld  <= 1'b0;
+            pv_a1_vld  <= pv_a0_vld;
+            pv_a0_vld  <= 1'b0;
+
+            // 5-stage Row Gather descriptor pipeline: G0->G1a->G1b->BRAM->RD_PIPE->sample
+            // ga_f_nelt[1] is computed in G1a from registered ga_f_step[0] (removes mul7x4 from G0).
+            for (i = 4; i > 0; i = i - 1) begin
+                ga_f_vld[i]  <= ga_f_vld[i-1];
+                ga_f_pad[i]  <= ga_f_pad[i-1];
+                ga_f_skip[i] <= ga_f_skip[i-1];
+                ga_f_base[i] <= ga_f_base[i-1];
+                if (i == 1)
+                    ga_f_nelt[1] <= giss_g1a_nelt_w;
+                else
+                    ga_f_nelt[i] <= ga_f_nelt[i-1];
+                ga_f_step[i] <= ga_f_step[i-1];
+                ga_f_slot[i] <= ga_f_slot[i-1];
+                ga_f_tend[i] <= ga_f_tend[i-1];
+                ga_f_cend[i] <= ga_f_cend[i-1];
+            end
+            ga_f_fit0_r      <= ga_s3_fit0_w;
+            ga_f_take_b0_r   <= ga_s3_take_b0_w;
+            ga_f_take_el0_r  <= ga_s3_take_el0_w;
+            ga_f_rem0_r      <= ga_s3_rem0_w;
+            ga_f_rem0_le64_r <= (ga_s3_rem0_w <= 12'd64);
             ga_f_vld[0]  <= 1'b0;
             ga_f_base[0] <= 7'd0;
             ga_f_nelt[0] <= 11'd0;
@@ -2035,151 +2967,356 @@ module npu_compute #(
             ga_f_tend[0] <= 1'b0;
             ga_f_cend[0] <= 1'b0;
 
-            if (ga_on) begin : row_gather_issue
-                if (giss_go_w) begin
-                    if (ga_left != 16'd0) begin
-                        // Continuation beat of a read (or pad fill) wider than 64 bytes.
-                        act_rd_en   <= ~ga_pad_r;
-                        act_rd_ofm  <= 1'b0;
-                        act_rd_addr <= ga_addr[ACT_ADDR_W-1:0];
-                        ga_addr     <= ga_addr + 32'd16;
-                        ga_left     <= (ga_left > 16'd64) ? (ga_left - 16'd64) : 16'd0;
-                        ga_f_vld[0]  <= 1'b1;
-                        ga_f_pad[0]  <= ga_pad_r;
-                        ga_f_skip[0] <= 6'd0;
-                        ga_f_base[0] <= ga_base_r;
-                        ga_f_nelt[0] <= ga_nelt_r;
-                        ga_f_step[0] <= ga_step_r;
-                        ga_f_slot[0] <= ga_slot_r;
-                        ga_f_tend[0] <= (ga_left <= 16'd64) && ga_tend_r;
-                        ga_f_cend[0] <= (ga_left <= 16'd64) && ga_cend_r;
-                    end else begin
-                        ga_base_r    <= giss_base_new;
-                        ga_nelt_r    <= giss_nelt_new[10:0];
-                        ga_tend_r    <= giss_tend_new;
-                        ga_cend_r    <= dw_col_mode && (ga_fh == 16'd2);
-                        ga_slot_r    <= giss_slot_new;
-                        ga_pad_r     <= giss_is_pad_w;
-                        ga_step_r    <= giss_step_new;
-                        ga_f_vld[0]  <= 1'b1;
-                        ga_f_pad[0]  <= giss_is_pad_w;
-                        ga_f_base[0] <= giss_base_new;
-                        ga_f_nelt[0] <= giss_nelt_new[10:0];
-                        ga_f_step[0] <= giss_step_new;
-                        ga_f_slot[0] <= giss_slot_new;
-                        ga_left      <= giss_left_new;
-                        ga_f_tend[0] <= giss_multi_new ? 1'b0 : giss_tend_new;
-                        ga_f_cend[0] <= giss_multi_new ? 1'b0 : (dw_col_mode && (ga_fh == 16'd2));
-                        if (giss_is_pad_w) begin
-                            act_rd_en    <= 1'b0;
-                            ga_f_skip[0] <= 6'd0;
-                        end else begin
-                            act_rd_en    <= 1'b1;
-                            act_rd_ofm   <= 1'b0;
-                            act_rd_addr  <= act_base + giss_boff_w[ACT_ADDR_W+1:2];
-                            ga_addr      <= {16'd0, act_base + giss_boff_w[ACT_ADDR_W+1:2]} + 32'd16;
-                            ga_f_skip[0] <= giss_skip_w;
-                        end
-                    end
-                    if (giss_last_w) begin
-                        if (dw_col_mode) begin
-                            ga_t <= ga_t + 16'd1;
-                            if (ga_fh < 16'd2) begin
-                                ga_fh <= ga_fh + 16'd1;
-                            end else begin
-                                ga_fh      <= 16'd0;
-                                dw_col_iss <= dw_col_iss + 16'd1;
-                                if (ga_ic_col + 16'd1 < out_tile_w + 16'd2) begin
-                                    ga_ic_col <= ga_ic_col + 16'd1;
-                                end else begin
-                                    ga_ic_col <= 16'd0;
-                                    if (ga_oh + 16'd1 >= out_tile_h)
-                                        ga_col_done <= 1'b1;
-                                    else
-                                        ga_oh <= ga_oh + 16'd1;
-                                end
-                            end
-                        end else if (dw_stream_1p) begin
-                            ga_t  <= ga_t + 16'd1;
-                            ga_fh <= giss_nfh_w;
-                            ga_fw <= giss_nfw_w;
-                            if (giss_fw_wrap && (ga_fh + 16'd1 >= {8'd0, cfg_kernel_h})) begin
-                                if (ga_ow + 16'd1 >= out_tile_w) begin
-                                    ga_ow <= 16'd0;
-                                    if (ga_oh + 16'd1 >= out_tile_h)
-                                        ga_col_done <= 1'b1;
-                                    else
-                                        ga_oh <= ga_oh + 16'd1;
-                                end else begin
-                                    ga_ow <= ga_ow + 16'd1;
-                                end
-                            end
-                        end else if (row_dw && !giss_tdone_w) begin
-                            ga_p <= ga_p + giss_step_eff;
-                        end else begin
-                            if (row_dw) begin
-                                ga_p <= 5'd0;
-                                ga_t <= ga_t + 16'd1;
-                                if (ga_t + 16'd1 >= row_klen)
-                                    ga_col_done <= 1'b1;
-                            end
-                            ga_fh <= giss_nfh_w;
-                            ga_fw <= giss_nfw_w;
-                            if (!row_dw) begin
-                                if (ga_t + {11'd0, giss_step_eff} >= ga_tpc) begin
-                                    if (ga_p == 5'd0) begin
-                                        ga_next_fh0 <= giss_nfh_w;
-                                        ga_next_fw0 <= giss_nfw_w;
-                                    end
-                                    ga_t  <= 16'd0;
-                                    ga_fh <= ga_fh0;
-                                    ga_fw <= ga_fw0;
-                                    if (ga_p + 5'd1 >= ga_pv)
-                                        ga_busy <= 1'b0;
-                                    else
-                                        ga_p <= ga_p + 5'd1;
-                                end else
-                                    ga_t <= ga_t + {11'd0, giss_step_eff};
-                            end
-                        end
-                    end
-                end else
-                    act_rd_en <= 1'b0;
+            // Pre-register (add_vec_nch -> beat count - 1), 5-bit (dw_col_smp - dw_col_mac),
+            // DW channel offset, concat next-channel sum, and hoisted ga_k_base update.
+            av_nbeats_m1_r <= (add_vec_nch > 7'd48) ? 2'd3
+                            : (add_vec_nch > 7'd32) ? 2'd2
+                            : (add_vec_nch > 7'd16) ? 2'd1 : 2'd0;
+            dw_col_diff_r  <= ga_launch_dw_w ? 5'd0
+                            : (dw_col_diff_r + {4'd0, dw_col_smp_inc_w} - dw_col_mac_sub_w);
+            dw_ch_eff_r    <= dw_stream ? (dw_ch_base - dw_grp_base) : dw_ch_base;
+            concat_nx_ch_r <= concat_ch_cnt + (add_vec_active ? {9'd0, add_vec_nch} : 16'd1);
+            add_nx_el_r    <= add_elem_cnt      + (add_vec_active ? {25'd0, add_vec_nch} : 32'd1);
+            add_nx_tl_r    <= add_tile_elem_cnt + (add_vec_active ? {25'd0, add_vec_nch} : 32'd1);
+            pv_tgt_r       <= pv_tgt_w[4:0];
+            if (ga_k_base_en_w)
+                ga_k_base <= ch_is_more_w ? (ga_k_base + ga_tv_inc_w) : 16'd0;
+
+            // Unconditional when ga_on: ifm_a0_r/c are only consumed when
+            // ga_a0_vld && !ga_a0_cont, decoupling ga_t -> giss_go_w from ifm_a0_r/c/CE.
+            if (ga_on) begin
+                ifm_a0_r <= tile_h_is0_r ? giss_ih_s19[15:0] : giss_rel_h_w;
+                ifm_a0_c <= tile_h_is0_r ? giss_iw_s19[15:0] : giss_rel_w_w;
             end
 
-            // Banked writes into abuf_b / avec_b occur in g_row_lanes above;
-            // only the closed-form scalar pointers update here.
-            if (ga_f_vld[1]) begin : row_gather_sample
-                if (gs_left_w <= gs_avail_w) begin
-                    gs_e    <= 16'd0;
-                    gs_left <= 16'd0;
+            // Unified Row Gather launch + issue + advance + sample (outside case(state)
+            // so the 50-state priority tree never appends LUTs to ga_*/gs_* FFs!)
+            if (ga_launch_dw_w) begin : row_dw_launch_blk
+                reg [15:0] nb_dw;
+                reg [4:0]  pv_init;
+                reg        pv_gt8;
+                reg [3:0]  pv_c4, pv_r4;
+                reg        pv_f1, pv_i1, pv_l4;
+                nb_dw   = cfg_int16 ? {8'd0, row_nch, 1'b0} : {9'd0, row_nch};
+                pv_init = (grp_pv_w == 5'd0) ? 5'd1 : grp_pv_w;
+                pv_gt8  = pv_init[4] || (pv_init[3] && |pv_init[2:0]);
+                pv_c4   = pv_gt8 ? 4'd8 : pv_init[3:0];
+                pv_r4   = (pv_c4 > giss_max_1beat_r[3:0]) ? giss_max_1beat_r[3:0] : pv_c4;
+                pv_f1   = !pv_gt8 && (pv_init[3:0] <= giss_max_1beat_r[3:0]);
+                pv_i1   = (pv_init == 5'd1);
+                pv_l4   = (!pv_init[4] && !pv_init[3] && !(pv_init[2] && |pv_init[1:0])) || giss_mb_le4;
+                ga_p_rem_r        <= pv_init;
+                giss_dw_rem4_r    <= pv_r4;
+                giss_dw_fits_1b_r <= pv_f1;
+                giss_dw_is1_r     <= pv_i1;
+                giss_dw_le4_r     <= pv_l4;
+                row_pv_rem4_r     <= pv_r4;
+                row_pv_fits_1b_r  <= pv_f1;
+                row_pv_is1_r      <= pv_i1;
+                row_pv_le4_r      <= pv_l4;
+                giss_fill_rc_luts(nb_dw, 2'd0);
+                ga_t           <= 16'd0;
+                ga_t_last_r    <= (row_klen <= 16'd1);
+                gs_t           <= 16'd0;
+                gs_t_inc_r     <= 11'd0;
+                ga_fh          <= 16'd0;
+                ga_fw          <= 16'd0;
+                ga_kw_rem_r    <= cfg_kernel_w;
+                ga_kw0_rem_r   <= cfg_kernel_w;
+                ga_tp_rem_r    <= 16'd1;
+                ga_fh_dil_r    <= 16'd0;
+                ga_fw_dil_r    <= 16'd0;
+                gs_e           <= 16'd0;
+                gs_left        <= 16'd0;
+                gs_left_le64_r <= 1'b1;
+                gs_cont_r      <= 1'b0;
+                ga_f_vld       <= 5'd0;
+                ga_f_cend      <= 5'd0;
+                ga_a0_vld      <= 1'b0;
+                ga_a1_vld      <= 1'b0;
+                ga_p           <= 5'd0;
+                ga_left        <= 16'd0;
+                ga_left_nz_r   <= 1'b0;
+                ga_left_le64_r <= 1'b1;
+                ga_oh          <= sp_oh;
+                ga_ow          <= sp_ow;
+                ga_oh_sh_r     <= sp_oh_sh_r;
+                ga_ow_sw_r     <= sp_ow_sw_r;
+                ga_p_sw_r      <= sp_ow_sw_r;
+                ga_oh_abs_sh_r <= sp_oh_abs_sh_r;
+                ga_ow_abs_sw_r <= sp_ow_abs_sw_r;
+                ga_oh_inb_r    <= sp_oh_inb_r;
+                ga_ow_inb_r    <= sp_ow_inb_r;
+                ga_p_abs_sw_r  <= sp_ow_abs_sw_r;
+                ga_p_inb_r     <= sp_ow_inb_r;
+                ga_p_inb_m8_r  <= sp_ow_inb_m8_r;
+                ga_p_inb_m4_r  <= sp_ow_inb_m4_r;
+                ga_ic_col      <= 16'd0;
+                ga_ic_col_abs_r<= org_w_sub_pl_r;
+                ga_col_done    <= 1'b0;
+                dw_col_iss     <= 16'd0;
+                dw_col_smp     <= 16'd0;
+                gs_p_done_r    <= 1'b0;
+                ga_on          <= 1'b1;
+            end else if (ga_launch_slice_w) begin
+                row_start_slice(sl_k0_w, sl_rem_k_w, sl_tap_w, sl_ch_w,
+                                sl_room_w, sl_fh_w, sl_fw_w,
+                                sl_fh_dil_w, sl_fw_dil_w, sl_bank_w);
+                ga_p_last_r        <= ga_pv_is1_launch_w;
+                ga_cur_dec_oh_r    <= px_init0_w ? (dec_org_h_add_pt_r + $signed({3'd0, sp_oh})) : gp_dec_oh[0];
+                ga_cur_dec_ow_r    <= px_init0_w ? (dec_org_w_add_pl_r + $signed({3'd0, sp_ow})) : gp_dec_ow[0];
+                ga_cur_dec_oh_hi_r <= px_init0_w ? (dec_org_h_hi_r     + $signed({4'd0, sp_oh})) : gp_dec_oh_hi[0];
+                ga_cur_dec_ow_hi_r <= px_init0_w ? (dec_org_w_hi_r     + $signed({4'd0, sp_ow})) : gp_dec_ow_hi[0];
+                ga_cur_oh_abs_sh_r <= px_init0_w ? sp_oh_abs_sh_r : gp_oh_abs_sh[0];
+                ga_cur_ow_abs_sw_r <= px_init0_w ? sp_ow_abs_sw_r : gp_ow_abs_sw[0];
+                ga_cur_oh_inb_r    <= px_init0_w ? sp_oh_inb_r    : gp_oh_inb[0];
+                ga_cur_ow_inb_r    <= px_init0_w ? sp_ow_inb_r    : gp_ow_inb[0];
+                ga_cur_ow_inb_m8_r <= px_init0_w ? sp_ow_inb_m8_r : gp_ow_inb_m8[0];
+                ga_cur_ow_inb_m4_r <= px_init0_w ? sp_ow_inb_m4_r : gp_ow_inb_m4[0];
+            end else if (ga_launch_chunk_w) begin
+                row_start_chunk(ch_tap0_w, ch_fh0_w, ch_fw0_w,
+                                ch_fh0_dil_w, ch_fw0_dil_w, ch_bank_w);
+                ga_p_last_r        <= ga_pv_is1_launch_w;
+                ga_cur_dec_oh_r    <= px_init0_w ? (dec_org_h_add_pt_r + $signed({3'd0, sp_oh})) : gp_dec_oh[0];
+                ga_cur_dec_ow_r    <= px_init0_w ? (dec_org_w_add_pl_r + $signed({3'd0, sp_ow})) : gp_dec_ow[0];
+                ga_cur_dec_oh_hi_r <= px_init0_w ? (dec_org_h_hi_r     + $signed({4'd0, sp_oh})) : gp_dec_oh_hi[0];
+                ga_cur_dec_ow_hi_r <= px_init0_w ? (dec_org_w_hi_r     + $signed({4'd0, sp_ow})) : gp_dec_ow_hi[0];
+                ga_cur_oh_abs_sh_r <= px_init0_w ? sp_oh_abs_sh_r : gp_oh_abs_sh[0];
+                ga_cur_ow_abs_sw_r <= px_init0_w ? sp_ow_abs_sw_r : gp_ow_abs_sw[0];
+                ga_cur_oh_inb_r    <= px_init0_w ? sp_oh_inb_r    : gp_oh_inb[0];
+                ga_cur_ow_inb_r    <= px_init0_w ? sp_ow_inb_r    : gp_ow_inb[0];
+                ga_cur_ow_inb_m8_r <= px_init0_w ? sp_ow_inb_m8_r : gp_ow_inb_m8[0];
+                ga_cur_ow_inb_m4_r <= px_init0_w ? sp_ow_inb_m4_r : gp_ow_inb_m4[0];
+            end else begin
+                if (ga_on) begin : row_gather_issue
+                    if (giss_go_w) begin
+                        if (ga_left_nz_r) begin
+                            // Continuation beat of a read (or pad fill) wider than 64 bytes.
+                            // Multi-beat reads always have step == 1.
+                            ga_a0_vld      <= ~ga_pad_r;
+                            ga_a0_cont     <= 1'b1;
+                            ga_left        <= ga_left_le64_r ? 16'd0 : (ga_left - 16'd64);
+                            ga_left_nz_r   <= ~ga_left_le64_r;
+                            ga_left_le64_r <= (ga_left <= 16'd128);
+                            ga_f_vld[0]    <= 1'b1;
+                            ga_f_pad[0]    <= ga_pad_r;
+                            ga_f_skip[0]   <= 6'd0;
+                            ga_f_base[0]   <= ga_base_r;
+                            ga_f_step[0]   <= 5'd1;
+                            ga_f_slot[0]   <= ga_slot_r;
+                            ga_f_tend[0]   <= ga_left_le64_r && ga_tend_r;
+                            ga_f_cend[0]   <= ga_left_le64_r && ga_cend_r;
+                        end else begin
+                            ga_base_r      <= giss_base_new;
+                            ga_tend_r      <= giss_tend_new;
+                            ga_cend_r      <= dw_col_mode && (ga_fh == 16'd2);
+                            ga_slot_r      <= giss_slot_new;
+                            ga_pad_r       <= giss_is_pad_w;
+                            ga_step_r      <= giss_step_new;
+                            ga_f_vld[0]    <= 1'b1;
+                            ga_f_pad[0]    <= giss_is_pad_w;
+                            ga_f_base[0]   <= giss_base_new;
+                            ga_f_step[0]   <= giss_step_new;
+                            ga_f_slot[0]   <= giss_slot_new;
+                            ga_left        <= giss_left_new;
+                            ga_left_nz_r   <= giss_multi_new;
+                            ga_left_le64_r <= giss_left_le64_new;
+                            ga_f_tend[0]   <= giss_multi_new ? 1'b0 : giss_tend_new;
+                            ga_f_cend[0]   <= giss_multi_new ? 1'b0 : (dw_col_mode && (ga_fh == 16'd2));
+                            ga_a0_vld      <= ~giss_is_pad_w;
+                            ga_a0_cont     <= 1'b0;
+                            ga_a0_ch       <= row_dw ? {oc_group[9:0], 6'd0}
+                                            : (row_slice ? ga_ch0 : 16'd0);
+                            ga_f_skip[0]   <= giss_is_pad_w ? 6'd0 : giss_skip_w;
+                        end
+                    end
+                end
+
+                // Flattened gather coordinate advance: gated on per-mode flow control
+                // so dw_col_mode/dw_stream_1p/Conv never depend on (ga_t - row_ki) and
+                // Conv uses D-side giss_c1_adv_w & giss_c1_fw_wrap.
+                if (ga_on) begin : row_gather_adv
+                    reg [3:0]  dw_step_mul;
+                    reg [19:0] dw_mul_sw_v, step_sw_v;
+                    // Compute dw_mul_sw_v in parallel with giss_dw_h_oob (removes 3 CARRY4s from multiplier input!)
+                    dw_step_mul = ga_left_nz_r ? ga_step_r[3:0] : giss_dw_rem4;
+                    dw_mul_sw_v = (dw_step_mul[0] ? {12'd0, cfg_stride_w}       : 20'd0)
+                                + (dw_step_mul[1] ? {11'd0, cfg_stride_w, 1'b0} : 20'd0)
+                                + (dw_step_mul[2] ? {10'd0, cfg_stride_w, 2'b0} : 20'd0)
+                                + (dw_step_mul[3] ? { 9'd0, cfg_stride_w, 3'b0} : 20'd0);
+                    step_sw_v   = dw_contig_pix_w ? {16'd0, giss_dw_step_eff}
+                                : ((ga_left_nz_r || (!dw_col_mode && giss_dw_h_oob)) ? dw_mul_sw_v
+                                                                                     : {12'd0, cfg_stride_w});
                     if (row_dw) begin
-                        if (ga_f_tend[1])
-                            gs_t <= gs_t + 16'd1;
-                        if (ga_f_cend[1])
-                            dw_col_smp <= dw_col_smp + 16'd1;
-                    end else if (gs_t + {11'd0, ga_f_step[1]} >= ga_tpc) begin
-                        gs_t <= 16'd0;
-                        gs_p <= gs_p + 5'd1;
-                    end else
-                        gs_t <= gs_t + {11'd0, ga_f_step[1]};
-                end else begin
-                    gs_e    <= gs_e + {9'd0, gs_take_el_w};
-                    gs_left <= gs_left_w[15:0] - gs_take_b_w[15:0];
+                        if (!ga_col_done && giss_dw_last_w) begin
+                            if (dw_col_mode) begin
+                                if (dw_iss_ahead_w < 16'sd4) begin
+                                    ga_t <= ga_t + 16'd1;
+                                    if (ga_fh < 16'd2) begin
+                                        ga_fh       <= ga_fh + 16'd1;
+                                        ga_fh_dil_r <= ga_fh_dil_r + {8'd0, cfg_dilation_h};
+                                    end else begin
+                                        ga_fh       <= 16'd0;
+                                        ga_fh_dil_r <= 16'd0;
+                                        dw_col_iss  <= dw_col_iss + 16'd1;
+                                        if (ga_ic_col + 16'd1 < out_tile_w + 16'd2) begin
+                                            ga_ic_col       <= ga_ic_col + 16'd1;
+                                            ga_ic_col_abs_r <= ga_ic_col_abs_r + 19'sd1;
+                                        end else begin
+                                            ga_ic_col       <= 16'd0;
+                                            ga_ic_col_abs_r <= org_w_sub_pl_r;
+                                            if (ga_oh + 16'd1 >= out_tile_h)
+                                                ga_col_done <= 1'b1;
+                                            else begin
+                                                ga_oh          <= ga_oh + 16'd1;
+                                                ga_oh_sh_r     <= ga_oh_sh_r + {12'd0, cfg_stride_h};
+                                                ga_oh_abs_sh_r <= ga_oh_abs_sh_r + $signed({11'd0, cfg_stride_h});
+                                                ga_oh_inb_r    <= ga_oh_inb_r    - $signed({11'd0, cfg_stride_h});
+                                            end
+                                        end
+                                    end
+                                end
+                            end else if (dw_stream_1p) begin
+                                if (dw_1p_iss_w < 16'sd14) begin
+                                    ga_t        <= ga_t + 16'd1;
+                                    ga_fh       <= giss_nfh_dw_w;
+                                    ga_fw       <= giss_nfw_dw_w;
+                                    ga_kw_rem_r <= giss_dw_fw_wrap ? cfg_kernel_w : giss_c1_kw_rem_1;
+                                    ga_fh_dil_r <= giss_nfh_dil_dw_w;
+                                    ga_fw_dil_r <= giss_nfw_dil_dw_w;
+                                    if (giss_dw_fw_wrap && giss_fh_last_w) begin
+                                        if (ga_ow + 16'd1 >= out_tile_w) begin
+                                            ga_ow          <= 16'd0;
+                                            ga_ow_sw_r     <= 20'd0;
+                                            ga_ow_abs_sw_r <= org_w_sub_pl_r;
+                                            ga_ow_inb_r    <= inw_sub_org_pl_r;
+                                            if (ga_oh + 16'd1 >= out_tile_h)
+                                                ga_col_done <= 1'b1;
+                                            else begin
+                                                ga_oh          <= ga_oh + 16'd1;
+                                                ga_oh_sh_r     <= ga_oh_sh_r + {12'd0, cfg_stride_h};
+                                                ga_oh_abs_sh_r <= ga_oh_abs_sh_r + $signed({11'd0, cfg_stride_h});
+                                                ga_oh_inb_r    <= ga_oh_inb_r    - $signed({11'd0, cfg_stride_h});
+                                            end
+                                        end else begin
+                                            ga_ow          <= ga_ow + 16'd1;
+                                            ga_ow_sw_r     <= ga_ow_sw_r + {12'd0, cfg_stride_w};
+                                            ga_ow_abs_sw_r <= ga_ow_abs_sw_r + $signed({11'd0, cfg_stride_w});
+                                            ga_ow_inb_r    <= ga_ow_inb_r - $signed({11'd0, cfg_stride_w});
+                                        end
+                                    end
+                                end
+                            end else if ((ga_t - row_ki) < 16'd14) begin
+                                ga_p             <= giss_tdone_w ? 5'd0              : (ga_p + {1'b0, giss_dw_step_eff});
+                                ga_p_rem_r       <= giss_tdone_w ? row_pv            : (giss_dw_use_b_eff ? giss_dw_rem_mb : giss_dw_rem_m1);
+                                giss_dw_rem4_r   <= giss_tdone_w ? row_pv_rem4_r     : (giss_dw_use_b_eff ? giss_dw_r4_mb  : giss_dw_r4_m1);
+                                giss_dw_fits_1b_r<= giss_tdone_w ? row_pv_fits_1b_r  : (giss_dw_use_b_eff ? giss_dw_f1_mb  : giss_dw_f1_m1);
+                                giss_dw_is1_r    <= giss_tdone_w ? row_pv_is1_r      : (giss_dw_use_b_eff ? giss_dw_i1_mb  : giss_dw_i1_m1);
+                                giss_dw_le4_r    <= giss_tdone_w ? row_pv_le4_r      : (giss_dw_use_b_eff ? giss_dw_l4_mb  : giss_dw_l4_m1);
+                                ga_p_sw_r        <= giss_tdone_w ? sp_ow_sw_r        : (ga_p_sw_r + step_sw_v);
+                                ga_p_abs_sw_r    <= giss_tdone_w ? sp_ow_abs_sw_r    : (ga_p_abs_sw_r + $signed(step_sw_v[18:0]));
+                                ga_p_inb_r       <= giss_tdone_w ? sp_ow_inb_r       : (ga_p_inb_r    - $signed(step_sw_v[18:0]));
+                                ga_p_inb_m8_r    <= giss_tdone_w ? sp_ow_inb_m8_r    : (ga_p_inb_m8_r - $signed(step_sw_v[18:0]));
+                                ga_p_inb_m4_r    <= giss_tdone_w ? sp_ow_inb_m4_r    : (ga_p_inb_m4_r - $signed(step_sw_v[18:0]));
+                                ga_t             <= giss_tdone_w ? (ga_t + 16'd1)    : ga_t;
+                                ga_t_last_r      <= giss_tdone_w ? (ga_t + 16'd2 >= row_klen) : ga_t_last_r;
+                                if (giss_tdone_w && ga_t_last_r)
+                                    ga_col_done <= 1'b1;
+                                ga_fh            <= giss_tdone_w ? giss_nfh_dw_w     : ga_fh;
+                                ga_fw            <= giss_tdone_w ? giss_nfw_dw_w     : ga_fw;
+                                ga_kw_rem_r      <= giss_tdone_w ? (giss_dw_fw_wrap ? cfg_kernel_w : giss_c1_kw_rem_1) : ga_kw_rem_r;
+                                ga_fh_dil_r      <= giss_tdone_w ? giss_nfh_dil_dw_w : ga_fh_dil_r;
+                                ga_fw_dil_r      <= giss_tdone_w ? giss_nfw_dil_dw_w : ga_fw_dil_r;
+                            end
+                        end
+                    end else if (ga_busy) begin
+                        if (giss_c1_adv_w && giss_tp_wrap && (ga_p == 5'd0)) begin
+                            ga_next_fh0       <= giss_nfh_c1_w;
+                            ga_next_fw0       <= giss_nfw_c1_w;
+                            ga_next_fh0_dil_r <= giss_nfh_dil_c1_w;
+                            ga_next_fw0_dil_r <= giss_nfw_dil_c1_w;
+                        end
+                        ga_t        <= !giss_c1_adv_w ? ga_t        : (giss_tp_wrap ? 16'd0        : (giss_c1_burst_eff ? giss_c1_t_b      : giss_c1_t_1));
+                        ga_tp_rem_r <= !giss_c1_adv_w ? ga_tp_rem_r : (giss_tp_wrap ? ga_tpc       : (giss_c1_burst_eff ? giss_c1_tp_rem_b : giss_c1_tp_rem_1));
+                        ga_fh       <= !giss_c1_adv_w ? ga_fh       : (giss_tp_wrap ? ga_fh0       : giss_nfh_c1_w);
+                        ga_fw       <= !giss_c1_adv_w ? ga_fw       : (giss_tp_wrap ? ga_fw0       : giss_nfw_c1_w);
+                        ga_kw_rem_r <= !giss_c1_adv_w ? ga_kw_rem_r : (giss_tp_wrap ? ga_kw0_rem_r : (giss_c1_fw_wrap ? cfg_kernel_w : (giss_c1_burst_eff ? giss_c1_kw_rem_b : giss_c1_kw_rem_1)));
+                        ga_fh_dil_r <= !giss_c1_adv_w ? ga_fh_dil_r : (giss_tp_wrap ? ga_fh0_dil_r : giss_nfh_dil_c1_w);
+                        ga_fw_dil_r <= !giss_c1_adv_w ? ga_fw_dil_r : (giss_tp_wrap ? ga_fw0_dil_r : giss_nfw_dil_c1_w);
+                        ga_busy     <= (giss_c1_adv_w && giss_tp_wrap && ga_p_last_r)  ? 1'b0 : ga_busy;
+                        ga_p        <= (giss_c1_adv_w && giss_tp_wrap && !ga_p_last_r) ? (ga_p + 5'd1) : ga_p;
+                        ga_p_last_r <= (giss_c1_adv_w && giss_tp_wrap && !ga_p_last_r) ? (ga_p + 5'd2 >= ga_pv) : ga_p_last_r;
+                        if (giss_c1_adv_w && giss_tp_wrap && !ga_p_last_r) begin
+                            if (px_step_busy && (px_step_idx[2:0] == (ga_p[2:0] + 3'd1))) begin
+                                ga_cur_dec_oh_r    <= px_step_wrap_r ? px_dec_oh_p1       : px_dec_oh_c;
+                                ga_cur_dec_ow_r    <= px_step_wrap_r ? dec_org_w_add_pl_r : px_dec_ow_p1;
+                                ga_cur_dec_oh_hi_r <= px_step_wrap_r ? px_dec_oh_hi_p1    : px_dec_oh_hi_c;
+                                ga_cur_dec_ow_hi_r <= px_step_wrap_r ? dec_org_w_hi_r     : px_dec_ow_hi_p1;
+                                ga_cur_oh_abs_sh_r <= px_step_nx_oh_abs_sh;
+                                ga_cur_ow_abs_sw_r <= px_step_nx_ow_abs_sw;
+                                ga_cur_oh_inb_r    <= px_step_nx_oh_inb;
+                                ga_cur_ow_inb_r    <= px_step_nx_ow_inb;
+                                ga_cur_ow_inb_m8_r <= px_step_nx_ow_inb_m8;
+                                ga_cur_ow_inb_m4_r <= px_step_nx_ow_inb_m4;
+                            end else begin
+                                ga_cur_dec_oh_r    <= gp_dec_oh[ga_p[2:0] + 3'd1];
+                                ga_cur_dec_ow_r    <= gp_dec_ow[ga_p[2:0] + 3'd1];
+                                ga_cur_dec_oh_hi_r <= gp_dec_oh_hi[ga_p[2:0] + 3'd1];
+                                ga_cur_dec_ow_hi_r <= gp_dec_ow_hi[ga_p[2:0] + 3'd1];
+                                ga_cur_oh_abs_sh_r <= gp_oh_abs_sh[ga_p[2:0] + 3'd1];
+                                ga_cur_ow_abs_sw_r <= gp_ow_abs_sw[ga_p[2:0] + 3'd1];
+                                ga_cur_oh_inb_r    <= gp_oh_inb[ga_p[2:0] + 3'd1];
+                                ga_cur_ow_inb_r    <= gp_ow_inb[ga_p[2:0] + 3'd1];
+                                ga_cur_ow_inb_m8_r <= gp_ow_inb_m8[ga_p[2:0] + 3'd1];
+                                ga_cur_ow_inb_m4_r <= gp_ow_inb_m4[ga_p[2:0] + 3'd1];
+                            end
+                        end
+                    end
+                end
+
+                // Banked writes into abuf_b / avec_b occur in g_row_lanes above;
+                // only the closed-form scalar pointers update here.
+                if (ga_f_vld[4]) begin : row_gather_sample
+                    if (gs_fit_w) begin
+                        gs_e           <= 16'd0;
+                        gs_left        <= 16'd0;
+                        gs_left_le64_r <= 1'b1;
+                        gs_cont_r      <= 1'b0;
+                        if (row_dw) begin
+                            if (ga_f_tend[4])
+                                gs_t <= gs_t + 16'd1;
+                            if (ga_f_cend[4])
+                                dw_col_smp <= dw_col_smp + 16'd1;
+                        end else if (gs_t + {11'd0, ga_f_step[4]} >= ga_tpc) begin
+                            gs_t       <= 16'd0;
+                            gs_t_inc_r <= 11'd0;
+                            gs_p       <= gs_p + 5'd1;
+                            if (gs_p + 5'd1 >= ga_pv)
+                                gs_p_done_r <= 1'b1;
+                        end else begin
+                            gs_t       <= gs_t + {11'd0, ga_f_step[4]};
+                            gs_t_inc_r <= gs_t_inc_r + ga_f_nelt[4];
+                        end
+                    end else begin
+                        gs_e           <= gs_e + {9'd0, gs_take_el_w};
+                        gs_left        <= gs_left_nxt_w;
+                        gs_left_le64_r <= gs_left_le64_nxt_w;
+                        gs_cont_r      <= 1'b1;
+                    end
                 end
             end
 
-
-
-            // Vector Pool 2-stage IFM read shift & batch cooldown
-            pv_f_vld[1]  <= pv_f_vld[0];
-            pv_f_oob[1]  <= pv_f_oob[0];
-            pv_f_pix[1]  <= pv_f_pix[0];
-            pv_f_pend[1] <= pv_f_pend[0];
-            pv_f_bend[1] <= pv_f_bend[0];
-            pv_f_oh[1]   <= pv_f_oh[0];
-            pv_f_ow[1]   <= pv_f_ow[0];
-            pv_f_bn[1]   <= pv_f_bn[0];
+            // Vector Pool 5-stage IFM read shift & batch cooldown
+            for (i = 4; i > 0; i = i - 1) begin
+                pv_f_vld[i]  <= pv_f_vld[i-1];
+                pv_f_oob[i]  <= pv_f_oob[i-1];
+                pv_f_pix[i]  <= pv_f_pix[i-1];
+                pv_f_pend[i] <= pv_f_pend[i-1];
+                pv_f_bend[i] <= pv_f_bend[i-1];
+                pv_f_oh[i]   <= pv_f_oh[i-1];
+                pv_f_ow[i]   <= pv_f_ow[i-1];
+                pv_f_bn[i]   <= pv_f_bn[i-1];
+            end
             pv_f_vld[0]  <= 1'b0;
             pv_f_oob[0]  <= 1'b0;
             pv_f_pend[0] <= 1'b0;
@@ -2219,6 +3356,60 @@ module npu_compute #(
                 end
             end
 
+            // ─── 5-Stage Pipelined AvgPool Reciprocal Divider (S0..S4) ───
+            if ((state == S_POOL_VEC_DIV) || (state == S_POOL_DIV)) begin
+                // Stage 1: abs + rounding add + reciprocal LUT
+                pd_s1_vld <= pd_s0_vld;
+                if (pd_s0_vld) begin
+                    pd_s1_last <= pd_s0_last;
+                    pd_s1_lane <= pd_s0_lane;
+                    pd_s1_neg  <= pd_s0_neg_w;
+                    pd_s1_is1  <= (pool_count == 16'd1);
+                    pd_s1_src  <= pd_s0_src;
+                    pd_s1_rnd  <= pd_s0_rnd_w;
+                    pd_s1_rcp  <= pool_div_rcp_u32;
+                end
+                // Stage 2: 4 parallel standalone 16x16 DSP48E1 partial multiplies
+                pd_s2_vld <= pd_s1_vld;
+                if (pd_s1_vld) begin
+                    pd_s2_last <= pd_s1_last;
+                    pd_s2_lane <= pd_s1_lane;
+                    pd_s2_neg  <= pd_s1_neg;
+                    pd_s2_is1  <= pd_s1_is1;
+                    pd_s2_src  <= pd_s1_src;
+                    pd_s2_rnd  <= pd_s1_rnd;
+                    pd_s2_p00  <= pd_s1_rnd[31:16] * pd_s1_rcp[31:16];
+                    pd_s2_p01  <= pd_s1_rnd[31:16] * pd_s1_rcp[15:0];
+                    pd_s2_p10  <= pd_s1_rnd[15:0]  * pd_s1_rcp[31:16];
+                    pd_s2_p11  <= pd_s1_rnd[15:0]  * pd_s1_rcp[15:0];
+                end
+                // Stage 3: 64-bit recombine + pow2 shift mux
+                pd_s3_vld <= pd_s2_vld;
+                if (pd_s2_vld) begin
+                    pd_s3_last <= pd_s2_last;
+                    pd_s3_lane <= pd_s2_lane;
+                    pd_s3_neg  <= pd_s2_neg;
+                    pd_s3_is1  <= pd_s2_is1;
+                    pd_s3_src  <= pd_s2_src;
+                    pd_s3_quot <= pd_s2_quot_w;
+                end
+                // Stage 4: sign restore / count==1 bypass
+                pd_s4_vld <= pd_s3_vld;
+                if (pd_s3_vld) begin
+                    pd_s4_last <= pd_s3_last;
+                    pd_s4_lane <= pd_s3_lane;
+                    pd_s4_res  <= pd_s3_res_w;
+                end
+            end else begin
+                pd_iss_done <= 1'b0;
+                pd_wb_done  <= 1'b0;
+                pd_s0_vld   <= 1'b0;
+                pd_s1_vld   <= 1'b0;
+                pd_s2_vld   <= 1'b0;
+                pd_s3_vld   <= 1'b0;
+                pd_s4_vld   <= 1'b0;
+            end
+
             (* parallel_case, full_case *)
             case (state)
 
@@ -2227,13 +3418,10 @@ module npu_compute #(
                 if (start) begin
                     cached_param_vld <= 1'b0;
                     pc_rd_pipe       <= 2'b00;
-                    if (use_row)
-                        oc_groups_total <= (cfg_out_c + {9'd0, row_group_ch} - 16'd1)
-                                         >> row_group_sh;
-                    else if (cfg_op_type == 8'd3 || cfg_op_type == 8'd5)
-                        oc_groups_total <= cfg_out_c;
-                    else
-                        oc_groups_total <= (cfg_out_c + ARRAY_SIZE_16 - 16'd1) >> COL_W;
+                    use_row_r        <= use_row_c;
+                    row_kslice_r     <= row_kslice_c;
+                    row_group_ch_r   <= row_group_ch_c;
+                    row_group_sh_r   <= row_group_sh_c;
 
                     k_depth <= k_depth_cfg[15:0];
                     kw_eff  <= cfg_kernel_eff[31:16];
@@ -2260,6 +3448,15 @@ module npu_compute #(
 
                     tile_y <= cfg_single_tile_en ? cfg_external_tile_y : 16'd0;
                     tile_x <= cfg_single_tile_en ? cfg_external_tile_x : 16'd0;
+                    dw_stream_r        <= dw_stream_c;
+                    pool_stream_r      <= pool_stream_c;
+                    pool_vec_aligned_r <= pool_vec_aligned_c;
+                    pool_vec_stream_r  <= pool_vec_stream_c;
+                    pool_vec_pix_cap_r <= pool_vec_pix_cap_c;
+                    pool_vec_multi_r   <= (pool_vec_pix_cap_c != 3'd1);
+                    pool_need_div_r    <= pool_need_div_c;
+                    mac_s1_vld         <= 1'b0;
+                    mac_s2_vld         <= 1'b0;
                     tile_oh_r <= cfg_single_tile_en ? cfg_external_out_y : 16'd0;
                     tile_ow_r <= cfg_single_tile_en ? cfg_external_out_x : 16'd0;
                     rsz_tile_q40_h <= 72'd0;
@@ -2273,6 +3470,8 @@ module npu_compute #(
                     if (cfg_out_c == 16'd0) begin
                         state <= S_DONE;
                     end else begin
+                        dw_col_mode  <= 1'b0;
+                        dw_stream_1p <= 1'b0;
                         state <= S_TILE_SETUP;
                     end
                 end
@@ -2280,6 +3479,17 @@ module npu_compute #(
 
             // ══════════════════════════════════════════════════════════════
             S_TILE_SETUP: begin
+                // Compute oc_groups_total from registered use_row_r/row_group_ch_r/row_group_sh_r
+                // (cuts latched_wgt_banks -> use_row_c -> oc_groups_total by ~2.4 ns!)
+                if (use_row_r)
+                    oc_groups_total <= (cfg_out_c + {9'd0, row_group_ch_r} - 16'd1)
+                                     >> row_group_sh_r;
+                else if (cfg_op_type == 8'd3 || cfg_op_type == 8'd5)
+                    oc_groups_total <= cfg_out_c;
+                else
+                    oc_groups_total <= (cfg_out_c + ARRAY_SIZE_16 - 16'd1) >> COL_W;
+                rsz_in_h_m1_r <= cfg_in_h - 16'd1;
+                rsz_in_w_m1_r <= cfg_in_w - 16'd1;
                 // Compute base addresses
                 wgt_base <= cfg_wgt_base;
                 param_base <= cfg_param_base;
@@ -2345,12 +3555,26 @@ module npu_compute #(
                 end
                 row_ks0 <= 16'd0;
                 row_ks_reload <= 1'b0;
+                // Pre-register Pool vector eligibility & param cache hit 1 cycle before S_POOL_SETUP
+                // (decouples cfg_out_c from pv_fast_path_w -> 64x DSP48E1 racc CEC pins!).
+                pv_vec_ok_r <= pool_vec_stream
+                    || (!pool_stream
+                        && (pool_vec_aligned
+                            || (!cfg_int16 && !pool_mode
+                                && ((cfg_out_c == 16'd16 && cur_tile_w_w[1:0] == 2'd0)
+                                    || (cfg_out_c == 16'd32 && cur_tile_w_w[0] == 1'b0))
+                                && pool_cfg_h == 4'd2 && pool_cfg_w == 4'd2
+                                && pool_cfg_sh == 4'd2 && pool_cfg_sw == 4'd2
+                                && cfg_pad_top == 8'd0 && cfg_pad_left == 8'd0)));
+                pv_fast_cache_hit_r <= !pool_vec_stream && cached_param_vld
+                    && (cached_param_base == cfg_param_base)
+                    && (cached_param_nch >= pv_nch_w);
 
                 if (cfg_op_type == 8'd1 && dw_stream) begin
                     dw_cnt <= 0;
                     dw_ch_idx <= 16'd0;
                     dw_wgt_elem_acc <= 32'd0;
-                    dw_read_issued <= 1'b0;
+                    dw_wgt_wait <= 2'd0;
                     dw_init_phase <= 2'd0;
                     state <= S_DW_WGT_LOAD;
                 end else if (cfg_op_type == 8'd3) begin
@@ -2400,46 +3624,28 @@ module npu_compute #(
                 end
                 // Param base: 4 words per channel, ARRAY_SIZE channels per group.
                 param_base <= oc_next_param_base_w;
+                dw_nch_r   <= dw_nch_c;
 
                 // Reset spatial coords for first pixel
                 sp_oh <= 0;
                 sp_ow <= 0;
+                sp_oh_sh_r <= 20'd0;
+                sp_ow_sw_r <= 20'd0;
 
                 px_remaining <= cur_tile_vol_w[15:0];
+                px_rem_nz_r  <= (cur_tile_vol_w[15:0] != 16'd0);
 
                 if (use_row) begin
                     begin : row_init
-                        reg [15:0] rem_oc, klen, ntap, tpc, kslen;
+                        reg [15:0] rem_oc, klen, ntap, kslen;
                         reg [6:0]  nch;
-                        reg [8:0]  ptgt_init;
-                        reg [2:0]  psh;
-                        reg [3:0]  bsh;
-                        reg [12:0] bsz;
                         reg [31:0] group_byte;
-                        integer ps;
                         rem_oc = cfg_out_c - (oc_group << row_group_sh);
                         nch = (rem_oc >= {9'd0, row_group_ch})
                             ? row_group_ch : rem_oc[6:0];
-                        ptgt_init = ({2'd0, nch} + 9'd3) >> 2;
-                        row_nch <= nch;
-                        pc_rd_pipe <= 2'b00;
-                        if (cached_param_vld
-                                && (cached_param_base == oc_next_param_base_w)
-                                && (cached_param_nch >= nch)) begin
-                            cache_issue <= ptgt_init;
-                            cache_cap   <= ptgt_init;
-                            param_pend  <= 1'b0;
-                        end else begin
-                            cached_param_vld <= 1'b0;
-                            if (param_feed_busy) begin
-                                param_pend <= 1'b1;
-                            end else begin
-                                cache_issue <= 9'd0;
-                                cache_cap   <= 9'd0;
-                                param_pend  <= 1'b0;
-                            end
-                        end
-                        row_dw  <= (cfg_op_type == 8'd1);
+                        row_nch      <= nch;
+                        wst_rem_ch_r <= nch;
+                        row_dw       <= (cfg_op_type == 8'd1);
                         ntap = ntap_cfg;
                         klen = (cfg_op_type == 8'd1) ? ntap : k_depth;
                         kslen = (row_kslice && klen > row_ks_cap)
@@ -2447,87 +3653,10 @@ module npu_compute #(
                         row_klen <= klen;
                         row_ks0 <= 16'd0;
                         row_ksend <= kslen;
+                        row_kslen_r <= kslen;
                         row_ks_reload <= 1'b0;
                         row_ntap <= ntap;
-                        psh = 3'd0;
-                        if (!halo_expand_active && (((cfg_op_type != 8'd1)
-                                && (((cfg_out_c << (cfg_int16 ? 1 : 0)) & 16'd3) == 0)
-                                && ((({9'd0, nch} << (cfg_int16 ? 1 : 0)) & 16'd3) == 0))
-                                || ((cfg_op_type == 8'd1)
-                                    && cfg_in_c == cfg_out_c))) begin
-                            for (ps = 1; ps <= ROW_PSH_MAX; ps = ps + 1)
-                                if ((nch != 7'd0) && (({9'd0, nch} << ps) <= ROW_N))
-                                    psh = ps[2:0];
-                        end
-                        row_pix_sh  <= psh;
-                        row_pix     <= 5'd1 << psh;
-                        bsh = 4'd10 - {1'b0, psh};          // ABUF_WORDS/(2*P)
-                        bsz = 13'd1 << bsh;
-                        row_bank_sh <= bsh;
-                        row_bank_sz <= bsz;
-                        row_slice <= (cfg_op_type != 8'd1)
-                                  && (row_kslice || ({3'd0, bsz} < cfg_in_c));
-                        if (cfg_op_type == 8'd1)
-                            tpc = ntap;
-                        else if (cfg_in_c == 16'd0)
-                            tpc = 16'd1;
-                        else if (k_depth_cfg <= {19'd0, bsz})
-                            tpc = ntap;
-                        else if ((({16'd0, cfg_in_c} << 3) + {16'd0, cfg_in_c}) <= {19'd0, bsz} && ntap >= 16'd9)
-                            tpc = 16'd9;
-                        else if (({16'd0, cfg_in_c} << 3) <= {19'd0, bsz} && ntap >= 16'd8)
-                            tpc = 16'd8;
-                        else if (({16'd0, cfg_in_c} << 2) <= {19'd0, bsz} && ntap >= 16'd4)
-                            tpc = 16'd4;
-                        else if ((({16'd0, cfg_in_c} << 1) + {16'd0, cfg_in_c}) <= {19'd0, bsz} && ntap >= 16'd3)
-                            tpc = 16'd3;
-                        else if (({16'd0, cfg_in_c} << 1) <= {19'd0, bsz} && ntap >= 16'd2)
-                            tpc = 16'd2;
-                        else
-                            tpc = 16'd1;
-                        row_tpc <= tpc;
-                        row_wfit   <= (klen <= WROW_K[15:0]);
-                        row_ki     <= 0;
-                        row_kc0    <= 0;
-                        mac_kend   <= 0;
-                        mac_bank   <= 1'b0;
-                        ga_on      <= 1'b0;
-                        ga_busy    <= 1'b0;
-                        ga_bank    <= 1'b0;
-                        ga_f_vld   <= 2'd0;
-                        row_grp_pf <= 1'b0;
-                        ks0_tap_r  <= 16'd0;
-                        ks0_ch_r   <= 16'd0;
-                        ks0_fh_r   <= 16'd0;
-                        ks0_fw_r   <= 16'd0;
-                        wst_on     <= 1'b0;
-                        wst_f_vld  <= 2'd0;
-                        wst_f_kend <= 2'd0;
-                        wst_ik     <= 16'd0;
-                        wst_ic     <= 7'd0;
-                        wst_kend   <= kslen;
-                        wst_sk     <= 16'd0;
-                        wst_sc     <= 7'd0;
-                        wst_skip   <= 6'd0;
-                        wst_iss_byte <= 32'd0;
-                        row_ki     <= 16'd0;
-                        row_kc0    <= 16'd0;
-                        dwl_on     <= 1'b0;
-                        dwl_tap    <= 16'd0;
-                        dwl_ph     <= 2'd0;
-                        bg_push_on <= 1'b0;
-                        bg_push_sub <= 2'd0;
-                        bg_push_tgt <= 4'd1;
-                        ppu_last   <= 1'b0;
-                        row_ppu    <= 1'b0;
-                        row_drain  <= 1'b0;
-                        row_scatter <= 1'b0;
-                        scatter_bi <= 8'd0;
-                        row_push_sub <= 3'd0;
-                        row_cap_sub  <= 3'd0;
-                        row_cap_tgt  <= 4'd1;
-                        row_last   <= 1'b0;
-                        pk         <= 0;
+                        pk <= 0;
                         group_byte = {16'd0, oc_group} << row_group_sh;
                         if (cfg_int16)
                             group_byte = group_byte << 1;
@@ -2535,16 +3664,168 @@ module npu_compute #(
                         pk_addr    <= out_base
                                    + group_byte[ACT_ADDR_W+1:2];
                     end
-                    state <= S_ROW_WGT;
+                    state <= S_ROW_INIT2;
                 end else if (cfg_op_type == 8'd1) begin
                     dw_init_phase <= 2'd0;
                     dw_ch_idx <= 16'd0;
                     dw_wgt_elem_acc <= dw_grp_ntap_acc;
                     dw_cnt <= 16'd0;
-                    dw_read_issued <= 1'b0;
+                    dw_wgt_wait <= 2'd0;
                     state <= S_DW_WGT_LOAD;
                 end else
                     state <= S_DONE;
+            end
+
+            S_ROW_INIT2: begin : row_init2_blk
+                reg [8:0]  ptgt_init;
+                reg [2:0]  psh;
+                reg [3:0]  bsh;
+                reg [12:0] bsz;
+                reg [15:0] tpc;
+                integer ps;
+                // Stage 2 of row init: compute packing/bank/tpc/param cache from
+                // registered row_nch & settled org_h_sh_r/org_w_sw_r (cuts DSP->CARRY4).
+                sp_oh_abs_sh_r <= org_h_sh_r - $signed({11'd0, cfg_pad_top});
+                sp_ow_abs_sw_r <= org_w_sw_r - $signed({11'd0, cfg_pad_left});
+                sp_oh_inb_r    <= inh_add_pt_r    - org_h_sh_r;
+                sp_ow_inb_r    <= inw_add_pl_r    - org_w_sw_r;
+                sp_ow_inb_m8_r <= inw_add_pl_m8_r - org_w_sw_r;
+                sp_ow_inb_m4_r <= inw_add_pl_m4_r - org_w_sw_r;
+                in_c_is0_r     <= (cfg_in_c == 16'd0);
+                is_deconv_r    <= (cfg_op_type == 8'd6);
+                tile_h_is0_r   <= (cfg_tile_h == 16'd0);
+                giss_rs_lo2_r  <= (cfg_tile_h == 16'd0)
+                                ? ifm_row_elems_abs_r[1:0] : ifm_row_elems_tile_r[1:0];
+                dec_sh_h_r     <= dec_sh_h;
+                dec_sh_w_r     <= dec_sh_w;
+                dec_hole_mask_h_r <= (dec_ins_h == 8'd1) ? 3'b001
+                                   : (dec_ins_h == 8'd3) ? 3'b011
+                                   : (dec_ins_h == 8'd7) ? 3'b111 : 3'b000;
+                dec_hole_mask_w_r <= (dec_ins_w == 8'd1) ? 3'b001
+                                   : (dec_ins_w == 8'd3) ? 3'b011
+                                   : (dec_ins_w == 8'd7) ? 3'b111 : 3'b000;
+                dec_org_h_hi_r <= {dec_org_h_add_pt_r[18], dec_org_h_add_pt_r}
+                                - $signed({4'd0, cfg_in_h} << dec_sh_h);
+                dec_org_w_hi_r <= {dec_org_w_add_pl_r[18], dec_org_w_add_pl_r}
+                                - $signed({4'd0, cfg_in_w} << dec_sh_w);
+                ptgt_init = ({2'd0, row_nch} + 9'd3) >> 2;
+                param_tgt_r <= ptgt_init;
+                pc_rd_pipe <= 2'b00;
+                if (cached_param_vld
+                        && (cached_param_base == param_base)
+                        && (cached_param_nch >= row_nch)) begin
+                    cache_issue <= ptgt_init;
+                    cache_cap   <= ptgt_init;
+                    param_pend  <= 1'b0;
+                end else begin
+                    cached_param_vld <= 1'b0;
+                    if (param_feed_busy) begin
+                        param_pend <= 1'b1;
+                    end else begin
+                        cache_issue <= 9'd0;
+                        cache_cap   <= 9'd0;
+                        param_pend  <= 1'b0;
+                    end
+                end
+                psh = 3'd0;
+                if (!halo_expand_active && (((cfg_op_type != 8'd1)
+                        && (((cfg_out_c << (cfg_int16 ? 1 : 0)) & 16'd3) == 0)
+                        && ((({9'd0, row_nch} << (cfg_int16 ? 1 : 0)) & 16'd3) == 0))
+                        || ((cfg_op_type == 8'd1)
+                            && cfg_in_c == cfg_out_c))) begin
+                    for (ps = 1; ps <= ROW_PSH_MAX; ps = ps + 1)
+                        if ((row_nch != 7'd0) && (({9'd0, row_nch} << ps) <= ROW_N))
+                            psh = ps[2:0];
+                end
+                row_pix_sh  <= psh;
+                row_pix     <= 5'd1 << psh;
+                dw_col_mode <= (cfg_op_type == 8'd1) && (psh == 3'd0)
+                            && (cfg_kernel_h == 8'd3) && (cfg_kernel_w == 8'd3)
+                            && (cfg_stride_w == 8'd1) && (cfg_dilation_w == 8'd1)
+                            && (out_tile_w >= 16'd2);
+                dw_stream_1p <= (cfg_op_type == 8'd1) && (psh == 3'd0)
+                             && !((cfg_kernel_h == 8'd3) && (cfg_kernel_w == 8'd3)
+                                  && (cfg_stride_w == 8'd1) && (cfg_dilation_w == 8'd1)
+                                  && (out_tile_w >= 16'd2));
+                bsh = 4'd10 - {1'b0, psh};          // ABUF_WORDS/(2*P)
+                bsz = 13'd1 << bsh;
+                row_bank_sh <= bsh;
+                row_bank_sz <= bsz;
+                row_slice <= (cfg_op_type != 8'd1)
+                          && (row_kslice || ({3'd0, bsz} < cfg_in_c));
+                giss_fw_run_r <= (cfg_op_type != 8'd1)
+                              && !(row_kslice || ({3'd0, bsz} < cfg_in_c))
+                              && (cfg_op_type != 8'd6)
+                              && (cfg_dilation_w == 8'd1)
+                              && (cfg_in_c <= (cfg_int16 ? 16'd8 : 16'd16));
+                if (cfg_op_type == 8'd1)
+                    tpc = row_ntap;
+                else if (cfg_in_c == 16'd0)
+                    tpc = 16'd1;
+                else if (k_depth_cfg <= {19'd0, bsz})
+                    tpc = row_ntap;
+                else if ((({16'd0, cfg_in_c} << 3) + {16'd0, cfg_in_c}) <= {19'd0, bsz} && row_ntap >= 16'd9)
+                    tpc = 16'd9;
+                else if (({16'd0, cfg_in_c} << 3) <= {19'd0, bsz} && row_ntap >= 16'd8)
+                    tpc = 16'd8;
+                else if (({16'd0, cfg_in_c} << 2) <= {19'd0, bsz} && row_ntap >= 16'd4)
+                    tpc = 16'd4;
+                else if ((({16'd0, cfg_in_c} << 1) + {16'd0, cfg_in_c}) <= {19'd0, bsz} && row_ntap >= 16'd3)
+                    tpc = 16'd3;
+                else if (({16'd0, cfg_in_c} << 1) <= {19'd0, bsz} && row_ntap >= 16'd2)
+                    tpc = 16'd2;
+                else
+                    tpc = 16'd1;
+                row_tpc    <= tpc;
+                row_wfit   <= (row_klen <= WROW_K[15:0]);
+                row_ki     <= 0;
+                row_kc0    <= 0;
+                mac_koff_r <= 11'd0;
+                mac_kend   <= 0;
+                mac_bank   <= 1'b0;
+                ga_on      <= 1'b0;
+                ga_busy    <= 1'b0;
+                ga_bank    <= 1'b0;
+                ga_f_vld   <= 5'd0;
+                ga_a0_vld  <= 1'b0;
+                ga_a1_vld  <= 1'b0;
+                row_grp_pf <= 1'b0;
+                ks0_tap_r  <= 16'd0;
+                ks0_ch_r   <= 16'd0;
+                ks0_room_r <= cfg_in_c;
+                ks0_fh_r     <= 16'd0;
+                ks0_fw_r     <= 16'd0;
+                ks0_fh_dil_r <= 16'd0;
+                ks0_fw_dil_r <= 16'd0;
+                wst_on     <= 1'b0;
+                wst_f_vld  <= 3'd0;
+                wst_f_kend <= 3'd0;
+                wst_ik       <= 16'd0;
+                wst_ic       <= 7'd0;
+                wst_rem_ch_r <= row_nch;
+                wst_kend     <= row_ksend;
+                wst_sk     <= 16'd0;
+                wst_sc     <= 7'd0;
+                wst_skip   <= 6'd0;
+                wst_iss_byte <= 32'd0;
+                dwl_on     <= 1'b0;
+                dwl_tap    <= 16'd0;
+                dwl_tap_inc_r <= 32'd0;
+                dwl_ph     <= 2'd0;
+                bg_push_on <= 1'b0;
+                bg_push_sub <= 2'd0;
+                bg_push_tgt <= 4'd1;
+                ppu_last   <= 1'b0;
+                row_ppu    <= 1'b0;
+                row_drain  <= 1'b0;
+                row_scatter <= 1'b0;
+                scatter_bi <= 8'd0;
+                scatter_srcb_r <= 7'd0;
+                row_push_sub <= 3'd0;
+                row_cap_sub  <= 3'd0;
+                row_cap_tgt  <= 4'd1;
+                row_last   <= 1'b0;
+                state      <= S_ROW_WGT;
             end
 
             // ══════════════════════════════════════════════════════════════
@@ -2576,7 +3857,7 @@ module npu_compute #(
                 end
                 if (row_dw) begin
                     // 1-beat/cycle pipelined DW weight load via wst_f_*.
-                    if (!dwl_on && dwl_tap == 16'd0 && wst_sk == 16'd0 && wst_f_vld == 2'd0)
+                    if (!dwl_on && dwl_tap == 16'd0 && wst_sk == 16'd0 && wst_f_vld == 3'd0)
                         dwl_on <= 1'b1;
                     else if (!dwl_on && wst_sk >= row_klen)
                         state <= S_ROW_GRP;
@@ -2594,83 +3875,60 @@ module npu_compute #(
 
             // Start a new group of P output pixels.
             S_ROW_GRP: begin : row_grp
-                integer q;
-                row_ki  <= row_kslice ? row_ks0 : 16'd0;
-                row_kc0 <= row_kslice ? row_ks0 : 16'd0;
+                row_ki     <= row_kslice ? row_ks0 : 16'd0;
+                row_kc0    <= row_kslice ? row_ks0 : 16'd0;
+                mac_koff_r <= 11'd0;
 `ifdef DBG_ROW
                 $display("[ROWGRP] t=%0t sp=(%0d,%0d) pv=%0d pix=%0d psh=%0d bsh=%0d tpc=%0d ntap=%0d klen=%0d nch=%0d pxrem=%0d otw=%0d pf=%0d",
                          $time, sp_oh, sp_ow, grp_pv_w, row_pix, row_pix_sh, row_bank_sh, row_tpc, row_ntap, row_klen, row_nch, px_remaining, out_tile_w, row_grp_pf);
 `endif
-                // Conv re-streams the weights per pixel group unless the whole
-                // group already fits the ring.
-                if (!row_dw && !row_wfit) begin
-                    wst_iss_byte <= 32'd0;
-                    wst_ik       <= row_kslice ? row_ks0 : 16'd0;
-                    wst_ic       <= 7'd0;
-                    wst_kend     <= row_kslice ? row_ksend : row_klen;
-                    wst_sk       <= row_kslice ? row_ks0 : 16'd0;
-                    wst_sc       <= 7'd0;
-                    wst_f_vld    <= 2'd0;
-                    wst_f_kend   <= 2'd0;
-                    wst_on       <= 1'b1;
-                end
-                if (row_grp_pf) begin
-                    row_grp_pf <= 1'b0;
-                    row_pv     <= pf_pv;
-                    grp_oh     <= pf_oh;
-                    grp_ow     <= pf_ow;
-                    state      <= S_ROW_FILL;
+                if (!row_grp_pf && !row_dw && px_step_busy) begin
+                    // Wait for prior group's 1-pixel/cycle coordinate stepper to finish updating sp_*
                 end else begin
-                    row_pv <= grp_pv_w;
-                    ga_pv  <= grp_pv_w;
-                    grp_oh <= sp_oh;
-                    grp_ow <= sp_ow;
-                    for (q = 0; q < 8; q = q + 1) begin
-                        gp_oh[q] <= gp_nx_oh_w[q];
-                        gp_ow[q] <= gp_nx_ow_w[q];
+                    // Conv re-streams the weights per pixel group unless the whole
+                    // group already fits the ring.
+                    if (!row_dw && !row_wfit) begin
+                        wst_iss_byte <= 32'd0;
+                        wst_ik       <= row_kslice ? row_ks0 : 16'd0;
+                        wst_ic       <= 7'd0;
+                        wst_rem_ch_r <= row_nch;
+                        wst_kend     <= row_kslice ? row_ksend : row_klen;
+                        wst_sk       <= row_kslice ? row_ks0 : 16'd0;
+                        wst_sc       <= 7'd0;
+                        wst_f_vld    <= 3'd0;
+                        wst_f_kend   <= 3'd0;
+                        wst_on       <= 1'b1;
                     end
-                    // Depthwise advances sp itself in S_ROW_PUSH, by the whole
-                    // packed group, and comes back here for the next one.
-                    if (!row_dw) begin
-                        sp_oh        <= sp_nx_oh_w;
-                        sp_ow        <= sp_nx_ow_w;
-                        px_remaining <= px_remaining - {11'd0, grp_pv_w};
-                    end
-                    if (row_dw) begin
-                        ga_t        <= 16'd0;
-                        gs_t        <= 16'd0;
-                        ga_fh       <= 16'd0;
-                        ga_fw       <= 16'd0;
-                        gs_e        <= 16'd0;
-                        gs_left     <= 16'd0;
-                        ga_f_vld    <= 2'd0;
-                        ga_f_cend   <= 2'd0;
-                        ga_p        <= 5'd0;
-                        ga_left     <= 16'd0;
-                        ga_oh       <= sp_oh;
-                        ga_ow       <= sp_ow;
-                        ga_ic_col   <= 16'd0;
-                        ga_col_done <= 1'b0;
-                        dw_col_iss  <= 16'd0;
-                        dw_col_smp  <= 16'd0;
-                        dw_col_mac  <= 16'd0;
-                        dw_mac_fw   <= 2'd0;
-                        dw_mac_fh   <= 2'd0;
-                        dw_mac_seq  <= 16'd0;
-                        ga_on       <= 1'b1;
-                        state       <= S_ROW_MAC;
-                        mac_kend    <= row_klen;
+                    if (row_grp_pf) begin
+                        row_grp_pf <= 1'b0;
+                        row_pv     <= pf_pv;
+                        grp_oh     <= pf_oh;
+                        grp_ow     <= pf_ow;
+                        state      <= S_ROW_FILL;
                     end else begin
-                        if (row_slice)
-                            row_start_slice(row_kslice ? row_ks0 : 16'd0,
-                                            row_kslice ? ks0_tap_r : 16'd0,
-                                            row_kslice ? ks0_ch_r  : 16'd0,
-                                            row_kslice ? ks0_fh_r  : 16'd0,
-                                            row_kslice ? ks0_fw_r  : 16'd0,
-                                            1'b0);
-                        else
-                            row_start_chunk(16'd0, 16'd0, 16'd0, 1'b0);
-                        state <= S_ROW_FILL;
+                        row_pv <= grp_pv_w;
+                        ga_pv  <= grp_pv_w;
+                        grp_oh <= sp_oh;
+                        grp_ow <= sp_ow;
+                        // Depthwise advances sp itself in S_ROW_PUSH, by the whole
+                        // packed group, and comes back here for the next one.
+                        // gp_*[0] and px_step_* are initialized by px_init0_w above.
+                        if (!row_dw) begin
+                            px_remaining <= px_remaining - {11'd0, grp_pv_w};
+                            px_rem_nz_r  <= (px_remaining > {11'd0, grp_pv_w});
+                        end
+                        // Gather launch (DW / slice / chunk) is unified outside case(state) above.
+                        if (row_dw) begin
+                            dw_col_mac      <= 16'd0;
+                            dw_oldest_col_r <= 16'd0;
+                            dw_mac_fw       <= 2'd0;
+                            dw_mac_fh       <= 2'd0;
+                            dw_mac_seq      <= 16'd0;
+                            state           <= S_ROW_MAC;
+                            mac_kend        <= row_klen;
+                        end else begin
+                            state <= S_ROW_FILL;
+                        end
                     end
                 end
             end
@@ -2679,65 +3937,44 @@ module npu_compute #(
             // MAC and immediately start prefetching the next chunk (or next
             // pixel group's chunk 0 across group boundaries).
             S_ROW_FILL: begin
-                if (!ga_busy && ga_f_vld == 2'd0 && gs_p >= ga_pv) begin : row_swap
-                    integer q;
-                    reg [15:0] tv, t0, k1;
+                if (!ga_busy && ga_f_vld == 5'd0 && gs_p_done_r && !px_step_busy) begin : row_swap
                     if (row_slice) begin
-                        mac_bank <= ga_bank;
-                        row_kc0  <= ga_k0;
-                        mac_kend <= ga_k0 + ga_nch;
-                        k1 = ga_k0 + ga_nch;
-                        ga_bank  <= ~ga_bank;
-                        if (k1 < (row_kslice ? row_ksend : row_klen)) begin
-                            row_start_slice(k1, ga_next_tap, ga_next_ch,
-                                            ga_next_fh, ga_next_fw, ~ga_bank);
-                        end else if (!row_kslice && (px_remaining != 16'd0)) begin
-                            for (q = 0; q < 8; q = q + 1) begin
-                                gp_oh[q] <= gp_nx_oh_w[q];
-                                gp_ow[q] <= gp_nx_ow_w[q];
-                            end
+                        mac_bank   <= ga_bank;
+                        row_kc0    <= ga_k0;
+                        mac_koff_r <= 11'd0;
+                        mac_kend   <= ga_k1_r;
+                        ga_bank    <= ~ga_bank;
+                        if (ga_has_more_k_r) begin
+                            // Next slice launched by ga_launch_slice_w above
+                        end else if (!row_kslice && px_rem_nz_r) begin
+                            // gp_*[0]/px_step_* and next slice launched above
                             pf_pv        <= grp_pv_w;
                             pf_oh        <= sp_oh;
                             pf_ow        <= sp_ow;
                             ga_pv        <= grp_pv_w;
                             row_grp_pf   <= 1'b1;
-                            sp_oh        <= sp_nx_oh_w;
-                            sp_ow        <= sp_nx_ow_w;
                             px_remaining <= px_remaining - {11'd0, grp_pv_w};
-                            row_start_slice(16'd0, 16'd0, 16'd0, 16'd0, 16'd0, ~ga_bank);
+                            px_rem_nz_r  <= (px_remaining > {11'd0, grp_pv_w});
                         end else
                             ga_on <= 1'b0;
                     end else begin : row_chunk_k_blk
                         reg [15:0] tv_inc;
-                        t0 = ga_tap0;
-                        tv = ((t0 + row_tpc) > row_ntap) ? (row_ntap - t0) : row_tpc;
-                        tv_inc = (row_tpc == 16'd9) ? ((cfg_in_c << 3) + cfg_in_c)
-                               : (row_tpc == 16'd8) ? (cfg_in_c << 3)
-                               : (row_tpc == 16'd4) ? (cfg_in_c << 2)
-                               : (row_tpc == 16'd3) ? ((cfg_in_c << 1) + cfg_in_c)
-                               : (row_tpc == 16'd2) ? (cfg_in_c << 1)
-                                                    : cfg_in_c;
-                        mac_bank <= ga_bank;
-                        row_kc0  <= ga_k_base;
-                        mac_kend <= (t0 + tv < row_ntap) ? (ga_k_base + tv_inc) : k_depth;
-                        ga_bank  <= ~ga_bank;
-                        if (t0 + tv < row_ntap) begin
-                            row_start_chunk(t0 + tv, ga_next_fh0, ga_next_fw0, ~ga_bank);
-                            ga_k_base <= ga_k_base + tv_inc;
-                        end else if (!row_kslice && (px_remaining != 16'd0)) begin
-                            for (q = 0; q < 8; q = q + 1) begin
-                                gp_oh[q] <= gp_nx_oh_w[q];
-                                gp_ow[q] <= gp_nx_ow_w[q];
-                            end
+                        mac_bank   <= ga_bank;
+                        row_kc0    <= ga_k_base;
+                        mac_koff_r <= 11'd0;
+                        mac_kend   <= ga_has_more_t_r ? (ga_k_base + ga_tv_inc_w) : k_depth;
+                        ga_bank    <= ~ga_bank;
+                        if (ga_has_more_t_r) begin
+                            // Next chunk & ga_k_base update handled outside case(state)
+                        end else if (!row_kslice && px_rem_nz_r) begin
+                            // gp_*[0]/px_step_* and next chunk launched above
                             pf_pv        <= grp_pv_w;
                             pf_oh        <= sp_oh;
                             pf_ow        <= sp_ow;
                             ga_pv        <= grp_pv_w;
                             row_grp_pf   <= 1'b1;
-                            sp_oh        <= sp_nx_oh_w;
-                            sp_ow        <= sp_nx_ow_w;
                             px_remaining <= px_remaining - {11'd0, grp_pv_w};
-                            row_start_chunk(16'd0, 16'd0, 16'd0, ~ga_bank);
+                            px_rem_nz_r  <= (px_remaining > {11'd0, grp_pv_w});
                         end else
                             ga_on <= 1'b0;
                     end
@@ -2747,78 +3984,18 @@ module npu_compute #(
 
             S_ROW_MAC: begin
                 if (mac_step_go_w) begin : mac_step_blk
-                    reg [10:0] nlane_m;
-                    reg [3:0]  nbeats_m;
                     reg [15:0] next_end;
-                    reg        k_done_m, is_last_m;
-                    nlane_m   = row_nlane_w;
-                    nbeats_m  = (nlane_m == 11'd0) ? 4'd1 : ((nlane_m + 11'd15) >> 4);
+                    reg        k_done_m;
                     k_done_m  = row_mac_kdone_w;
-                    is_last_m = row_dw ? (px_remaining <= {11'd0, row_pv})
-                              : ((px_remaining == 16'd0) && !row_grp_pf);
-                    mac1d_fire  <= 1'b1;
-                    mac1d_act   <= row_dw ? {DATA_W{1'b0}} : row_pix_act_w[0];
-                    mac1d_lanes <= popcnt64(row_nz_bmp_w);
                     if (k_done_m) begin
-                        if (!row_bg_busy_w) begin
-                            // Fast zero-bubble shadow snapshot: drain PPU in background
-                            // while foreground immediately advances to next pixel/group!
-                            bg_push_on  <= 1'b1;
-                            bg_push_sub <= 2'd0;
-                            bg_push_tgt <= nbeats_m;
-                            row_ppu     <= 1'b1;
-                            row_cap_sub <= 3'd0;
-                            row_cap_tgt <= nbeats_m;
-                            ppu_oh      <= row_dw ? sp_oh : grp_oh;
-                            ppu_ow      <= row_dw ? sp_ow : grp_ow;
-                            ppu_nlane   <= nlane_m[8:0];
-                            ppu_npix    <= row_pv;
-                            ppu_nch     <= row_nch;
-                            ppu_last    <= is_last_m;
-                            row_last    <= is_last_m;
-                            if (row_dw) begin
-                                if (!is_last_m) begin
-                                    px_remaining <= px_remaining - {11'd0, row_pv};
-                                    if (sp_ow + {11'd0, row_pv} >= out_tile_w) begin
-                                        sp_ow <= 16'd0;
-                                        sp_oh <= sp_oh + 16'd1;
-                                    end else begin
-                                        sp_ow <= sp_ow + {11'd0, row_pv};
-                                    end
-                                    if (dw_col_mode) begin
-                                        row_ki     <= 16'd0;
-                                        dw_mac_fh  <= 2'd0;
-                                        dw_mac_fw  <= 2'd0;
-                                        dw_col_mac <= (sp_ow + 16'd1 >= out_tile_w)
-                                                    ? (dw_col_mac + 16'd3)
-                                                    : (dw_col_mac + 16'd1);
-                                        state      <= S_ROW_MAC;
-                                    end else if (dw_stream_1p) begin
-                                        row_ki     <= 16'd0;
-                                        dw_mac_seq <= dw_mac_seq + 16'd1;
-                                        state      <= S_ROW_MAC;
-                                    end else begin
-                                        ga_on <= 1'b0;
-                                        state <= S_ROW_GRP;
-                                    end
-                                end else begin
-                                    ga_on <= 1'b0;
-                                    state <= S_ROW_TAIL;
-                                end
-                            end else if (!is_last_m) begin
-                                state <= S_ROW_GRP;
-                            end else begin
-                                wst_on <= 1'b0;
-                                state  <= S_ROW_TAIL;
-                            end
-                        end else begin
-                            // Background PPU still busy: wait in S_ROW_PUSH for 1-cycle handoff
-                            if (row_dw && !dw_col_mode && !dw_stream_1p)
-                                ga_on <= 1'b0;
-                            state <= S_ROW_PUSH;
-                        end
+                        // Drain 2-cycle pipelined DSP MAC (M1->M2) cleanly in S_ROW_PUSH
+                        // before snapping racc -> racc_sh.
+                        if (row_dw && !dw_col_mode && !dw_stream_1p)
+                            ga_on <= 1'b0;
+                        state <= S_ROW_PUSH;
                     end else if (row_dw) begin
-                        row_ki <= row_ki + 16'd1;
+                        row_ki     <= row_ki + 16'd1;
+                        mac_koff_r <= mac_koff_r + 11'd1;
                         if (dw_col_mode) begin
                             if (dw_mac_fh < 2'd2) begin
                                 dw_mac_fh <= dw_mac_fh + 2'd1;
@@ -2835,17 +4012,22 @@ module npu_compute #(
                             next_end = row_klen;
                         row_ks0 <= row_ksend;
                         row_ksend <= next_end;
-                        ks0_tap_r <= ga_next_tap;
-                        ks0_ch_r  <= ga_next_ch;
-                        ks0_fh_r  <= ga_next_fh;
-                        ks0_fw_r  <= ga_next_fw;
+                        row_kslen_r <= next_end - row_ksend;
+                        ks0_tap_r  <= ga_next_tap;
+                        ks0_ch_r   <= ga_next_ch;
+                        ks0_room_r <= ga_next_room_r;
+                        ks0_fh_r     <= ga_next_fh;
+                        ks0_fw_r     <= ga_next_fw;
+                        ks0_fh_dil_r <= ga_next_fh_dil_r;
+                        ks0_fw_dil_r <= ga_next_fw_dil_r;
                         row_ks_reload <= 1'b1;
                         wst_on <= 1'b0;
                         ga_on <= 1'b0;
                         oc_group_done <= 1'b1;
                         state <= S_WAIT_WGT_RELOAD;
                     end else begin
-                        row_ki <= row_ki + 16'd1;
+                        row_ki     <= row_ki + 16'd1;
+                        mac_koff_r <= mac_koff_r + 11'd1;
                         if (row_ki + 16'd1 >= mac_kend)
                             state <= S_ROW_FILL;
                     end
@@ -2853,15 +4035,15 @@ module npu_compute #(
             end
 
             S_ROW_PUSH: begin
-                // Single-cycle shadow handoff once background PPU/drain frees up
-                if (!row_bg_busy_w) begin : row_push_handoff
+                // Single-cycle shadow handoff once MAC pipe (M1/M2) and background PPU/drain finish
+                if (!row_bg_busy_w && !mac_s1_vld && !mac_s2_vld) begin : row_push_handoff
                     reg [10:0] nlane_p;
                     reg [3:0]  nbeats_p;
                     reg        is_last_p;
                     nlane_p   = row_nlane_w;
                     nbeats_p  = (nlane_p == 11'd0) ? 4'd1 : ((nlane_p + 11'd15) >> 4);
                     is_last_p = row_dw ? (px_remaining <= {11'd0, row_pv})
-                              : ((px_remaining == 16'd0) && !row_grp_pf);
+                              : (!px_rem_nz_r && !row_grp_pf);
                     bg_push_on  <= 1'b1;
                     bg_push_sub <= 2'd0;
                     bg_push_tgt <= nbeats_p;
@@ -2876,16 +4058,36 @@ module npu_compute #(
                     ppu_last    <= is_last_p;
                     row_last    <= is_last_p;
                     if (row_dw) begin
-                        if (!is_last_p) begin
+                        if (!is_last_p) begin : row_dw_sp_adv
+                            reg [19:0] pv_sw_v;
+                            pv_sw_v = (row_pv[0] ? {12'd0, cfg_stride_w}       : 20'd0)
+                                    + (row_pv[1] ? {11'd0, cfg_stride_w, 1'b0} : 20'd0)
+                                    + (row_pv[2] ? {10'd0, cfg_stride_w, 2'b0} : 20'd0)
+                                    + (row_pv[3] ? { 9'd0, cfg_stride_w, 3'b0} : 20'd0);
                             px_remaining <= px_remaining - {11'd0, row_pv};
+                            px_rem_nz_r  <= (px_remaining > {11'd0, row_pv});
                             if (sp_ow + {11'd0, row_pv} >= out_tile_w) begin
-                                sp_ow <= 16'd0;
-                                sp_oh <= sp_oh + 16'd1;
+                                sp_ow          <= 16'd0;
+                                sp_oh          <= sp_oh + 16'd1;
+                                sp_ow_sw_r     <= 20'd0;
+                                sp_oh_sh_r     <= sp_oh_sh_r + {12'd0, cfg_stride_h};
+                                sp_ow_abs_sw_r <= org_w_sub_pl_r;
+                                sp_ow_inb_r    <= inw_sub_org_pl_r;
+                                sp_ow_inb_m8_r <= inw_sub_org_pl_m8_r;
+                                sp_ow_inb_m4_r <= inw_sub_org_pl_m4_r;
+                                sp_oh_abs_sh_r <= sp_oh_abs_sh_r + $signed({11'd0, cfg_stride_h});
+                                sp_oh_inb_r    <= sp_oh_inb_r    - $signed({11'd0, cfg_stride_h});
                             end else begin
-                                sp_ow <= sp_ow + {11'd0, row_pv};
+                                sp_ow          <= sp_ow + {11'd0, row_pv};
+                                sp_ow_sw_r     <= sp_ow_sw_r + pv_sw_v;
+                                sp_ow_abs_sw_r <= sp_ow_abs_sw_r + $signed(pv_sw_v[18:0]);
+                                sp_ow_inb_r    <= sp_ow_inb_r    - $signed(pv_sw_v[18:0]);
+                                sp_ow_inb_m8_r <= sp_ow_inb_m8_r - $signed(pv_sw_v[18:0]);
+                                sp_ow_inb_m4_r <= sp_ow_inb_m4_r - $signed(pv_sw_v[18:0]);
                             end
                             if (dw_col_mode) begin
                                 row_ki     <= 16'd0;
+                                mac_koff_r <= 11'd0;
                                 dw_mac_fh  <= 2'd0;
                                 dw_mac_fw  <= 2'd0;
                                 dw_col_mac <= (sp_ow + 16'd1 >= out_tile_w)
@@ -2894,6 +4096,7 @@ module npu_compute #(
                                 state      <= S_ROW_MAC;
                             end else if (dw_stream_1p) begin
                                 row_ki     <= 16'd0;
+                                mac_koff_r <= 11'd0;
                                 dw_mac_seq <= dw_mac_seq + 16'd1;
                                 state      <= S_ROW_MAC;
                             end else begin
@@ -3016,22 +4219,23 @@ module npu_compute #(
                         wgt_base <= cfg_wgt_base;
                         row_ki <= row_ks0;
                         row_kc0 <= row_ks0;
+                        mac_koff_r <= 11'd0;
                         wst_iss_byte <= 32'd0;
-                        wst_ik <= row_ks0;
-                        wst_ic <= 7'd0;
-                        wst_kend <= row_ksend;
+                        wst_ik       <= row_ks0;
+                        wst_ic       <= 7'd0;
+                        wst_rem_ch_r <= row_nch;
+                        wst_kend     <= row_ksend;
                         wst_sk <= row_ks0;
                         wst_sc <= 7'd0;
-                        wst_f_vld <= 2'd0;
-                        wst_f_kend <= 2'd0;
+                        wst_f_vld <= 3'd0;
+                        wst_f_kend <= 3'd0;
                         wst_on <= 1'b1;
-                        row_start_slice(row_ks0, ks0_tap_r, ks0_ch_r,
-                                        ks0_fh_r, ks0_fw_r, 1'b0);
+                        // Next K-slice launched by ga_launch_slice_w above
                         state <= S_ROW_FILL;
                     end else if (dw_stream) begin
                         dw_cnt <= 0;
                         dw_wgt_elem_acc <= 32'd0;
-                        dw_read_issued <= 1'b0;
+                        dw_wgt_wait <= 2'd0;
                         dw_init_phase <= 2'd0;
                         state <= S_DW_WGT_LOAD;
                     end else if (pool_vec_stream) begin
@@ -3146,6 +4350,7 @@ module npu_compute #(
                 case (dw_init_phase)
                 2'd0: begin
                     // Phase 0: setup
+                    dw_nch_r       <= dw_nch_c;
                     dw_kernel_size <= ntap_cfg[8:0];
                     begin : dw_wgt_addr_setup
                         reg [31:0] wgt_byte_start;
@@ -3159,13 +4364,13 @@ module npu_compute #(
                     // Phase 1: issue first SRAM read
                     wgt_rd_en   <= 1'b1;
                     wgt_rd_addr <= wgt_word_addr;
-                    dw_read_issued <= 1'b0;
+                    dw_wgt_wait <= 2'd0;
                     dw_init_phase <= 2'd2;
                 end
                 2'd2: begin
                     // Phase 2+: weight feeding loop (writes to wrow_b via g_row_lanes)
-                    if (!dw_read_issued) begin
-                        dw_read_issued <= 1'b1;
+                    if (dw_wgt_wait != 2'd2) begin
+                        dw_wgt_wait <= dw_wgt_wait + 2'd1;
                     end else begin
                         dw_cnt <= dw_cnt + 16'd1;
 
@@ -3175,7 +4380,7 @@ module npu_compute #(
                                 dw_wgt_elem_acc <= dw_wgt_elem_acc + {16'd0, ntap_cfg};
                                 dw_cnt <= 16'd0;
                                 dw_init_phase <= 2'd0;
-                                dw_read_issued <= 1'b0;
+                                dw_wgt_wait <= 2'd0;
                             end else begin
                                 dw_ch_idx <= 16'd0;
                                 state <= S_DW_DRAIN;
@@ -3187,14 +4392,14 @@ module npu_compute #(
                                     wgt_word_addr <= wgt_word_addr + 1;
                                     wgt_rd_en    <= 1'b1;
                                     wgt_rd_addr  <= wgt_word_addr + 1'b1;
-                                    dw_read_issued <= 1'b0;
+                                    dw_wgt_wait  <= 2'd0;
                                 end
                             end else begin
                                 if ((dw_cnt[1:0] + dw_wgt_bsel_base) == 2'd3) begin
                                     wgt_word_addr <= wgt_word_addr + 1;
                                     wgt_rd_en    <= 1'b1;
                                     wgt_rd_addr  <= wgt_word_addr + 1'b1;
-                                    dw_read_issued <= 1'b0;
+                                    dw_wgt_wait  <= 2'd0;
                                 end
                             end
                         end
@@ -3244,22 +4449,32 @@ module npu_compute #(
                 dw_ow <= 16'd0;
                 dw_fh <= 5'd0;
                 dw_fw <= 5'd0;
+                dw_oh_abs_r <= org_h_sub_pt_r[15:0];
+                dw_ow_abs_r <= org_w_sub_pl_r[15:0];
+                dw_oh_rel_r <= 16'd0;
+                dw_ow_rel_r <= 16'd0;
+                dw_fh_dil_r <= 16'd0;
+                dw_fw_dil_r <= 16'd0;
                 dw_tap_idx <= 8'd0;
-                dw_read_issued <= 1'b0;
+                dw_wgt_wait <= 2'd0;
                 dw_kdone <= 1'b0;
-                dw_iss_vld <= 1'b0;
-                dw_ret_vld <= 1'b0;
+                dw_a0_vld <= 1'b0; dw_a0_pad <= 1'b0;
+                dw_a1_vld <= 1'b0; dw_a1_pad <= 1'b0;
+                dw_iss_vld <= 1'b0; dw_iss_pad <= 1'b0;
+                dw_mid_vld <= 1'b0; dw_mid_pad <= 1'b0;
+                dw_ret_vld <= 1'b0; dw_ret_pad <= 1'b0;
+                dw_mac_vld <= 1'b0; dw_mac_clr <= 1'b0; dw_mac_last <= 1'b0;
                 state <= S_DW_ACT_STREAM;
             end
 
             S_DW_ACT_STREAM: begin
-                // One kernel tap per cycle once the pipe is full. dw_fh/dw_fw
-                // is the next tap to issue; dw_ret_* is the tap whose SRAM
-                // beat is valid this cycle. Accumulates directly in racc[0..7]
-                // using weights cached in wrow_b.
+                // One kernel tap per cycle once the pipe is full (both in-bounds
+                // and pad taps flow uniformly through a0->a1->iss->mid->ret->mac).
+                // Stage M1 (dw_ret_vld): DSP48E1 product latched into dw_mac_prod_r.
+                // Stage M2 (dw_mac_vld): accumulates dw_mac_prod_r into racc[0..7].
                 begin : dw_act_stream_blk
                     reg signed [15:0] ih_s, iw_s;
-                    reg               is_pad, is_last, is_first, consumed_last, pad_fire, mac_fire_dw, clr_dw, last_dw;
+                    reg               is_pad, is_last, is_first, consumed_last;
                     reg [1:0]         bsel;
                     reg signed [DATA_W-1:0] zp, act_ci, val_ci;
                     reg [ARRAY_SIZE-1:0] dw_nz_bmp;
@@ -3269,7 +4484,7 @@ module npu_compute #(
 
                     zp = cfg_int16 ? cfg_in_zp
                                    : {{8{cfg_in_zp[7]}}, cfg_in_zp[7:0]};
-                    consumed_last = dw_ret_vld && dw_ret_last;
+                    consumed_last = dw_mac_vld && dw_mac_last;
                     ih_s = dw_ih_s_w;
                     iw_s = dw_iw_s_w;
                     is_pad = (ih_s < 0) || (ih_s >= $signed({1'b0, cfg_in_h}))
@@ -3277,64 +4492,89 @@ module npu_compute #(
                     is_last = (dw_fw + 5'd1 >= cfg_kernel_w[4:0])
                            && (dw_fh + 5'd1 >= cfg_kernel_h[4:0]);
                     is_first = (dw_fh == 5'd0) && (dw_fw == 5'd0);
-                    pad_fire = !consumed_last && !dw_kdone && is_pad && !dw_ret_vld && !dw_iss_vld;
-                    mac_fire_dw = dw_ret_vld || pad_fire;
-                    clr_dw      = dw_ret_vld ? dw_ret_clr  : is_first;
-                    last_dw     = dw_ret_vld ? dw_ret_last : is_last;
 
-                    if (mac_fire_dw) begin
+                    // Stage M1: latch DSP48E1 product into dw_mac_prod_r (DSP PREG)
+                    dw_mac_vld  <= dw_ret_vld;
+                    dw_mac_clr  <= dw_ret_clr;
+                    dw_mac_last <= dw_ret_last;
+                    for (ci = 0; ci < ARRAY_SIZE; ci = ci + 1)
+                        dw_mac_prod_r[ci] <= dw_fb_prod[ci];
+                    if (dw_mac_vld) begin
+                        mac1d_fire  <= 1'b1;
+                        mac1d_lanes <= popcnt64({56'd0, dw_nz_bmp_r});
+                    end
+
+                    if (dw_ret_vld) begin
                         sh = dw_fb_sh;
                         dw_nz_bmp = {ARRAY_SIZE{1'b0}};
                         for (ci = 0; ci < ARRAY_SIZE; ci = ci + 1) begin
                             act_ci = cfg_int16 ? $signed(sh[16*ci +: 16])
                                                : {{8{sh[8*ci+7]}}, sh[8*ci +: 8]};
-                            val_ci = dw_ret_vld ? act_ci : zp;
+                            val_ci = dw_ret_pad ? zp : act_ci;
                             dw_nz_bmp[ci] = (ci[4:0] < dw_nch) && (val_ci != 0);
                         end
-                        mac1d_fire  <= 1'b1;
-                        mac1d_lanes <= popcnt64({56'd0, dw_nz_bmp});
-                        dw_tap_idx  <= last_dw ? 8'd0 : (dw_tap_idx + 8'd1);
+                        dw_nz_bmp_r <= dw_nz_bmp;
+                        dw_tap_idx  <= dw_ret_last ? 8'd0 : (dw_tap_idx + 8'd1);
                     end
 
-                    dw_ret_vld  <= dw_iss_vld;
-                    dw_ret_bsel <= dw_iss_bsel;
-                    dw_ret_last <= dw_iss_last;
-                    dw_ret_clr  <= dw_iss_clr;
-                    dw_iss_vld  <= 1'b0;
+                    dw_ret_vld  <= dw_mid_vld;
+                    dw_ret_pad  <= dw_mid_pad;
+                    dw_ret_bsel <= dw_mid_bsel;
+                    dw_ret_last <= dw_mid_last;
+                    dw_ret_clr  <= dw_mid_clr;
+                    dw_mid_vld  <= dw_iss_vld;
+                    dw_mid_pad  <= dw_iss_pad;
+                    dw_mid_bsel <= dw_iss_bsel;
+                    dw_mid_last <= dw_iss_last;
+                    dw_mid_clr  <= dw_iss_clr;
+                    if (dw_a1_vld) begin
+                        dw_iss_vld  <= 1'b1;
+                        dw_iss_pad  <= dw_a1_pad;
+                        dw_iss_last <= dw_a1_last;
+                        dw_iss_clr  <= dw_a1_clr;
+                        if (!dw_a1_pad) begin
+                            act_rd_en   <= 1'b1;
+                            act_rd_addr <= ifm_a1_waddr_w;
+                            dw_iss_bsel <= ifm_a1_bsel_w;
+                        end else begin
+                            dw_iss_bsel <= 2'd0;
+                        end
+                    end else begin
+                        dw_iss_vld  <= 1'b0;
+                        dw_iss_pad  <= 1'b0;
+                    end
+                    dw_a1_vld  <= dw_a0_vld;
+                    dw_a1_pad  <= dw_a0_pad;
+                    dw_a1_last <= dw_a0_last;
+                    dw_a1_clr  <= dw_a0_clr;
+                    dw_a0_vld  <= 1'b0;
+                    dw_a0_pad  <= 1'b0;
 
                     if (consumed_last) begin
+                        dw_a0_vld <= 1'b0; dw_a1_vld <= 1'b0;
+                        dw_iss_vld <= 1'b0; dw_mid_vld <= 1'b0;
+                        dw_ret_vld <= 1'b0; dw_mac_vld <= 1'b0;
                         state <= S_DW_PPU_WAIT;
                         ppu_wait_cnt <= 0;
                     end else if (!dw_kdone) begin
-                        if (pad_fire) begin
-                            if (is_last) begin
-                                dw_kdone <= 1'b1;
-                                state <= S_DW_PPU_WAIT;
-                                ppu_wait_cnt <= 0;
-                            end else if (dw_fw + 5'd1 >= cfg_kernel_w[4:0]) begin
-                                dw_fw <= 5'd0;
-                                dw_fh <= dw_fh + 5'd1;
-                            end else
-                                dw_fw <= dw_fw + 5'd1;
-                        end else if (!is_pad) begin
-                            elem_off = shared_ifm_base_w
-                                     + (dw_stream ? {16'd0, dw_ch_base - dw_grp_base}
-                                                  : {16'd0, dw_ch_base});
-                            byte_off = cfg_int16 ? (elem_off << 1) : elem_off;
-                            bsel = byte_off[1:0];
-                            act_rd_en   <= 1'b1;
-                            act_rd_addr <= act_base + byte_off[ACT_ADDR_W+1:2];
-                            dw_iss_vld  <= 1'b1;
-                            dw_iss_bsel <= bsel;
-                            dw_iss_last <= is_last;
-                            dw_iss_clr  <= is_first;
-                            if (is_last)
-                                dw_kdone <= 1'b1;
-                            else if (dw_fw + 5'd1 >= cfg_kernel_w[4:0]) begin
-                                dw_fw <= 5'd0;
-                                dw_fh <= dw_fh + 5'd1;
-                            end else
-                                dw_fw <= dw_fw + 5'd1;
+                        if (!is_pad) begin
+                            ifm_a0_r <= dw_r_w;
+                            ifm_a0_c <= dw_c_w;
+                        end
+                        dw_a0_vld  <= 1'b1;
+                        dw_a0_pad  <= is_pad;
+                        dw_a0_last <= is_last;
+                        dw_a0_clr  <= is_first;
+                        if (is_last)
+                            dw_kdone <= 1'b1;
+                        else if (dw_fw + 5'd1 >= cfg_kernel_w[4:0]) begin
+                            dw_fw       <= 5'd0;
+                            dw_fw_dil_r <= 16'd0;
+                            dw_fh       <= dw_fh + 5'd1;
+                            dw_fh_dil_r <= dw_fh_dil_r + {8'd0, cfg_dilation_h};
+                        end else begin
+                            dw_fw       <= dw_fw + 5'd1;
+                            dw_fw_dil_r <= dw_fw_dil_r + {8'd0, cfg_dilation_w};
                         end
                     end
                 end
@@ -3366,12 +4606,15 @@ module npu_compute #(
                         begin : dw_wide_wb
                             integer l;
                             reg [31:0]  elem_off, boff;
+                            reg [1:0]   elem_lo2, boff_lo2;
                             reg [5:0]   nbytes;
                             reg [127:0] b16;
                             reg [63:0]  b8;
                             reg signed [DATA_W-1:0] ov;
                             elem_off = shared_ofm_base_w + {16'd0, dw_ch_base};
                             boff     = cfg_int16 ? (elem_off << 1) : elem_off;
+                            elem_lo2 = sh_ofm_base_lo2 + dw_ch_base[1:0];
+                            boff_lo2 = cfg_int16 ? {elem_lo2[0], 1'b0} : elem_lo2;
                             nbytes   = cfg_int16 ? {dw_nch, 1'b0} : {1'b0, dw_nch};
                             for (l = 0; l < ARRAY_SIZE; l = l + 1) begin
                                 ov = (l == 0 && !ppu_vout_w[0]) ? ppu_out_data : ppu_out_w[DATA_W*l +: DATA_W];
@@ -3380,25 +4623,36 @@ module npu_compute #(
                             end
                             act_wr_en   <= 1'b1;
                             act_wr_addr <= out_base + boff[ACT_ADDR_W+1:2];
-                            act_wr_wide <= ({384'd0, cfg_int16 ? b16 : {64'd0, b8}}) << {boff[1:0], 3'b000};
-                            act_wr_mask <= ((64'h1 << nbytes) - 64'h1) << boff[1:0];
+                            act_wr_wide <= ({384'd0, cfg_int16 ? b16 : {64'd0, b8}}) << {boff_lo2, 3'b000};
+                            act_wr_mask <= mask64_lt({1'b0, nbytes}) << boff_lo2;
                         end
                         dw_kdone   <= 1'b0;
+                        dw_a0_vld  <= 1'b0; dw_a1_vld  <= 1'b0;
                         dw_iss_vld <= 1'b0;
+                        dw_mid_vld <= 1'b0;
                         dw_ret_vld <= 1'b0;
+                        dw_mac_vld <= 1'b0;
                         dw_fh <= 5'd0;
                         dw_fw <= 5'd0;
+                        dw_fh_dil_r <= 16'd0;
+                        dw_fw_dil_r <= 16'd0;
                         dw_tap_idx <= 8'd0;
                         if (dw_ow + 16'd1 >= out_tile_w) begin
-                            dw_ow <= 16'd0;
+                            dw_ow       <= 16'd0;
+                            dw_ow_abs_r <= org_w_sub_pl_r[15:0];
+                            dw_ow_rel_r <= 16'd0;
                             if (dw_oh + 16'd1 >= out_tile_h)
                                 state <= S_OC_NEXT;
                             else begin
-                                dw_oh <= dw_oh + 16'd1;
+                                dw_oh       <= dw_oh + 16'd1;
+                                dw_oh_abs_r <= dw_oh_abs_r + {8'd0, cfg_stride_h};
+                                dw_oh_rel_r <= dw_oh_rel_r + {8'd0, cfg_stride_h};
                                 state <= S_DW_ACT_STREAM;
                             end
                         end else begin
-                            dw_ow <= dw_ow + 16'd1;
+                            dw_ow       <= dw_ow + 16'd1;
+                            dw_ow_abs_r <= dw_ow_abs_r + {8'd0, cfg_stride_w};
+                            dw_ow_rel_r <= dw_ow_rel_r + {8'd0, cfg_stride_w};
                             state <= S_DW_ACT_STREAM;
                         end
                     end else begin
@@ -3411,19 +4665,35 @@ module npu_compute #(
             // POOLING Path (op_type=3)
             // Flow: SETUP → CH_SETUP → [READ → ACC]* → DIV → PPU → PPU_WAIT → WB → PIX_NEXT → CH_NEXT
             // ══════════════════════════════════════════════════════════════
-            S_POOL_SETUP: begin
-                // Latch effective pool kernel/stride (global override)
+            S_POOL_SETUP: begin : pool_setup_blk
+                reg [15:0] p_org_h_c, p_org_w_c;
+                // Latch effective pool kernel/stride (global override) and
+                // pre-fold -cfg_pad_top / -cfg_pad_left into pool_org_h_sh_r / pool_org_w_sw_r.
                 if (global_pool) begin
                     pool_kh <= cfg_in_h[7:0];
                     pool_kw <= cfg_in_w[7:0];
                     pool_sh <= cfg_in_h[7:0];
                     pool_sw <= cfg_in_w[7:0];
+                    p_org_h_c = 16'd0 - {8'd0, cfg_pad_top};
+                    p_org_w_c = 16'd0 - {8'd0, cfg_pad_left};
                 end else begin
                     pool_kh <= {4'd0, pool_cfg_h};
                     pool_kw <= {4'd0, pool_cfg_w};
                     pool_sh <= {4'd0, pool_cfg_sh};
                     pool_sw <= {4'd0, pool_cfg_sw};
+                    p_org_h_c = (pool_cfg_sh[0] ? tile_oh_origin             : 16'd0)
+                              + (pool_cfg_sh[1] ? {tile_oh_origin[14:0], 1'b0} : 16'd0)
+                              + (pool_cfg_sh[2] ? {tile_oh_origin[13:0], 2'b0} : 16'd0)
+                              + (pool_cfg_sh[3] ? {tile_oh_origin[12:0], 3'b0} : 16'd0)
+                              - {8'd0, cfg_pad_top};
+                    p_org_w_c = (pool_cfg_sw[0] ? tile_ow_origin             : 16'd0)
+                              + (pool_cfg_sw[1] ? {tile_ow_origin[14:0], 1'b0} : 16'd0)
+                              + (pool_cfg_sw[2] ? {tile_ow_origin[13:0], 2'b0} : 16'd0)
+                              + (pool_cfg_sw[3] ? {tile_ow_origin[12:0], 3'b0} : 16'd0)
+                              - {8'd0, cfg_pad_left};
                 end
+                pool_org_h_sh_r <= p_org_h_c;
+                pool_org_w_sw_r <= p_org_w_c;
                 // Set output base (same as S_TILE_SETUP — Pool also goes through S_TILE_SETUP
                 // which sets tile_oh/ow_origin and out_tile_h/w, so don't override here)
                 // Pool stream: fixed high region (slice at SRAM[0]).
@@ -3440,22 +4710,25 @@ module npu_compute #(
                 // PPU ports. Packed stream slices retain the scalar path.
                 // AvgPool shares the vector accumulator and serializes only
                 // its final reciprocal multiply to avoid 64 divider units.
-                if (pv_vec_ok_w) begin
+                if (pv_vec_ok_r) begin
                     pool_vec_ch_base <= 0;
                     pool_vec_pix_idx <= 0;
                     pool_vec_batch_n <=
                         (out_tile_w < {13'd0, pool_vec_pix_cap})
                             ? out_tile_w[2:0] : pool_vec_pix_cap;
                     pc_rd_pipe <= 2'b00;
-                    if (!pool_vec_stream && cached_param_vld
-                            && (cached_param_base == cfg_param_base)
-                            && (cached_param_nch >= pv_nch_w)) begin
-                        pool_oh       <= 0;
-                        pool_ow       <= 0;
+                    if (pv_fast_cache_hit_r) begin
+                        pool_oh          <= 0;
+                        pool_ow          <= 0;
+                        pool_oh_abs_r    <= p_org_h_c;
+                        pool_pix_abs_w_r <= p_org_w_c;
+                        pool_oh_rel_r    <= 16'd0;
+                        pool_pix_rel_w_r <= 16'd0;
                         pool_fh       <= 0;
                         pool_fw       <= 0;
                         pool_rd_phase <= 0;
                         pool_count    <= 0;
+                        pool_cnt_nz_r <= 1'b0;
                         vec_cap_sub   <= 3'd0;
                         pv_b_cd       <= 2'd0;
                         pv_chgrp_done <= 1'b0;
@@ -3483,21 +4756,26 @@ module npu_compute #(
                     pc_rd_idx[0]  <= cache_issue[3:0];
                     cache_issue   <= cache_issue + 9'd1;
                 end
-                if (pc_rd_pipe[1] && cache_cap < pv_tgt_w) begin
+                if (pc_rd_pipe[1] && cache_cap < {4'd0, pv_tgt_r}) begin
                     cache_cap <= cache_cap + 9'd1;
-                    if (cache_cap + 9'd1 >= pv_tgt_w) begin
+                    if (cache_cap + 9'd1 >= {4'd0, pv_tgt_r}) begin
                         cached_param_vld  <= !pool_vec_stream;
                         cached_param_base <= pv_param_base_w;
                         cached_param_nch  <= pv_nch_w;
-                        pool_oh <= 0;
-                        pool_ow <= 0;
+                        pool_oh          <= 0;
+                        pool_ow          <= 0;
+                        pool_oh_abs_r    <= pool_org_h_sh_r;
+                        pool_pix_abs_w_r <= pool_org_w_sw_r;
+                        pool_oh_rel_r    <= 16'd0;
+                        pool_pix_rel_w_r <= 16'd0;
                         pool_fh <= 0;
                         pool_fw <= 0;
-                        pool_vec_pix_idx <= 3'd0;
+                        pool_vec_pix_idx  <= 3'd0;
                         pool_vec_batch_n <= (out_tile_w < {13'd0, pool_vec_pix_cap})
                                           ? out_tile_w[2:0] : pool_vec_pix_cap;
                         pool_rd_phase <= 0;
                         pool_count <= 0;
+                        pool_cnt_nz_r <= 1'b0;
                         vec_cap_sub <= 3'd0;
                         pv_b_cd <= 2'd0;
                         pv_chgrp_done <= 1'b0;
@@ -3530,11 +4808,9 @@ module npu_compute #(
                     pv_f_ow[0]   <= pool_ow;
                     pv_f_bn[0]   <= pool_vec_batch_n;
                     if (!is_oob) begin
-                        elem_off = shared_ifm_base_w
-                                 + (pool_vec_stream ? 32'd0 : {16'd0, pool_vec_ch_base});
-                        byte_off = cfg_int16 ? (elem_off << 1) : elem_off;
-                        act_rd_en   <= 1'b1;
-                        act_rd_addr <= act_base + byte_off[ACT_ADDR_W+1:2];
+                        pv_a0_vld <= 1'b1;
+                        ifm_a0_r  <= pool_r_w;
+                        ifm_a0_c  <= pool_c_w;
                     end
                     if (!pv_fw_last_w) begin
                         pool_fw <= pool_fw + 4'd1;
@@ -3546,23 +4822,35 @@ module npu_compute #(
                             pool_fh <= 4'd0;
                             if (!pv_bend_w) begin
                                 pool_vec_pix_idx <= pool_vec_pix_idx + 3'd1;
+                                pool_pix_abs_w_r <= pool_pix_abs_w_r + {8'd0, pool_sw};
+                                pool_pix_rel_w_r <= pool_pix_rel_w_r + {8'd0, pool_sw};
                             end else begin
                                 pool_vec_pix_idx <= 3'd0;
                                 pv_b_cd          <= 2'd3;
                                 if (pv_cend_w) begin
-                                    pool_ow       <= 16'd0;
-                                    pool_oh       <= 16'd0;
+                                    pool_ow          <= 16'd0;
+                                    pool_oh          <= 16'd0;
+                                    pool_pix_abs_w_r <= pool_org_w_sw_r;
+                                    pool_oh_abs_r    <= pool_org_h_sh_r;
+                                    pool_pix_rel_w_r <= 16'd0;
+                                    pool_oh_rel_r    <= 16'd0;
                                     pv_chgrp_done <= 1'b1;
                                     state         <= S_POOL_VEC_WAIT;
                                 end else if (pool_ow + pv_pix_step_w >= out_tile_w) begin
                                     pool_ow          <= 16'd0;
+                                    pool_pix_abs_w_r <= pool_org_w_sw_r;
+                                    pool_pix_rel_w_r <= 16'd0;
                                     pool_oh          <= pool_oh + 16'd1;
+                                    pool_oh_abs_r    <= pool_oh_abs_r + {8'd0, pool_sh};
+                                    pool_oh_rel_r    <= pool_oh_rel_r + {8'd0, pool_sh};
                                     pool_vec_batch_n <= (out_tile_w < {13'd0, pool_vec_pix_cap})
                                                       ? out_tile_w[2:0] : pool_vec_pix_cap;
                                     if (pool_need_div)
                                         state <= S_POOL_VEC_WAIT;
                                 end else begin
                                     pool_ow          <= pool_ow + pv_pix_step_w;
+                                    pool_pix_abs_w_r <= pool_pix_abs_w_r + {8'd0, pool_sw};
+                                    pool_pix_rel_w_r <= pool_pix_rel_w_r + {8'd0, pool_sw};
                                     remain            = out_tile_w - (pool_ow + pv_pix_step_w);
                                     pool_vec_batch_n <= (remain < {13'd0, pool_vec_pix_cap})
                                                       ? remain[2:0] : pool_vec_pix_cap;
@@ -3573,49 +4861,70 @@ module npu_compute #(
                         end
                     end
                 end
-                if (pv_f_vld[1]) begin
-                    if (!pv_f_bend[1]) begin
-                        pool_count <= pv_f_pend[1] ? 16'd0 : pv_next_cnt_w;
+                if (pv_f_vld[4]) begin
+                    if (!pv_f_bend[4]) begin
+                        pool_count    <= pv_f_pend[4] ? 16'd0 : pv_next_cnt_w;
+                        pool_cnt_nz_r <= pv_f_pend[4] ? 1'b0  : (pool_cnt_nz_r || !pv_f_oob[4]);
                     end else if (pv_smp_div_w) begin
                         pool_count        <= pv_next_cnt_w;
-                        pv_div_oh         <= pv_f_oh[1];
-                        pv_div_ow         <= pv_f_ow[1];
+                        pool_cnt_nz_r     <= 1'b1;
+                        pv_div_oh         <= pv_f_oh[4];
+                        pv_div_ow         <= pv_f_ow[4];
                         pool_vec_div_lane <= 7'd0;
                         state             <= S_POOL_VEC_DIV;
                     end else begin
-                        pool_count <= 16'd0;
+                        pool_count    <= 16'd0;
+                        pool_cnt_nz_r <= 1'b0;
                     end
                 end
             end
 
-            // One reciprocal multiply per cycle keeps online AvgPool vectorized at
-            // the SRAM boundary without replicating a wide divider datapath.
+            // 5-stage pipelined reciprocal multiply streams 1 lane/cycle into
+            // racc[0..N-1], then snaps racc -> racc_sh once the last lane commits.
             S_POOL_VEC_DIV: begin : pool_vec_div_blk
-                if (!pv_div_last_w) begin
-                    pool_vec_div_lane <= pool_vec_div_lane + 7'd1;
-                end else if (!bg_push_on) begin
-                    pool_count <= 16'd0;
-                    state      <= pv_chgrp_done ? S_POOL_VEC_WAIT : S_POOL_VEC_READ;
+                if (!pd_iss_done) begin
+                    pd_s0_vld  <= 1'b1;
+                    pd_s0_lane <= pool_vec_div_lane[5:0];
+                    pd_s0_last <= pv_div_last_w;
+                    pd_s0_src  <= pool_div_src_w;
+                    if (pv_div_last_w)
+                        pd_iss_done <= 1'b1;
+                    else
+                        pool_vec_div_lane <= pool_vec_div_lane + 7'd1;
+                end else begin
+                    pd_s0_vld <= 1'b0;
+                end
+                if (pd_s4_vld && pd_s4_last)
+                    pd_wb_done <= 1'b1;
+                if (pd_wb_done && !bg_push_on) begin
+                    pd_wb_done    <= 1'b0;
+                    pd_iss_done   <= 1'b0;
+                    pool_count    <= 16'd0;
+                    pool_cnt_nz_r <= 1'b0;
+                    state         <= pv_chgrp_done ? S_POOL_VEC_WAIT : S_POOL_VEC_READ;
                 end
             end
 
             // End-of-channel-group (or pre-AvgPool-div) pipeline drain state.
             S_POOL_VEC_WAIT: begin : pool_vec_wait_blk
-                if (pv_f_vld[1]) begin
-                    if (!pv_f_bend[1]) begin
-                        pool_count <= pv_f_pend[1] ? 16'd0 : pv_next_cnt_w;
+                if (pv_f_vld[4]) begin
+                    if (!pv_f_bend[4]) begin
+                        pool_count    <= pv_f_pend[4] ? 16'd0 : pv_next_cnt_w;
+                        pool_cnt_nz_r <= pv_f_pend[4] ? 1'b0  : (pool_cnt_nz_r || !pv_f_oob[4]);
                     end else if (pv_smp_div_w) begin
                         pool_count        <= pv_next_cnt_w;
-                        pv_div_oh         <= pv_f_oh[1];
-                        pv_div_ow         <= pv_f_ow[1];
+                        pool_cnt_nz_r     <= 1'b1;
+                        pv_div_oh         <= pv_f_oh[4];
+                        pv_div_ow         <= pv_f_ow[4];
                         pool_vec_div_lane <= 7'd0;
                         state             <= S_POOL_VEC_DIV;
                     end else begin
-                        pool_count <= 16'd0;
+                        pool_count    <= 16'd0;
+                        pool_cnt_nz_r <= 1'b0;
                         if (!pv_chgrp_done)
                             state <= S_POOL_VEC_READ;
                     end
-                end else if (pv_chgrp_done && !pv_f_vld[0] && !bg_push_on && (pv_q_cnt == 3'd0)) begin
+                end else if (pv_chgrp_done && (pv_f_vld[3:0] == 4'd0) && !bg_push_on && (pv_q_cnt == 3'd0)) begin
                     pv_chgrp_done <= 1'b0;
                     if (pool_vec_ch_base + (cfg_int16 ? 16'd32 : 16'd64) >= cfg_out_c) begin
                         state <= S_TILE_NEXT;
@@ -3642,7 +4951,7 @@ module npu_compute #(
                     param_rd_addr <= cfg_param_base
                                    + (((pool_stream
                                         && (({17'd0, cfg_out_c} * 16'd4) > `PARAM_DEPTH_W))
-                                       ? (pool_ch - pool_grp_base) : pool_ch) * 4)
+                                       ? {{(16-COL_W){1'b0}}, pool_ch[COL_W-1:0]} : pool_ch) * 4)
                                    + param_word_idx;
                     param_read_issued <= 1'b1;
                     act_read_issued <= 1'b0;
@@ -3658,8 +4967,12 @@ module npu_compute #(
                         ppu_bias       <= $signed({param_rd_data[15:0], param_buf[2],
                                                    param_buf[1][31:16]});
                         // Start spatial loop for this channel
-                        pool_oh <= 0;
-                        pool_ow <= 0;
+                        pool_oh          <= 0;
+                        pool_ow          <= 0;
+                        pool_oh_abs_r    <= pool_org_h_sh_r;
+                        pool_pix_abs_w_r <= pool_org_w_sw_r;
+                        pool_oh_rel_r    <= 16'd0;
+                        pool_pix_rel_w_r <= 16'd0;
                         pool_fh <= 0;
                         pool_fw <= 0;
                         pool_rd_phase <= 0;
@@ -3706,26 +5019,26 @@ module npu_compute #(
                         end else begin
                             pool_fw <= pool_fw + 1;
                         end
-                    end else if (pool_rd_phase == 0) begin
-                        // Issue SRAM read
-                        begin : pool_addr_calc
-                            reg [31:0] elem_off;
-                            reg [31:0] byte_off;
-                            elem_off = shared_ifm_base_w
-                                     + (pool_stream ? {16'd0, pool_ch - pool_grp_base}
-                                                    : {16'd0, pool_ch});
-                            byte_off = cfg_int16 ? (elem_off << 1) : elem_off;
-                            act_rd_en   <= 1'b1;
-                            act_rd_addr <= act_base + byte_off[ACT_ADDR_W+1:2];
-                            act_byte_sel <= byte_off[1:0];
-                        end
-                        pool_rd_phase <= 1;
-                    end else if (pool_rd_phase == 1) begin
-                        // Wait for SRAM latency
-                        pool_rd_phase <= 2;
+                    end else if (pool_rd_phase == 3'd0) begin
+                        // Stage A0: capture coordinates into shared IFM address pipeline
+                        ifm_a0_r      <= pool_r_w;
+                        ifm_a0_c      <= pool_c_w;
+                        pool_rd_phase <= 3'd1;
+                    end else if (pool_rd_phase == 3'd1) begin
+                        // Stage A1: wait 1 cycle for shared DSP multiply -> ifm_a1_term_r/c
+                        pool_rd_phase <= 3'd2;
+                    end else if (pool_rd_phase == 3'd2) begin
+                        // Issue SRAM read from registered DSP products
+                        act_rd_en    <= 1'b1;
+                        act_rd_addr  <= ifm_a1_waddr_w;
+                        act_byte_sel <= ifm_a1_bsel_w;
+                        pool_rd_phase <= 3'd3;
+                    end else if (pool_rd_phase == 3'd3) begin
+                        // Wait for SRAM BRAM latency
+                        pool_rd_phase <= 3'd4;
                     end else begin
-                        // Data available — go to ACC
-                        pool_rd_phase <= 0;
+                        // Data available after RD_PIPE=1 — go to ACC
+                        pool_rd_phase <= 3'd0;
                         state <= S_POOL_ACC;
                     end
                 end
@@ -3771,9 +5084,24 @@ module npu_compute #(
             end
 
             S_POOL_DIV: begin
-                if (pool_need_div && pool_count > 0)
-                    pool_acc <= pool_div_res_w;
-                state <= S_POOL_PPU;
+                if (!pool_need_div || (pool_count == 16'd0)) begin
+                    state <= S_POOL_PPU;
+                end else begin
+                    if (!pd_iss_done) begin
+                        pd_s0_vld   <= 1'b1;
+                        pd_s0_lane  <= 6'd0;
+                        pd_s0_last  <= 1'b1;
+                        pd_s0_src   <= pool_acc;
+                        pd_iss_done <= 1'b1;
+                    end else begin
+                        pd_s0_vld <= 1'b0;
+                    end
+                    if (pd_s4_vld) begin
+                        pool_acc    <= pd_s4_res;
+                        pd_iss_done <= 1'b0;
+                        state       <= S_POOL_PPU;
+                    end
+                end
             end
 
             S_POOL_PPU: begin
@@ -3801,7 +5129,7 @@ module npu_compute #(
             end
 
             S_POOL_WB: begin
-                // Read-modify-write for the destination word.
+                // Read-modify-write for the destination word (2-cycle RD_PIPE=1 latency).
                 act_rd_ofm <= 1'b1;
                 case (pool_wb_phase)
                 2'd0: begin
@@ -3813,6 +5141,9 @@ module npu_compute #(
                     pool_wb_phase <= 2'd2;
                 end
                 2'd2: begin
+                    pool_wb_phase <= 2'd3;
+                end
+                2'd3: begin
                     begin : pool_wb_merge
                         reg [31:0] merged;
                         merged = act_rd_data;
@@ -3852,15 +5183,21 @@ module npu_compute #(
                 pool_count <= 0;
 
                 if (pool_ow + 1 >= out_tile_w) begin
-                    pool_ow <= 0;
+                    pool_ow          <= 0;
+                    pool_pix_abs_w_r <= pool_org_w_sw_r;
+                    pool_pix_rel_w_r <= 16'd0;
                     if (pool_oh + 1 >= out_tile_h) begin
                         state <= S_POOL_CH_NEXT;
                     end else begin
-                        pool_oh <= pool_oh + 1;
+                        pool_oh       <= pool_oh + 1;
+                        pool_oh_abs_r <= pool_oh_abs_r + {8'd0, pool_sh};
+                        pool_oh_rel_r <= pool_oh_rel_r + {8'd0, pool_sh};
                         state <= S_POOL_READ;
                     end
                 end else begin
-                    pool_ow <= pool_ow + 1;
+                    pool_ow          <= pool_ow + 1;
+                    pool_pix_abs_w_r <= pool_pix_abs_w_r + {8'd0, pool_sw};
+                    pool_pix_rel_w_r <= pool_pix_rel_w_r + {8'd0, pool_sw};
                     state <= S_POOL_READ;
                 end
             end
@@ -3932,6 +5269,9 @@ module npu_compute #(
                         end else begin
                             add_M_A <= param_rd_data[14:0];
                             add_S_A <= param_rd_data[21:16];
+                            add_rnd_a_r <= (param_rd_data[21:16] != 6'd0 && param_rd_data[21:16] <= 6'd32)
+                                         ? ($signed(33'd1) <<< (param_rd_data[21:16] - 6'd1))
+                                         : 33'sd0;
                             if (is_concat) begin
                                 // Concat: only 1 param word needed
                                 add_rd_phase <= 0;
@@ -3975,6 +5315,9 @@ module npu_compute #(
                         end else begin
                             add_M_B <= param_rd_data[14:0];
                             add_S_B <= param_rd_data[21:16];
+                            add_rnd_b_r <= (param_rd_data[21:16] != 6'd0 && param_rd_data[21:16] <= 6'd32)
+                                         ? ($signed(33'd1) <<< (param_rd_data[21:16] - 6'd1))
+                                         : 33'sd0;
                         end
                         add_rd_phase <= 0;
                         add_pf_phase <= 3'd0;
@@ -4011,21 +5354,23 @@ module npu_compute #(
                 bcast_boff = cfg_int16 ? {15'd0, concat_ch_cnt, 1'b0}
                                        : {16'd0, concat_ch_cnt};
                 if (ch_step_mode) begin
-                    if (add_rd_phase == 2'd0) begin
+                    if (add_rd_phase == 3'd0) begin
                         act_rd_en    <= 1'b1;
                         act_rd_addr  <= act_base + byte_off[ACT_ADDR_W+1:2];
                         if (is_mul_bcast) begin
                             wgt_rd_en   <= 1'b1;
                             wgt_rd_addr <= wgt_base + bcast_boff[WGT_ADDR_W+1:2];
                         end
-                        add_rd_phase <= 2'd1;
-                    end else if (add_rd_phase == 2'd1) begin
-                        add_rd_phase <= 2'd2;
+                        add_rd_phase <= 3'd1;
+                    end else if (add_rd_phase == 3'd1) begin
+                        add_rd_phase <= 3'd2;
+                    end else if (add_rd_phase == 3'd2) begin
+                        add_rd_phase <= 3'd3;
                     end else begin
                         add_vec_a    <= act_rd_data;
                         if (is_mul_bcast)
                             add_vec_b <= wgt_rd_data;
-                        add_rd_phase <= 2'd0;
+                        add_rd_phase <= 3'd0;
                         vec_ppu_sub  <= 3'd0;
                         vec_cap_sub  <= 3'd0;
                         add_pf_phase <= 3'd0;
@@ -4033,21 +5378,23 @@ module npu_compute #(
                         state        <= S_ADD_VEC_COMPUTE;
                     end
                 end else begin
-                    // Pipelined 2-beat read: issue A on cyc 0, B on cyc 1, sample A/B on cyc 2/3.
-                    if (add_rd_phase == 2'd0) begin
+                    // Pipelined 2-beat read (RD_PIPE=1): iss A cyc 0, iss B cyc 1, wait cyc 2, cap A cyc 3, cap B cyc 4.
+                    if (add_rd_phase == 3'd0) begin
                         act_rd_en    <= 1'b1;
                         act_rd_addr  <= act_base + byte_off[ACT_ADDR_W+1:2];
-                        add_rd_phase <= 2'd1;
-                    end else if (add_rd_phase == 2'd1) begin
+                        add_rd_phase <= 3'd1;
+                    end else if (add_rd_phase == 3'd1) begin
                         act_rd_en    <= 1'b1;
                         act_rd_addr  <= act_base + cfg_out_base + byte_off[ACT_ADDR_W+1:2];
-                        add_rd_phase <= 2'd2;
-                    end else if (add_rd_phase == 2'd2) begin
+                        add_rd_phase <= 3'd2;
+                    end else if (add_rd_phase == 3'd2) begin
+                        add_rd_phase <= 3'd3;
+                    end else if (add_rd_phase == 3'd3) begin
                         add_vec_a    <= act_rd_data;
-                        add_rd_phase <= 2'd3;
+                        add_rd_phase <= 3'd4;
                     end else begin
                         add_vec_b    <= act_rd_data;
-                        add_rd_phase <= 2'd0;
+                        add_rd_phase <= 3'd0;
                         vec_ppu_sub  <= 3'd0;
                         vec_cap_sub  <= 3'd0;
                         add_pf_phase <= 3'd0;
@@ -4069,36 +5416,89 @@ module npu_compute #(
                 reg [5:0]              gl_idx;
                 reg                    gl_act;
                 reg signed [31:0]      pa32, pb32;
-                reg signed [ACC_W-1:0] pa, pb, ra, rb, rnd_a, rnd_b, mul_prod;
+                reg signed [32:0]      pa33, pb33, ra33, rb33;
+                reg signed [33:0]      sum_ab34;
+                reg signed [ACC_W-1:0] mul_prod, add_res;
                 reg [31:0]             ept_c, nx_el_c, nx_tl_c, nx_boff_c, nx_bcast_c, bnd_c, cur_c;
                 reg [15:0]             nx_ch_pf;
                 reg [6:0]              vmax_c;
                 reg                    has_nx_c;
-                av_nb10   = ({3'd0, add_vec_nch} + 10'd15) >> 4;
-                av_nbeats = (av_nb10 == 10'd0) ? 4'd1 : av_nb10[3:0];
-                rnd_a = $signed({{(ACC_W-1){1'b0}}, 1'b1} << (add_S_A - 1));
-                rnd_b = $signed({{(ACC_W-1){1'b0}}, 1'b1} << (add_S_B - 1));
-                for (l = 0; l < PPU_N; l = l + 1) begin
-                    gl_idx   = {vec_ppu_sub[1:0], l[3:0]};
-                    gl_act   = ({1'b0, gl_idx} < add_vec_nch);
-                    mul_prod = {{(ACC_W-34){sh_mul17_p0[l][33]}}, sh_mul17_p0[l]};
-                    pa32 = sh_mul17_p0[l][31:0];
-                    pb32 = sh_mul17_p1[l][31:0];
-                    pa   = {{(ACC_W-32){pa32[31]}}, pa32};
-                    pb   = {{(ACC_W-32){pb32[31]}}, pb32};
-                    if (add_S_A > 0)
-                        ra = (pa + rnd_a) >>> add_S_A;
-                    else
-                        ra = pa;
-                    if (is_concat)
-                        rb = $signed({ACC_W{1'b0}});
-                    else if (add_S_B > 0)
-                        rb = (pb + rnd_b) >>> add_S_B;
-                    else
-                        rb = pb;
-                    ppu_acc_w[ACC_W*l +: ACC_W] <= gl_act ? (is_mul ? mul_prod : (ra + rb))
-                                                          : {ACC_W{1'b0}};
-                    ppu_valid_w[l]              <= gl_act;
+                // Stage 0: latch DSP operands for vec_ppu_sub into add_op_*_r
+                if (!av_iss_done) begin
+                    for (l = 0; l < PPU_N; l = l + 1) begin
+                        add_op_a_r[l] <= add_def_a_w[l];
+                        add_op_b_r[l] <= add_def_b_w[l];
+                        add_op_c_r[l] <= add_def_c_w[l];
+                        add_op_d_r[l] <= add_def_d_w[l];
+                    end
+                    av_s1_vld <= 1'b1;
+                    av_s1_sub <= vec_ppu_sub;
+                    if (vec_ppu_sub[1:0] >= av_nbeats_m1_r) begin
+                        av_iss_done <= 1'b1;
+                        vec_ppu_sub <= 3'd0;
+                    end else begin
+                        vec_ppu_sub <= vec_ppu_sub + 3'd1;
+                    end
+                end else begin
+                    av_s1_vld <= 1'b0;
+                end
+                // Stage 1 -> Stage 2 control shift (DSP products latch into sh_mul17_p0_r/p1_r globally)
+                av_s2_vld <= av_s1_vld;
+                av_s2_sub <= av_s1_sub;
+                // Pre-register next-chunk prefetch condition & SRAM addresses during Stage 1
+                // so the final av_s2_vld beat launches act_rd_addr / wgt_rd_addr purely FF->FF.
+                if (av_s1_vld) begin
+                    vmax_c  = cfg_int16 ? 7'd32 : 7'd64;
+                    ept_c   = add_ept_w;
+                    nx_el_c = add_elem_cnt + {25'd0, add_vec_nch};
+                    nx_tl_c = add_tile_elem_cnt + {25'd0, add_vec_nch};
+                    bnd_c   = ((cfg_tile_h == 17'd0 && !single_tile_active) || ept_c == 32'd0)
+                            ? add_total_elems : ept_c;
+                    cur_c   = ((cfg_tile_h == 17'd0 && !single_tile_active) || ept_c == 32'd0)
+                            ? nx_el_c : nx_tl_c;
+                    has_nx_c = ch_step_mode ? (ch_vec_ok && (cur_c < bnd_c))
+                                            : ((cur_c + {25'd0, vmax_c}) <= bnd_c);
+                    nx_boff_c  = cfg_int16 ? (nx_tl_c << 1) : nx_tl_c;
+                    nx_ch_pf   = (concat_ch_cnt + {9'd0, add_vec_nch} >= cfg_in_c)
+                               ? 16'd0 : (concat_ch_cnt + {9'd0, add_vec_nch});
+                    nx_bcast_c = cfg_int16 ? {15'd0, nx_ch_pf, 1'b0} : {16'd0, nx_ch_pf};
+                    av_pf_has_nx_r   <= has_nx_c;
+                    av_pf_act_addr_r <= act_base + nx_boff_c[ACT_ADDR_W+1:2];
+                    av_pf_wgt_addr_r <= wgt_base + nx_bcast_c[WGT_ADDR_W+1:2];
+                end
+                // Stage 2: shift from registered DSP PREGs -> av_ra34_r / av_rb34_r
+                av_s3_vld <= av_s2_vld;
+                av_s3_sub <= av_s2_sub;
+                if (av_s2_vld) begin
+                    for (l = 0; l < PPU_N; l = l + 1) begin
+                        pa32 = sh_mul17_p0_r[l][31:0];
+                        pb32 = sh_mul17_p1_r[l][31:0];
+                        pa33 = {pa32[31], pa32};
+                        pb33 = {pb32[31], pb32};
+                        if (add_S_A > 6'd0)
+                            ra33 = (pa33 + add_rnd_a_r) >>> add_S_A;
+                        else
+                            ra33 = pa33;
+                        if (is_concat)
+                            rb33 = 33'sd0;
+                        else if (add_S_B > 6'd0)
+                            rb33 = (pb33 + add_rnd_b_r) >>> add_S_B;
+                        else
+                            rb33 = pb33;
+                        av_ra34_r[l] <= is_mul ? sh_mul17_p0_r[l] : {ra33[32], ra33};
+                        av_rb34_r[l] <= is_mul ? 34'sd0           : {rb33[32], rb33};
+                    end
+                end
+                // Stage 3: single 34-bit add -> PPU input (cuts sh_mul17_p0 -> ppu_acc_w)
+                if (av_s3_vld) begin
+                    for (l = 0; l < PPU_N; l = l + 1) begin
+                        gl_idx   = {av_s3_sub[1:0], l[3:0]};
+                        gl_act   = ({1'b0, gl_idx} < add_vec_nch);
+                        sum_ab34 = av_ra34_r[l] + av_rb34_r[l];
+                        add_res  = {{(ACC_W-34){sum_ab34[33]}}, sum_ab34};
+                        ppu_acc_w[ACC_W*l +: ACC_W] <= gl_act ? add_res : {ACC_W{1'b0}};
+                        ppu_valid_w[l]              <= gl_act;
+                    end
                 end
                 if (ppu_vout_w[0]) begin
                     if (vec_cap_sub == 3'd0)
@@ -4111,30 +5511,19 @@ module npu_compute #(
                     endcase
                     vec_cap_sub <= vec_cap_sub + 3'd1;
                 end
-                if ({1'b0, vec_ppu_sub} + 4'd1 >= av_nbeats) begin
+                if (av_s3_vld && (av_s3_sub[1:0] >= av_nbeats_m1_r)) begin
+                    av_iss_done <= 1'b0;
+                    av_s1_vld   <= 1'b0;
+                    av_s2_vld   <= 1'b0;
+                    av_s3_vld   <= 1'b0;
                     vec_ppu_sub <= 3'd0;
-                    // On the final feed beat, add_vec_a/b are completely consumed,
-                    // so immediately prefetch the next vector chunk during PPU drain!
-                    vmax_c  = cfg_int16 ? 7'd32 : 7'd64;
-                    ept_c   = add_ept_w;
-                    nx_el_c = add_elem_cnt + {25'd0, add_vec_nch};
-                    nx_tl_c = add_tile_elem_cnt + {25'd0, add_vec_nch};
-                    bnd_c   = ((cfg_tile_h == 17'd0 && !single_tile_active) || ept_c == 32'd0)
-                            ? add_total_elems : ept_c;
-                    cur_c   = ((cfg_tile_h == 17'd0 && !single_tile_active) || ept_c == 32'd0)
-                            ? nx_el_c : nx_tl_c;
-                    has_nx_c = ch_step_mode ? (ch_vec_ok && (cur_c < bnd_c))
-                                            : ((cur_c + {25'd0, vmax_c}) <= bnd_c);
-                    if (has_nx_c) begin
-                        nx_boff_c    = cfg_int16 ? (nx_tl_c << 1) : nx_tl_c;
+                    // On the final feed beat, launch pre-registered prefetch addresses!
+                    if (av_pf_has_nx_r) begin
                         act_rd_en    <= 1'b1;
-                        act_rd_addr  <= act_base + nx_boff_c[ACT_ADDR_W+1:2];
+                        act_rd_addr  <= av_pf_act_addr_r;
                         if (is_mul_bcast) begin
-                            nx_ch_pf    = (concat_ch_cnt + {9'd0, add_vec_nch} >= cfg_in_c)
-                                        ? 16'd0 : (concat_ch_cnt + {9'd0, add_vec_nch});
-                            nx_bcast_c  = cfg_int16 ? {15'd0, nx_ch_pf, 1'b0} : {16'd0, nx_ch_pf};
                             wgt_rd_en   <= 1'b1;
-                            wgt_rd_addr <= wgt_base + nx_bcast_c[WGT_ADDR_W+1:2];
+                            wgt_rd_addr <= av_pf_wgt_addr_r;
                         end
                         add_pf_phase <= 3'd1;
                         add_pf_ready <= 1'b0;
@@ -4143,18 +5532,12 @@ module npu_compute #(
                         add_pf_ready <= 1'b0;
                     end
                     state <= S_ADD_VEC_WAIT;
-                end else begin
-                    vec_ppu_sub <= vec_ppu_sub + 3'd1;
                 end
             end
 
             S_ADD_VEC_WAIT: begin : add_vec_wait_blk
-                reg [9:0]  av_nb10;
-                reg [3:0]  av_nbeats;
                 reg [31:0] nx_tl_w, nx_boff_w;
-                av_nb10   = ({3'd0, add_vec_nch} + 10'd15) >> 4;
-                av_nbeats = (av_nb10 == 10'd0) ? 4'd1 : av_nb10[3:0];
-                // Advance overlapped next-chunk SRAM prefetch alongside PPU drain
+                // Advance overlapped next-chunk SRAM prefetch alongside PPU drain (RD_PIPE=1)
                 if (add_pf_phase == 3'd1) begin
                     if (!ch_step_mode) begin
                         nx_tl_w   = add_tile_elem_cnt + {25'd0, add_vec_nch};
@@ -4164,6 +5547,8 @@ module npu_compute #(
                     end
                     add_pf_phase <= 3'd2;
                 end else if (add_pf_phase == 3'd2) begin
+                    add_pf_phase <= 3'd3;
+                end else if (add_pf_phase == 3'd3) begin
                     add_vec_a <= act_rd_data;
                     if (ch_step_mode) begin
                         if (is_mul_bcast)
@@ -4171,9 +5556,9 @@ module npu_compute #(
                         add_pf_phase <= 3'd0;
                         add_pf_ready <= 1'b1;
                     end else begin
-                        add_pf_phase <= 3'd3;
+                        add_pf_phase <= 3'd4;
                     end
-                end else if (add_pf_phase == 3'd3) begin
+                end else if (add_pf_phase == 3'd4) begin
                     add_vec_b    <= act_rd_data;
                     add_pf_phase <= 3'd0;
                     add_pf_ready <= 1'b1;
@@ -4187,7 +5572,7 @@ module npu_compute #(
                         2'd2: obuf[ 767:512] <= ppu_out_w;
                         2'd3: obuf[1023:768] <= ppu_out_w;
                     endcase
-                    if ({1'b0, vec_cap_sub} + 4'd1 >= av_nbeats) begin
+                    if (vec_cap_sub[1:0] >= av_nbeats_m1_r) begin
                         vec_cap_sub <= 3'd0;
                         state <= S_ADD_VEC_WB;
                     end else begin
@@ -4219,7 +5604,7 @@ module npu_compute #(
                 act_wr_wide <= cfg_int16 ? w16 : w8;
                 act_wr_mask <= (wb_nbytes >= 8'd64)
                              ? 64'hFFFF_FFFF_FFFF_FFFF
-                             : ((64'h1 << wb_nbytes) - 64'h1);
+                             : mask64_lt(wb_nbytes[6:0]);
                 if (add_pf_ready) begin
                     // Zero-bubble steady-state loop: next chunk is already in add_vec_a/b!
                     add_pf_ready      <= 1'b0;
@@ -4227,15 +5612,14 @@ module npu_compute #(
                     add_tile_elem_cnt <= add_tile_elem_cnt + {25'd0, add_vec_nch};
                     if (ch_step_mode) begin
                         vmax_wb = cfg_int16 ? 7'd32 : 7'd64;
-                        if (concat_ch_cnt + {9'd0, add_vec_nch} >= cfg_in_c) begin
+                        if (concat_nx_ch_r >= cfg_in_c) begin
                             concat_ch_cnt      <= 16'd0;
                             concat_pixel_cnt   <= concat_pixel_cnt + 16'd1;
                             concat_pix_off_acc <= concat_pix_off_acc + {16'd0, concat_total_c};
                             add_vec_nch        <= (cfg_in_c > {9'd0, vmax_wb}) ? vmax_wb : cfg_in_c[6:0];
                         end else begin
-                            nx_ch_wb      = concat_ch_cnt + {9'd0, add_vec_nch};
-                            rem_ch_wb     = cfg_in_c - nx_ch_wb;
-                            concat_ch_cnt <= nx_ch_wb;
+                            rem_ch_wb     = cfg_in_c - concat_nx_ch_r;
+                            concat_ch_cnt <= concat_nx_ch_r;
                             add_vec_nch   <= (rem_ch_wb > {9'd0, vmax_wb}) ? vmax_wb : rem_ch_wb[6:0];
                         end
                     end
@@ -4248,8 +5632,8 @@ module npu_compute #(
             end
 
             S_ADD_READ_A: begin
-                // Read element from Branch A (act_base region)
-                if (add_rd_phase == 0) begin
+                // Read element from Branch A (act_base region, RD_PIPE=1)
+                if (add_rd_phase == 3'd0) begin
                     begin : add_a_addr_calc
                         reg [31:0] byte_off;
                         byte_off = cfg_int16 ? (add_tile_elem_cnt << 1) : add_tile_elem_cnt;
@@ -4257,9 +5641,11 @@ module npu_compute #(
                         act_rd_addr <= act_base + byte_off[ACT_ADDR_W+1:2];
                         act_byte_sel <= byte_off[1:0];
                     end
-                    add_rd_phase <= 1;
-                end else if (add_rd_phase == 1) begin
-                    add_rd_phase <= 2;
+                    add_rd_phase <= 3'd1;
+                end else if (add_rd_phase == 3'd1) begin
+                    add_rd_phase <= 3'd2;
+                end else if (add_rd_phase == 3'd2) begin
+                    add_rd_phase <= 3'd3;
                 end else begin
                     // Extract element
                     if (cfg_int16) begin
@@ -4275,14 +5661,14 @@ module npu_compute #(
                             2'd3: add_val_a <= {{(ACC_W-8){act_rd_data[31]}}, act_rd_data[31:24]};
                         endcase
                     end
-                    add_rd_phase <= 0;
+                    add_rd_phase <= 3'd0;
                     state <= is_concat ? S_ADD_COMPUTE : S_ADD_READ_B;
                 end
             end
 
             S_ADD_READ_B: begin
                 // Read element from Branch B (out_base region, or WGT SRAM when mul_bcast_c)
-                if (add_rd_phase == 0) begin
+                if (add_rd_phase == 3'd0) begin
                     begin : add_b_addr_calc
                         reg [31:0] byte_off;
                         if (is_mul_bcast) begin
@@ -4297,9 +5683,11 @@ module npu_compute #(
                         end
                         act_byte_sel <= byte_off[1:0];
                     end
-                    add_rd_phase <= 1;
-                end else if (add_rd_phase == 1) begin
-                    add_rd_phase <= 2;
+                    add_rd_phase <= 3'd1;
+                end else if (add_rd_phase == 3'd1) begin
+                    add_rd_phase <= 3'd2;
+                end else if (add_rd_phase == 3'd2) begin
+                    add_rd_phase <= 3'd3;
                 end else begin
                     begin : add_b_ext_blk
                         reg [31:0] b_word;
@@ -4318,38 +5706,47 @@ module npu_compute #(
                             endcase
                         end
                     end
-                    add_rd_phase <= 0;
+                    add_rd_phase <= 3'd0;
                     state <= S_ADD_COMPUTE;
                 end
             end
 
             S_ADD_COMPUTE: begin
-                // Dual rescale or scalar Mul via shared 17x17 lane 0
-                begin : add_compute_blk
-                    reg signed [31:0]      pa32, pb32;
-                    reg signed [ACC_W-1:0] prod_a, prod_b;
-                    reg signed [ACC_W-1:0] rescaled_a, rescaled_b;
-                    pa32   = sh_mul17_p0[0][31:0];
-                    prod_a = {{(ACC_W-32){pa32[31]}}, pa32};
-                    if (add_S_A > 0)
-                        rescaled_a = (prod_a + (1 <<< (add_S_A - 1))) >>> add_S_A;
+                // 4-stage pipelined dual rescale or scalar Mul via shared 17x17 lane 0
+                if (add_cmp_phase == 2'd0) begin
+                    add_op_a_r[0] <= is_mul ? mul_sc_da17 : {add_val_a[15], add_val_a[15:0]};
+                    add_op_b_r[0] <= is_mul ? mul_sc_db17 : {2'b00, add_M_A};
+                    add_op_c_r[0] <= {add_val_b[15], add_val_b[15:0]};
+                    add_op_d_r[0] <= {2'b00, add_M_B};
+                    add_cmp_phase <= 2'd1;
+                end else if (add_cmp_phase == 2'd1) begin
+                    // Wait 1 cycle for DSP48E1 product to latch into sh_mul17_p0_r/p1_r[0]
+                    add_cmp_phase <= 2'd2;
+                end else if (add_cmp_phase == 2'd2) begin : add_compute_s2
+                    reg signed [31:0] pa32, pb32;
+                    reg signed [32:0] pa33, pb33, ra33, rb33;
+                    pa32 = sh_mul17_p0_r[0][31:0];
+                    pb32 = sh_mul17_p1_r[0][31:0];
+                    pa33 = {pa32[31], pa32};
+                    pb33 = {pb32[31], pb32};
+                    if (add_S_A > 6'd0)
+                        ra33 = (pa33 + add_rnd_a_r) >>> add_S_A;
                     else
-                        rescaled_a = prod_a;
-                    if (is_mul) begin
-                        ppu_acc_in <= {{(ACC_W-34){sh_mul17_p0[0][33]}}, sh_mul17_p0[0]};
-                    end else if (is_concat) begin
-                        ppu_acc_in <= rescaled_a;
-                    end else begin
-                        pb32   = sh_mul17_p1[0][31:0];
-                        prod_b = {{(ACC_W-32){pb32[31]}}, pb32};
-                        if (add_S_B > 0)
-                            rescaled_b = (prod_b + (1 <<< (add_S_B - 1))) >>> add_S_B;
-                        else
-                            rescaled_b = prod_b;
-                        ppu_acc_in <= rescaled_a + rescaled_b;
-                    end
+                        ra33 = pa33;
+                    if (add_S_B > 6'd0)
+                        rb33 = (pb33 + add_rnd_b_r) >>> add_S_B;
+                    else
+                        rb33 = pb33;
+                    av_ra34_r[0]  <= is_mul ? sh_mul17_p0_r[0] : {ra33[32], ra33};
+                    av_rb34_r[0]  <= (is_mul || is_concat) ? 34'sd0 : {rb33[32], rb33};
+                    add_cmp_phase <= 2'd3;
+                end else begin : add_compute_s3
+                    reg signed [33:0] sum_ab34;
+                    sum_ab34      = av_ra34_r[0] + av_rb34_r[0];
+                    ppu_acc_in    <= {{(ACC_W-34){sum_ab34[33]}}, sum_ab34};
+                    add_cmp_phase <= 2'd0;
+                    state         <= S_ADD_PPU;
                 end
-                state <= S_ADD_PPU;
             end
 
             S_ADD_PPU: begin
@@ -4383,7 +5780,7 @@ module npu_compute #(
             end
 
             S_ADD_WB: begin
-                // Read-modify-write (partial word lives in OFM)
+                // Read-modify-write (partial word lives in OFM, RD_PIPE=1)
                 act_rd_ofm <= 1'b1;
                 case (add_wb_phase)
                 2'd0: begin
@@ -4395,6 +5792,9 @@ module npu_compute #(
                     add_wb_phase <= 2'd2;
                 end
                 2'd2: begin
+                    add_wb_phase <= 2'd3;
+                end
+                2'd3: begin
                     begin : add_wb_merge
                         reg [31:0] merged;
                         merged = act_rd_data;
@@ -4442,12 +5842,12 @@ module npu_compute #(
                 if ((cfg_tile_h == 17'd0 && !single_tile_active)
                     || elems_per_tile == 0) begin
                     // Non-tiled
-                    if (add_elem_cnt + step >= add_total_elems) begin
+                    if (add_nx_el_r >= add_total_elems) begin
                         state <= S_DONE;
                     end else begin
-                        add_elem_cnt      <= add_elem_cnt + step;
-                        add_tile_elem_cnt <= add_tile_elem_cnt + step;
-                        nx_ch_n           = concat_ch_cnt + step[15:0];
+                        add_elem_cnt      <= add_nx_el_r;
+                        add_tile_elem_cnt <= add_nx_tl_r;
+                        nx_ch_n           = concat_nx_ch_r;
                         if (ch_step_mode) begin
                             if (nx_ch_n >= cfg_in_c) begin
                                 concat_ch_cnt      <= 16'd0;
@@ -4467,7 +5867,7 @@ module npu_compute #(
                             add_vec_nch    <= (rem_ch_n > {9'd0, vmax_n}) ? vmax_n : rem_ch_n[6:0];
                             state          <= S_ADD_VEC_READ_A;
                         end else if (!ch_step_mode
-                            && (add_elem_cnt + step + {25'd0, vmax_n} <= add_total_elems)) begin
+                            && (add_nx_el_r + {25'd0, vmax_n} <= add_total_elems)) begin
                             add_vec_active <= 1'b1;
                             add_vec_nch    <= vmax_n;
                             state          <= S_ADD_VEC_READ_A;
@@ -4477,7 +5877,7 @@ module npu_compute #(
                             state          <= S_ADD_READ_A;
                         end
                     end
-                end else if (add_tile_elem_cnt + step >= elems_per_tile) begin
+                end else if (add_nx_tl_r >= elems_per_tile) begin
                     // Current tile done — use tile-local counter for boundary check
                     if (single_tile_active) begin
                         state <= S_DONE;
@@ -4508,9 +5908,9 @@ module npu_compute #(
                     end
                 end else begin
                     // Same tile, next element / chunk
-                    add_elem_cnt      <= add_elem_cnt + step;
-                    add_tile_elem_cnt <= add_tile_elem_cnt + step;
-                    nx_ch_n           = concat_ch_cnt + step[15:0];
+                    add_elem_cnt      <= add_nx_el_r;
+                    add_tile_elem_cnt <= add_nx_tl_r;
+                    nx_ch_n           = concat_nx_ch_r;
                     if (ch_step_mode) begin
                         if (nx_ch_n >= cfg_in_c) begin
                             concat_ch_cnt      <= 16'd0;
@@ -4530,7 +5930,7 @@ module npu_compute #(
                         add_vec_nch    <= (rem_ch_n > {9'd0, vmax_n}) ? vmax_n : rem_ch_n[6:0];
                         state          <= S_ADD_VEC_READ_A;
                     end else if (!ch_step_mode
-                        && (add_tile_elem_cnt + step + {25'd0, vmax_n} <= elems_per_tile)) begin
+                        && (add_nx_tl_r + {25'd0, vmax_n} <= elems_per_tile)) begin
                         add_vec_active <= 1'b1;
                         add_vec_nch    <= vmax_n;
                         state          <= S_ADD_VEC_READ_A;
@@ -4585,6 +5985,8 @@ module npu_compute #(
                     if (cache_cap + 9'd1 >= rv_tgt_w) begin
                         rsz_oh        <= 16'd0;
                         rsz_ow        <= 16'd0;
+                        rsz_pf_ow     <= 16'd0;
+                        rsz_pf_wrap_r <= (out_tile_w <= 16'd1);
                         rsz_cur_q40_h <= rsz_tile_q40_h;
                         rsz_cur_q40_w <= rsz_tile_q40_w;
                         rsz_rd_phase  <= 2'd0;
@@ -4597,17 +5999,35 @@ module npu_compute #(
 
             S_RSZ_VEC_READ: begin : rsz_vec_read_blk
                 reg [31:0] elem_off, byte_off;
-                if (rsz_rd_phase == 2'd0) begin
-                    elem_off     = shared_ifm_base_w + {16'd0, rsz_ch};
-                    byte_off     = cfg_int16 ? (elem_off << 1) : elem_off;
+                if (rsz_rd_phase == 3'd0) begin
+                    ifm_a0_r     <= rsz_r_w;
+                    ifm_a0_c     <= rsz_c_w;
+                    rsz_rd_phase <= 3'd1;
+                end else if (rsz_rd_phase == 3'd1) begin
+                    // Pre-advance rsz_cur_q40_h/w to pixel 1 so S_RSZ_VEC_PPU reads
+                    // registered rsz_cur_q40_h/w directly (eliminates 28-level Q40 add->sub).
+                    if (rsz_pf_wrap_r) begin
+                        rsz_pf_ow     <= 16'd0;
+                        rsz_pf_wrap_r <= (out_tile_w <= 16'd1);
+                        rsz_cur_q40_w <= rsz_tile_q40_w;
+                        rsz_cur_q40_h <= rsz_cur_q40_h + {8'd0, cfg_rsz_scale_h};
+                    end else begin
+                        rsz_pf_ow     <= rsz_pf_ow + 16'd1;
+                        rsz_pf_wrap_r <= (rsz_pf_ow + 16'd2 >= out_tile_w);
+                        rsz_cur_q40_w <= rsz_cur_q40_w + {8'd0, cfg_rsz_scale_w};
+                    end
+                    rsz_rd_phase <= 3'd2;
+                end else if (rsz_rd_phase == 3'd2) begin
                     act_rd_en    <= 1'b1;
-                    act_rd_addr  <= act_base + byte_off[ACT_ADDR_W+1:2];
-                    rsz_rd_phase <= 2'd1;
-                end else if (rsz_rd_phase == 2'd1) begin
-                    rsz_rd_phase <= 2'd2;
+                    act_rd_addr  <= ifm_a1_waddr_w;
+                    rsz_rd_phase <= 3'd3;
+                end else if (rsz_rd_phase == 3'd3) begin
+                    rsz_rd_phase <= 3'd4;
+                end else if (rsz_rd_phase == 3'd4) begin
+                    rsz_rd_phase <= 3'd5;
                 end else begin
                     add_vec_a    <= act_rd_data;
-                    rsz_rd_phase <= 2'd0;
+                    rsz_rd_phase <= 3'd0;
                     vec_ppu_sub  <= 3'd0;
                     vec_cap_sub  <= 3'd0;
                     rsz_pf_phase <= 3'd0;
@@ -4655,10 +6075,8 @@ module npu_compute #(
                     vec_ppu_sub <= 3'd0;
                     has_nx_r = !(rsz_ow + 16'd1 >= out_tile_w && rsz_oh + 16'd1 >= out_tile_h);
                     if (has_nx_r) begin
-                        elem_nx      = shared_ifm_base_w + {16'd0, rsz_ch};
-                        byte_nx      = cfg_int16 ? (elem_nx << 1) : elem_nx;
-                        act_rd_en    <= 1'b1;
-                        act_rd_addr  <= act_base + byte_nx[ACT_ADDR_W+1:2];
+                        ifm_a0_r     <= rsz_r_w;
+                        ifm_a0_c     <= rsz_c_w;
                         rsz_pf_phase <= 3'd1;
                         rsz_pf_ready <= 1'b0;
                     end else begin
@@ -4672,13 +6090,33 @@ module npu_compute #(
             end
 
             S_RSZ_VEC_WAIT: begin : rsz_vec_wait_blk
-                reg [9:0] rv_nb10;
-                reg [3:0] rv_nbeats;
+                reg [9:0]  rv_nb10;
+                reg [3:0]  rv_nbeats;
+                reg [31:0] elem_nx, byte_nx;
                 rv_nb10   = ({3'd0, rsz_vec_nch} + 10'd15) >> 4;
                 rv_nbeats = (rv_nb10 == 10'd0) ? 4'd1 : rv_nb10[3:0];
                 if (rsz_pf_phase == 3'd1) begin
+                    // Pre-advance rsz_cur_q40_h/w to pixel N+2 while pixel N+1 is in flight
+                    if (rsz_pf_wrap_r) begin
+                        rsz_pf_ow     <= 16'd0;
+                        rsz_pf_wrap_r <= (out_tile_w <= 16'd1);
+                        rsz_cur_q40_w <= rsz_tile_q40_w;
+                        rsz_cur_q40_h <= rsz_cur_q40_h + {8'd0, cfg_rsz_scale_h};
+                    end else begin
+                        rsz_pf_ow     <= rsz_pf_ow + 16'd1;
+                        rsz_pf_wrap_r <= (rsz_pf_ow + 16'd2 >= out_tile_w);
+                        rsz_cur_q40_w <= rsz_cur_q40_w + {8'd0, cfg_rsz_scale_w};
+                    end
                     rsz_pf_phase <= 3'd2;
                 end else if (rsz_pf_phase == 3'd2) begin
+                    act_rd_en    <= 1'b1;
+                    act_rd_addr  <= ifm_a1_waddr_w;
+                    rsz_pf_phase <= 3'd3;
+                end else if (rsz_pf_phase == 3'd3) begin
+                    rsz_pf_phase <= 3'd4;
+                end else if (rsz_pf_phase == 3'd4) begin
+                    rsz_pf_phase <= 3'd5;
+                end else if (rsz_pf_phase == 3'd5) begin
                     add_vec_a    <= act_rd_data;
                     rsz_pf_phase <= 3'd0;
                     rsz_pf_ready <= 1'b1;
@@ -4719,11 +6157,9 @@ module npu_compute #(
                 act_wr_wide <= cfg_int16 ? w16 : w8;
                 act_wr_mask <= (wb_nbytes >= 8'd64)
                              ? 64'hFFFF_FFFF_FFFF_FFFF
-                             : ((64'h1 << wb_nbytes) - 64'h1);
+                             : mask64_lt(wb_nbytes[6:0]);
                 if (rsz_pf_ready) begin
                     rsz_pf_ready  <= 1'b0;
-                    rsz_cur_q40_w <= rsz_nx_q40_w_w;
-                    rsz_cur_q40_h <= rsz_nx_q40_h_w;
                     if (rsz_ow + 16'd1 >= out_tile_w) begin
                         rsz_ow <= 16'd0;
                         rsz_oh <= rsz_oh + 16'd1;
@@ -4771,6 +6207,7 @@ module npu_compute #(
                                                    param_buf[1][31:16]});
                         rsz_oh <= 0;
                         rsz_ow <= 0;
+                        rsz_wrap_r <= (out_tile_w <= 16'd1);
                         rsz_cur_q40_h <= rsz_tile_q40_h;
                         rsz_cur_q40_w <= rsz_tile_q40_w;
                         rsz_rd_phase <= 0;
@@ -4804,12 +6241,12 @@ module npu_compute #(
                         rsz_iw0 <= src_w_q8[23:8];
                         rsz_frac_h <= src_h_q8[7:0];
                         rsz_frac_w <= src_w_q8[7:0];
-                        if (src_h_q8[31:8] + 1 >= cfg_in_h)
-                            rsz_ih1 <= cfg_in_h - 1;
+                        if ((src_h_q8[31:24] != 8'd0) || (src_h_q8[23:8] >= rsz_in_h_m1_r))
+                            rsz_ih1 <= rsz_in_h_m1_r;
                         else
                             rsz_ih1 <= src_h_q8[23:8] + 16'd1;
-                        if (src_w_q8[31:8] + 1 >= cfg_in_w)
-                            rsz_iw1 <= cfg_in_w - 1;
+                        if ((src_w_q8[31:24] != 8'd0) || (src_w_q8[23:8] >= rsz_in_w_m1_r))
+                            rsz_iw1 <= rsz_in_w_m1_r;
                         else
                             rsz_iw1 <= src_w_q8[23:8] + 16'd1;
                     end
@@ -4820,22 +6257,29 @@ module npu_compute #(
 
             S_RESIZE_READ0: begin
                 case (rsz_rd_phase)
-                2'd0: begin
+                3'd0: begin
+                    ifm_a0_r     <= rsz_r_w;
+                    ifm_a0_c     <= rsz_c_w;
+                    rsz_rd_phase <= 3'd1;
+                end
+                3'd1: begin
+                    rsz_rd_phase <= 3'd2;
+                end
+                3'd2: begin
                     begin : rsz_read0_addr
-                        reg [31:0] elem_off;
-                        reg [31:0] byte_off;
-                        elem_off     = shared_ifm_base_w + {16'd0, rsz_ch};
-                        byte_off     = cfg_int16 ? (elem_off << 1) : elem_off;
-                        act_rd_en   <= 1'b1;
-                        act_rd_addr <= act_base + byte_off[ACT_ADDR_W+1:2];
-                        act_byte_sel <= byte_off[1:0];
+                        act_rd_en    <= 1'b1;
+                        act_rd_addr  <= ifm_a1_waddr_w;
+                        act_byte_sel <= ifm_a1_bsel_w;
                     end
-                    rsz_rd_phase <= 2'd1;
+                    rsz_rd_phase <= 3'd3;
                 end
-                2'd1: begin
-                    rsz_rd_phase <= 2'd2;
+                3'd3: begin
+                    rsz_rd_phase <= 3'd4;
                 end
-                2'd2: begin
+                3'd4: begin
+                    rsz_rd_phase <= 3'd5;
+                end
+                3'd5: begin
                     begin : rsz_read0_cap
                         reg signed [ACC_W-1:0] val;
                         if (cfg_int16) begin
@@ -4865,22 +6309,29 @@ module npu_compute #(
 
             S_RESIZE_READ1: begin
                 case (rsz_rd_phase)
-                2'd0: begin
+                3'd0: begin
+                    ifm_a0_r     <= rsz_r_w;
+                    ifm_a0_c     <= rsz_c_w;
+                    rsz_rd_phase <= 3'd1;
+                end
+                3'd1: begin
+                    rsz_rd_phase <= 3'd2;
+                end
+                3'd2: begin
                     begin : rsz_read1_addr
-                        reg [31:0] elem_off;
-                        reg [31:0] byte_off;
-                        elem_off     = shared_ifm_base_w + {16'd0, rsz_ch};
-                        byte_off     = cfg_int16 ? (elem_off << 1) : elem_off;
-                        act_rd_en   <= 1'b1;
-                        act_rd_addr <= act_base + byte_off[ACT_ADDR_W+1:2];
-                        act_byte_sel <= byte_off[1:0];
+                        act_rd_en    <= 1'b1;
+                        act_rd_addr  <= ifm_a1_waddr_w;
+                        act_byte_sel <= ifm_a1_bsel_w;
                     end
-                    rsz_rd_phase <= 2'd1;
+                    rsz_rd_phase <= 3'd3;
                 end
-                2'd1: begin
-                    rsz_rd_phase <= 2'd2;
+                3'd3: begin
+                    rsz_rd_phase <= 3'd4;
                 end
-                2'd2: begin
+                3'd4: begin
+                    rsz_rd_phase <= 3'd5;
+                end
+                3'd5: begin
                     begin : rsz_read1_cap
                         reg signed [ACC_W-1:0] val;
                         if (cfg_int16) begin
@@ -4907,22 +6358,29 @@ module npu_compute #(
 
             S_RESIZE_READ2: begin
                 case (rsz_rd_phase)
-                2'd0: begin
+                3'd0: begin
+                    ifm_a0_r     <= rsz_r_w;
+                    ifm_a0_c     <= rsz_c_w;
+                    rsz_rd_phase <= 3'd1;
+                end
+                3'd1: begin
+                    rsz_rd_phase <= 3'd2;
+                end
+                3'd2: begin
                     begin : rsz_read2_addr
-                        reg [31:0] elem_off;
-                        reg [31:0] byte_off;
-                        elem_off     = shared_ifm_base_w + {16'd0, rsz_ch};
-                        byte_off     = cfg_int16 ? (elem_off << 1) : elem_off;
-                        act_rd_en   <= 1'b1;
-                        act_rd_addr <= act_base + byte_off[ACT_ADDR_W+1:2];
-                        act_byte_sel <= byte_off[1:0];
+                        act_rd_en    <= 1'b1;
+                        act_rd_addr  <= ifm_a1_waddr_w;
+                        act_byte_sel <= ifm_a1_bsel_w;
                     end
-                    rsz_rd_phase <= 2'd1;
+                    rsz_rd_phase <= 3'd3;
                 end
-                2'd1: begin
-                    rsz_rd_phase <= 2'd2;
+                3'd3: begin
+                    rsz_rd_phase <= 3'd4;
                 end
-                2'd2: begin
+                3'd4: begin
+                    rsz_rd_phase <= 3'd5;
+                end
+                3'd5: begin
                     begin : rsz_read2_cap
                         reg signed [ACC_W-1:0] val;
                         if (cfg_int16) begin
@@ -4949,22 +6407,29 @@ module npu_compute #(
 
             S_RESIZE_READ3: begin
                 case (rsz_rd_phase)
-                2'd0: begin
+                3'd0: begin
+                    ifm_a0_r     <= rsz_r_w;
+                    ifm_a0_c     <= rsz_c_w;
+                    rsz_rd_phase <= 3'd1;
+                end
+                3'd1: begin
+                    rsz_rd_phase <= 3'd2;
+                end
+                3'd2: begin
                     begin : rsz_read3_addr
-                        reg [31:0] elem_off;
-                        reg [31:0] byte_off;
-                        elem_off     = shared_ifm_base_w + {16'd0, rsz_ch};
-                        byte_off     = cfg_int16 ? (elem_off << 1) : elem_off;
-                        act_rd_en   <= 1'b1;
-                        act_rd_addr <= act_base + byte_off[ACT_ADDR_W+1:2];
-                        act_byte_sel <= byte_off[1:0];
+                        act_rd_en    <= 1'b1;
+                        act_rd_addr  <= ifm_a1_waddr_w;
+                        act_byte_sel <= ifm_a1_bsel_w;
                     end
-                    rsz_rd_phase <= 2'd1;
+                    rsz_rd_phase <= 3'd3;
                 end
-                2'd1: begin
-                    rsz_rd_phase <= 2'd2;
+                3'd3: begin
+                    rsz_rd_phase <= 3'd4;
                 end
-                2'd2: begin
+                3'd4: begin
+                    rsz_rd_phase <= 3'd5;
+                end
+                3'd5: begin
                     begin : rsz_read3_cap
                         reg signed [ACC_W-1:0] val;
                         if (cfg_int16) begin
@@ -4990,14 +6455,52 @@ module npu_compute #(
             end
 
             S_RESIZE_INTERP1: begin
-                rsz_top_r <= rsz_ip_top_w;
-                rsz_bot_r <= rsz_ip_bot_w;
-                state     <= S_RESIZE_INTERP2;
+                case (rsz_rd_phase)
+                3'd0: begin
+                    add_op_a_r[0] <= {rsz_v00[15], rsz_v00[15:0]};
+                    add_op_b_r[0] <= {8'd0, rsz_omw_w};
+                    add_op_c_r[0] <= {rsz_v01[15], rsz_v01[15:0]};
+                    add_op_d_r[0] <= {9'd0, rsz_frac_w};
+                    add_op_a_r[1] <= {rsz_v10[15], rsz_v10[15:0]};
+                    add_op_b_r[1] <= {8'd0, rsz_omw_w};
+                    add_op_c_r[1] <= {rsz_v11[15], rsz_v11[15:0]};
+                    add_op_d_r[1] <= {9'd0, rsz_frac_w};
+                    rsz_rd_phase  <= 3'd1;
+                end
+                3'd1: begin
+                    rsz_rd_phase <= 3'd2;
+                end
+                default: begin
+                    rsz_top_r    <= rsz_ip_top_w;
+                    rsz_bot_r    <= rsz_ip_bot_w;
+                    rsz_rd_phase <= 3'd0;
+                    state        <= S_RESIZE_INTERP2;
+                end
+                endcase
             end
 
             S_RESIZE_INTERP2: begin
-                ppu_acc_in <= {{(ACC_W-37){rsz_ip_rnd_w[36]}}, rsz_ip_rnd_w};
-                state      <= S_RESIZE_PPU;
+                case (rsz_rd_phase)
+                3'd0: begin
+                    add_op_a_r[0] <= {{6{rsz_top_r[25]}}, rsz_top_r[25:15]};
+                    add_op_b_r[0] <= {8'd0, rsz_omh_w};
+                    add_op_c_r[0] <= {2'b00, rsz_top_r[14:0]};
+                    add_op_d_r[0] <= {8'd0, rsz_omh_w};
+                    add_op_a_r[1] <= {{6{rsz_bot_r[25]}}, rsz_bot_r[25:15]};
+                    add_op_b_r[1] <= {9'd0, rsz_frac_h};
+                    add_op_c_r[1] <= {2'b00, rsz_bot_r[14:0]};
+                    add_op_d_r[1] <= {9'd0, rsz_frac_h};
+                    rsz_rd_phase  <= 3'd1;
+                end
+                3'd1: begin
+                    rsz_rd_phase <= 3'd2;
+                end
+                default: begin
+                    ppu_acc_in   <= {{(ACC_W-37){rsz_ip_rnd_w[36]}}, rsz_ip_rnd_w};
+                    rsz_rd_phase <= 3'd0;
+                    state        <= S_RESIZE_PPU;
+                end
+                endcase
             end
 
             S_RESIZE_PPU: begin
@@ -5035,6 +6538,9 @@ module npu_compute #(
                     rsz_wb_phase <= 2'd2;
                 end
                 2'd2: begin
+                    rsz_wb_phase <= 2'd3;
+                end
+                2'd3: begin
                     begin : rsz_wb_merge
                         reg [31:0] merged;
                         merged = act_rd_data;
@@ -5063,20 +6569,21 @@ module npu_compute #(
 
             S_RESIZE_PIX_NEXT: begin
                 rsz_rd_phase <= 0;
-                if (rsz_ow + 1 >= out_tile_w) begin
-                    rsz_ow <= 0;
+                if (rsz_wrap_r) begin
+                    rsz_ow     <= 0;
+                    rsz_wrap_r <= (out_tile_w <= 16'd1);
                     if (rsz_oh + 1 >= out_tile_h) begin
                         state <= S_RESIZE_CH_NEXT;
                     end else begin
                         rsz_oh        <= rsz_oh + 1;
-                        rsz_cur_q40_w <= rsz_nx_q40_w_w;
-                        rsz_cur_q40_h <= rsz_nx_q40_h_w;
+                        rsz_cur_q40_w <= rsz_tile_q40_w;
+                        rsz_cur_q40_h <= rsz_cur_q40_h + {8'd0, cfg_rsz_scale_h};
                         state         <= S_RESIZE_COORD;
                     end
                 end else begin
                     rsz_ow        <= rsz_ow + 1;
-                    rsz_cur_q40_w <= rsz_nx_q40_w_w;
-                    rsz_cur_q40_h <= rsz_nx_q40_h_w;
+                    rsz_wrap_r    <= (rsz_ow + 16'd2 >= out_tile_w);
+                    rsz_cur_q40_w <= rsz_cur_q40_w + {8'd0, cfg_rsz_scale_w};
                     state         <= S_RESIZE_COORD;
                 end
             end
@@ -5093,17 +6600,35 @@ module npu_compute #(
 
             endcase
 
+            // Row Gather G1b & Vector Pool A1 SRAM issue placed after endcase
+            // (mutually exclusive with case(state) act_rd_addr writers; cuts 6 LUTs!)
+            if (ga_a1_vld) begin : ga_g1b_issue
+                act_rd_en  <= 1'b1;
+                act_rd_ofm <= 1'b0;
+                if (ga_a1_cont) begin
+                    act_rd_addr <= ga_addr[ACT_ADDR_W-1:0];
+                    ga_addr     <= ga_addr + 32'd16;
+                end else begin
+                    act_rd_addr <= ifm_a1_waddr_w;
+                    ga_addr     <= {{(32-ACT_ADDR_W){1'b0}}, ifm_a1_waddr_w} + 32'd16;
+                end
+            end
+            if (pv_a1_vld) begin : pv_a1_issue
+                act_rd_en   <= 1'b1;
+                act_rd_addr <= ifm_a1_waddr_w;
+            end
+
             // Vector Pool snapshot -> shared 16-lane PPU launch + 4-entry WB queue push
             if (pv_q_push_w) begin
-                pv_q_oh[pv_q_wptr] <= pv_snap_oh_w;
-                pv_q_ow[pv_q_wptr] <= pv_snap_ow_w;
-                pv_q_bn[pv_q_wptr] <= pv_snap_bn_w;
-                pv_q_nb[pv_q_wptr] <= pv_snap_nb_w;
-                pv_q_wptr          <= pv_q_wptr + 2'd1;
-                ppu_nlane          <= pv_snap_tot_w;
-                bg_push_tgt        <= pv_snap_nb_w;
-                bg_push_sub        <= 2'd0;
-                bg_push_on         <= 1'b1;
+                pv_q_oh[pv_q_wptr]  <= pv_snap_oh_w;
+                pv_q_ow[pv_q_wptr]  <= pv_snap_ow_w;
+                pv_q_bch[pv_q_wptr] <= (pv_snap_mch_w >= 16'd64) ? 7'd64 : pv_snap_mch_w[6:0];
+                pv_q_nb[pv_q_wptr]  <= pv_snap_nb_w;
+                pv_q_wptr           <= pv_q_wptr + 2'd1;
+                ppu_nlane           <= pv_snap_tot_w;
+                bg_push_tgt         <= pv_snap_nb_w;
+                bg_push_sub         <= 2'd0;
+                bg_push_on          <= 1'b1;
             end
 
             if (state == S_POOL_VEC_PARAM) begin
@@ -5125,17 +6650,13 @@ module npu_compute #(
             // Vector Pool PPU output capture + single-cycle 512-bit OFM writeback
             if (!use_row && (pv_q_cnt != 3'd0) && ppu_vout_w[0]) begin : pv_cap_blk
                 integer pl;
-                reg [2:0]    q_bn;
                 reg [3:0]    q_nb;
-                reg [15:0]   q_bch;
+                reg [6:0]    q_bch;
                 reg [1023:0] cobuf;
                 reg [511:0]  w16, w8;
                 reg [31:0]   elem_off, byte_off;
-                q_bn  = pv_q_bn[pv_q_rptr];
+                q_bch = pv_q_bch[pv_q_rptr];
                 q_nb  = pv_q_nb[pv_q_rptr];
-                q_bch = (q_bn[0] ? cfg_out_c : 16'd0)
-                      + (q_bn[1] ? (cfg_out_c << 1) : 16'd0)
-                      + (q_bn[2] ? (cfg_out_c << 2) : 16'd0);
                 if ({1'b0, vec_cap_sub} + 4'd1 < q_nb) begin
                     if (vec_cap_sub == 3'd0)
                         obuf <= {768'd0, ppu_out_w};
@@ -5157,14 +6678,14 @@ module npu_compute #(
                     w16 = cobuf[511:0];
                     for (pl = 0; pl < 64; pl = pl + 1)
                         w8[8*pl +: 8] = cobuf[DATA_W*pl +: 8];
-                    elem_off = shared_ofm_base_w + {16'd0, pool_vec_ch_base};
+                    elem_off = pv_q_base[pv_q_rptr] + {16'd0, pool_vec_ch_base};
                     byte_off = cfg_int16 ? (elem_off << 1) : elem_off;
                     act_wr_en   <= 1'b1;
                     act_wr_addr <= out_base + byte_off[ACT_ADDR_W+1:2];
                     act_wr_wide <= cfg_int16 ? w16 : w8;
                     act_wr_data <= cfg_int16 ? w16[31:0] : w8[31:0];
-                    if (pool_vec_multi && q_bch < 16'd64)
-                        act_wr_mask <= (64'h1 << q_bch[5:0]) - 64'h1;
+                    if (pool_vec_multi && !q_bch[6])
+                        act_wr_mask <= mask64_lt(q_bch);
                     else
                         act_wr_mask <= 64'hFFFF_FFFF_FFFF_FFFF;
                     vec_cap_sub <= 3'd0;
@@ -5184,6 +6705,7 @@ module npu_compute #(
                 reg [1023:0]            cobuf;
                 reg [8:0]               cnbytes;
                 reg [31:0]              celem, cbbase;
+                reg [1:0]               cgrp_lo2, celem_lo2, cbbase_lo2;
                 for (cl = 0; cl < PPU_N; cl = cl + 1) begin
                     gl_c = {row_cap_sub[1:0], cl[3:0]};
                     cl_v = halo_output_pad
@@ -5226,14 +6748,22 @@ module npu_compute #(
                     cnbytes     = cfg_int16 ? {ppu_nlane[7:0], 1'b0} : ppu_nlane;
                     celem       = shared_ofm_base_w + ({16'd0, oc_group} << row_group_sh);
                     cbbase      = cfg_int16 ? (celem << 1) : celem;
+                    cgrp_lo2    = (row_group_sh == 3'd0) ? oc_group[1:0]
+                                : (row_group_sh == 3'd1) ? {oc_group[0], 1'b0} : 2'b00;
+                    celem_lo2   = sh_ofm_base_lo2 + cgrp_lo2;
+                    cbbase_lo2  = cfg_int16 ? {celem_lo2[0], 1'b0} : celem_lo2;
                     if (ppu_npix > 5'd1 || cfg_out_c > {9'd0, row_group_ch}) begin
                         obuf <= cobuf;
                         ob_n <= cnbytes[7:0];
                         scatter_p <= 5'd0;
                         scatter_bi <= 8'd0;
+                        scatter_srcb_r <= 7'd0;
+                        scatter_pix_b_r <= cbbase;
+                        scatter_baddr_r <= cbbase;
+                        scatter_rem_r   <= obuf_snbytes_w;
                         row_scatter <= 1'b1;
                         row_drain <= 1'b1;
-                    end else if (cbbase[1:0] == 2'b00 && cnbytes[1:0] == 2'b00
+                    end else if (cbbase_lo2 == 2'b00 && cnbytes[1:0] == 2'b00
                             && cnbytes != 0 && cnbytes <= 9'd64) begin
                         act_wr_en   <= 1'b1;
                         act_wr_addr <= out_base + cbbase[ACT_ADDR_W+1:2];
@@ -5242,13 +6772,13 @@ module npu_compute #(
                         if (cnbytes >= 9'd64)
                             act_wr_mask <= 64'hFFFF_FFFF_FFFF_FFFF;
                         else
-                            act_wr_mask <= (64'h1 << cnbytes) - 64'h1;
+                            act_wr_mask <= mask64_lt(cnbytes[6:0]);
                         pk      <= 32'd0;
                         pk_pos  <= 2'd0;
                         pk_addr <= out_base + cbbase[ACT_ADDR_W+1:2]
                                  + {{(ACT_ADDR_W-7){1'b0}}, cnbytes[8:2]};
                         row_ppu <= 1'b0;
-                    end else if (cbbase[1:0] == 2'b00 && cnbytes[1:0] == 2'b00
+                    end else if (cbbase_lo2 == 2'b00 && cnbytes[1:0] == 2'b00
                             && cnbytes > 9'd64) begin
                         // 2-beat 512-bit wide write for INT16 >32-ch single group (e.g. 64-ch = 128B):
                         // Beat 0 writes first 64B now; Beat 1 writes remaining <=64B via row_scatter!
@@ -5261,82 +6791,99 @@ module npu_compute #(
                         ob_n        <= cnbytes[7:0];
                         scatter_p   <= 5'd0;
                         scatter_bi  <= 8'd64;
+                        scatter_srcb_r <= 7'd64;
+                        scatter_pix_b_r <= cbbase;
+                        scatter_baddr_r <= cbbase + 32'd64;
+                        scatter_rem_r   <= obuf_snbytes_w - 9'd64;
                         row_scatter <= 1'b1;
                         row_drain   <= 1'b1;
                     end else begin
-                        obuf <= cobuf;
-                        ob_n <= cnbytes[7:0];
-                        ob_i <= 8'd0;
+                        obuf      <= cobuf;
+                        ob_n      <= cnbytes[7:0];
+                        ob_rem    <= cnbytes[7:0];
+                        ob_i      <= 8'd0;
                         row_drain <= 1'b1;
                     end
                 end
             end else if (row_drain && row_scatter) begin : row_scatter_pack
                 integer     sbk;
-                reg [31:0]  selem, sbbase, sbaddr;
-                reg [8:0]   snbytes, sleft, schunk, smaskn;
-                reg [7:0]   sboff;
-                reg         spad_last;
-                reg [63:0]  scmask64;
+                reg [31:0]  sbaddr, spix_step;
+                reg [8:0]   sleft, schunk;
+                reg [1:0]   sboff;
+                reg [6:0]   end_b, end_pad;
+                reg         s_over64, spad_last;
+                reg [63:0]  scmask64, hi_mask, lo_mask;
                 reg [511:0] ssh_m512, sal512;
-                selem     = shared_ofm_base_w + ({16'd0, oc_group} << row_group_sh);
-                sbbase    = cfg_int16 ? (selem << 1) : selem;
-                snbytes   = obuf_snbytes_w;
-                sbaddr    = sbbase + {24'd0, scatter_bi};
-                sboff     = {6'd0, sbaddr[1:0]};
-                sleft     = snbytes - {1'b0, scatter_bi};
-                schunk    = ((sleft + {1'b0, sboff}) > 9'd64) ? (9'd64 - {1'b0, sboff}) : sleft;
+                sbaddr    = scatter_baddr_r;
+                sboff     = scatter_baddr_r[1:0];
+                sleft     = scatter_rem_r;
+                s_over64  = ((sleft + {7'd0, sboff}) > 9'd64);
+                schunk    = s_over64 ? (9'd64 - {7'd0, sboff}) : sleft;
                 spad_last = ppu_last && (oc_group + 1 >= oc_groups_total)
                          && (scatter_p + 1 >= ppu_npix)
-                         && ({1'b0, scatter_bi} + schunk >= snbytes);
-                smaskn    = spad_last
-                          ? (schunk + ((9'd4 - (({1'b0, sboff} + schunk) & 9'd3)) & 9'd3))
-                          : schunk;
+                         && !s_over64;
+                end_b     = sleft[6:0] + {5'd0, sboff};
+                end_pad   = spad_last ? ((end_b + 7'd3) & 7'h7C) : end_b;
+                lo_mask   = (sboff == 2'd0) ? 64'hFFFF_FFFF_FFFF_FFFF
+                          : (sboff == 2'd1) ? 64'hFFFF_FFFF_FFFF_FFFE
+                          : (sboff == 2'd2) ? 64'hFFFF_FFFF_FFFF_FFFC
+                                            : 64'hFFFF_FFFF_FFFF_FFF8;
+                hi_mask   = (s_over64 || end_pad[6]) ? 64'hFFFF_FFFF_FFFF_FFFF
+                                                     : mask64_lt({1'b0, end_pad[5:0]});
                 scmask64  = (schunk >= 9'd64) ? 64'hFFFF_FFFF_FFFF_FFFF
-                                              : ((64'h1 << schunk[5:0]) - 64'h1);
+                                              : mask64_lt({1'b0, schunk[5:0]});
                 for (sbk = 0; sbk < 64; sbk = sbk + 1)
                     ssh_m512[8*sbk +: 8] = scmask64[sbk] ? obuf_sh512_w[8*sbk +: 8] : 8'd0;
-                sal512    = (sboff[1:0] == 2'd0) ? ssh_m512
-                          : (sboff[1:0] == 2'd1) ? {ssh_m512[503:0], 8'd0}
-                          : (sboff[1:0] == 2'd2) ? {ssh_m512[495:0], 16'd0}
-                                                 : {ssh_m512[487:0], 24'd0};
+                sal512    = (sboff == 2'd0) ? ssh_m512
+                          : (sboff == 2'd1) ? {ssh_m512[503:0], 8'd0}
+                          : (sboff == 2'd2) ? {ssh_m512[495:0], 16'd0}
+                                            : {ssh_m512[487:0], 24'd0};
+                spix_step = cfg_int16 ? {15'd0, cfg_out_c, 1'b0} : {16'd0, cfg_out_c};
                 act_wr_en   <= 1'b1;
                 act_wr_addr <= out_base + sbaddr[ACT_ADDR_W+1:2];
                 act_wr_wide <= sal512;
                 act_wr_data <= sal512[31:0];
-                act_wr_mask <= (smaskn >= 9'd64)
-                             ? 64'hFFFF_FFFF_FFFF_FFFF
-                             : (((64'h1 << smaskn) - 64'h1) << sboff);
-                if ({1'b0, scatter_bi} + schunk >= snbytes) begin
+                act_wr_mask <= hi_mask & lo_mask;
+                if (!s_over64) begin
                     scatter_bi <= 8'd0;
                     if (scatter_p + 1 >= ppu_npix) begin
                         scatter_p <= 5'd0;
+                        scatter_srcb_r <= 7'd0;
                         row_scatter <= 1'b0;
                         row_drain <= 1'b0;
                         row_ppu <= 1'b0;
-                    end else
-                        scatter_p <= scatter_p + 1'b1;
-                end else
-                    scatter_bi <= scatter_bi + schunk[7:0];
+                    end else begin
+                        scatter_p       <= scatter_p + 1'b1;
+                        scatter_srcb_r  <= scatter_srcb_r + schunk[6:0];
+                        scatter_pix_b_r <= scatter_pix_b_r + spix_step;
+                        scatter_baddr_r <= scatter_pix_b_r + spix_step;
+                        scatter_rem_r   <= obuf_snbytes_w;
+                    end
+                end else begin
+                    scatter_bi      <= scatter_bi + schunk[7:0];
+                    scatter_srcb_r  <= scatter_srcb_r + schunk[6:0];
+                    scatter_baddr_r <= scatter_baddr_r + {23'd0, schunk};
+                    scatter_rem_r   <= scatter_rem_r - schunk;
+                end
             end else if (row_drain) begin : row_pack
-                reg [7:0]  prem, pnii;
                 reg [2:0]  proom, ptake;
-                reg        pwrote;
+                reg        pwrote, pdone;
                 reg [31:0] psrc32, pkeep, psmask, pmword, pnword;
                 reg [1:0]  pnpos;
-                prem   = (ob_i < ob_n) ? (ob_n - ob_i) : 8'd0;
                 proom  = 3'd4 - {1'b0, pk_pos};
-                pwrote = (ob_i < ob_n) && (prem >= {5'd0, proom});
-                ptake  = (ob_i >= ob_n) ? 3'd0 : (pwrote ? proom : prem[2:0]);
+                pwrote = (|ob_rem[7:3]) || (ob_rem[2:0] >= proom);
+                pdone  = !(|ob_rem[7:3]) && (ob_rem[2:0] <= proom);
+                ptake  = pwrote ? proom : ob_rem[2:0];
                 psrc32 = obuf_sh512_w[31:0];
                 pkeep  = (32'h1 << {pk_pos, 3'b000}) - 32'h1;
                 psmask = pwrote ? 32'hFFFF_FFFF : ((32'h1 << {ptake[1:0], 3'b000}) - 32'h1);
                 pmword = (pk & pkeep) | ((psrc32 & psmask) << {pk_pos, 3'b000});
                 pnword = pwrote ? 32'd0 : pmword;
                 pnpos  = pwrote ? 2'd0  : (pk_pos + ptake[1:0]);
-                pnii   = ob_i + {5'd0, ptake};
                 pk     <= pnword;
                 pk_pos <= pnpos;
-                ob_i   <= pnii;
+                ob_i   <= ob_i + {5'd0, ptake};
+                ob_rem <= ob_rem - {5'd0, ptake};
                 if (pwrote) begin
                     act_wr_en   <= 1'b1;
                     act_wr_addr <= pk_addr;
@@ -5345,7 +6892,7 @@ module npu_compute #(
                     act_wr_mask <= 64'hF;
                     pk_addr     <= pk_addr + 1'b1;
                 end
-                if (pnii >= ob_n && (!pwrote || pnpos == 2'd0)) begin
+                if (pdone) begin
                     row_drain <= 1'b0;
                     row_ppu   <= 1'b0;
                     if (!pwrote && ppu_last && pnpos != 2'd0) begin

@@ -200,41 +200,14 @@ module npu_top #(
     wire [31:0] reg_super_in_row_w,  reg_super_in_col_w;
 
     // --- Elastic Unified IFM / OFM / Weight SRAM Pool Split ---
-    // reg_dma_ctrl[11:8]  selects Partition 0 (IFM) bank count (0 = default 2 -> 32KB).
-    // reg_dma_ctrl[15:12] selects Partition 2 (WGT) bank count (0 = default 5 -> 80KB,
-    //   1..8 -> 16..128KB on a 10-bank pool). Partition 1 (OFM) owns the remaining banks.
+    // Pre-decoded and registered inside npu_csr in parallel with r_eff_desc
+    // so u_ctrl / u_act_pool / u_compute never pay a 6-LUT decode chain.
     // Latched at layer/super-block start and held across untiled FUSE_MID/END
     // role swaps so resident activations keep their physical bank boundaries.
-    wire        is_dw_stream_cfg = (reg_layer_mode[3:0] == 4'd1)
-                                && (reg_tile_cfg[15:0] == 16'd0)
-                                && ({8'd0, reg_kernel_size[7:0]} == reg_in_dim_hw[31:16])
-                                && ({8'd0, reg_kernel_size[15:8]} == reg_in_dim_hw[15:0])
-                                && (reg_out_dim_hw == 32'h0001_0001)
-                                && ((reg_dma_in_size >> 2) > IFM_DEPTH);
-    wire        is_pool_stream_cfg = (reg_layer_mode[3:0] == 4'd3)
-                                  && reg_pool_cfg[20]
-                                  && (reg_tile_cfg[15:0] == 16'd0)
-                                  && ((reg_dma_in_size >> 2) > IFM_DEPTH);
-    wire        is_slice_stream_cfg = is_dw_stream_cfg || is_pool_stream_cfg;
-    wire [3:0]  raw_ifm_banks = reg_dma_ctrl[11:8];
-    wire [3:0]  raw_wgt_banks = reg_dma_ctrl[15:12];
-    wire [3:0]  req_wgt_banks = (is_slice_stream_cfg
-                                 || (raw_wgt_banks == 4'd0)
-                                 || ({1'b0, raw_wgt_banks} + 5'd2 > NUM_POOL_BANKS[4:0]))
-                              ? DEFAULT_WGT_BANKS[3:0]
-                              : raw_wgt_banks;
-    wire [3:0]  req_act_banks = NUM_POOL_BANKS[3:0] - req_wgt_banks;
-    wire [3:0]  def_p0_clipped = (DEFAULT_P0_BANKS[3:0] < req_act_banks)
-                               ? DEFAULT_P0_BANKS[3:0]
-                               : {1'b0, req_act_banks[3:1]};
-    wire [3:0]  req_p0_banks  = (is_slice_stream_cfg
-                                 || (raw_ifm_banks == 4'd0)
-                                 || (raw_ifm_banks >= req_act_banks))
-                              ? def_p0_clipped
-                              : raw_ifm_banks;
-    wire        start_keeps_sram = !ctrl_super_req
-                                && (reg_dma_ctrl[2] || reg_dma_ctrl[3])
-                                && (reg_tile_cfg[15:0] == 16'd0);
+    wire [3:0]  req_p0_banks;
+    wire [3:0]  req_wgt_banks;
+    wire        req_keeps_sram;
+    wire        start_keeps_sram = !ctrl_super_req && req_keeps_sram;
     reg  [3:0]  latched_p0_banks;
     reg  [3:0]  latched_wgt_banks;
     always @(posedge clk or negedge rst_n) begin
@@ -249,16 +222,14 @@ module npu_top #(
             latched_wgt_banks <= req_wgt_banks;
         end
     end
-    wire [3:0]  eff_p0_banks  = (!hw_busy && !start_keeps_sram)
-                              ? req_p0_banks
-                              : latched_p0_banks;
-    wire [3:0]  eff_wgt_banks = (!hw_busy && !start_keeps_sram)
-                              ? req_wgt_banks
-                              : latched_wgt_banks;
-    wire [3:0]  eff_p1_banks  = NUM_POOL_BANKS[3:0] - eff_p0_banks - eff_wgt_banks;
-    wire [15:0] p0_half_words = ({12'd0, eff_p0_banks} * ACT_BANK_DEPTH[15:0]) >> 1;
-    wire [15:0] p1_half_words = ({12'd0, eff_p1_banks} * ACT_BANK_DEPTH[15:0]) >> 1;
-    wire [31:0] eff_wgt_depth = {28'd0, eff_wgt_banks} * ACT_BANK_DEPTH;
+    // Registered partition geometry for u_ctrl / u_act_pool / u_compute:
+    // latched on ctrl_start (cycle 0 in S_IDLE) and consumed starting cycle 1
+    // (S_START_PREP onwards), keeping r_super_ctrl / hw_busy / req_*_banks off
+    // all critical paths in u_ctrl, u_act_pool, and u_compute.
+    wire [3:0]  latched_p1_banks      = NUM_POOL_BANKS[3:0] - latched_p0_banks - latched_wgt_banks;
+    wire [15:0] latched_p0_half_words = ({12'd0, latched_p0_banks} * ACT_BANK_DEPTH[15:0]) >> 1;
+    wire [15:0] latched_p1_half_words = ({12'd0, latched_p1_banks} * ACT_BANK_DEPTH[15:0]) >> 1;
+    wire [31:0] latched_wgt_depth     = {28'd0, latched_wgt_banks} * ACT_BANK_DEPTH;
     wire [15:0] sram_act_base_16 = reg_sram_base[15:0];
     wire [15:0] sram_out_base_16 = reg_sram_base[31:16];
     wire [31:0] act_addr_mask_32 = (32'd1 << ACT_ADDR_W) - 32'd1;
@@ -529,7 +500,10 @@ module npu_top #(
         .SPAD_KB_P    (SPAD_KB),
         .PARAM_DEPTH_P(PARAM_DEPTH),
         .DMA_BUS_W_P  (DMA_DATA_W),
-        .DMA_PROTO_P  (`DMA_BUS_PROTO)
+        .DMA_PROTO_P  (`DMA_BUS_PROTO),
+        .IFM_DEPTH_P  (IFM_DEPTH),
+        .OFM_DEPTH_P  (OFM_DEPTH),
+        .WGT_DEPTH_P  (WGT_DEPTH)
     ) u_csr (
         .clk            (clk),
         .rst_n          (rst_n),
@@ -690,7 +664,10 @@ module npu_top #(
         .cmdq_start             (cmdq_start),
         .cmdq_step_en           (cmdq_step_en),
         .cmdq_state_rst         (cmdq_state_rst),
-        .reg_cmdq_addr          (reg_cmdq_addr)
+        .reg_cmdq_addr          (reg_cmdq_addr),
+        .reg_req_p0_banks       (req_p0_banks),
+        .reg_req_wgt_banks      (req_wgt_banks),
+        .reg_req_keeps_sram     (req_keeps_sram)
     );
 
     // ════════════════════════════════════════════════════════════════════
@@ -828,9 +805,9 @@ module npu_top #(
         .db_prefetch_done   (db_prefetch_done),
         .ctrl_store_phase   (ctrl_store_phase),
         .tile_done          (tile_done),
-        .cfg_act_bank_offset(p0_half_words),
-        .cfg_ofm_bank_offset(p1_half_words),
-        .cfg_wgt_depth      (eff_wgt_depth),
+        .cfg_act_bank_offset(latched_p0_half_words),
+        .cfg_ofm_bank_offset(latched_p1_half_words),
+        .cfg_wgt_depth      (latched_wgt_depth),
         // Auto-restart
         .ctrl_auto_next         (ctrl_auto_next),
         .cfg_layer_count        (reg_layer_count),
@@ -970,7 +947,8 @@ module npu_top #(
     npu_dma #(
         .ADDR_W      (32),
         .DATA_W      (DMA_DATA_W),
-        .SRAM_ADDR_W (16)
+        .SRAM_ADDR_W (16),
+        .SRAM_RD_LAT (2)
     ) u_dma_wr (
         .clk            (clk),
         .rst_n          (engine_rst_n),
@@ -1214,12 +1192,13 @@ module npu_top #(
         .BANK_DEPTH (ACT_BANK_DEPTH),
         .NUM_BANKS  (NUM_POOL_BANKS),
         .ADDR_W     (ACT_ADDR_W),
-        .PORT_A_W   (DMA_DATA_W)
+        .PORT_A_W   (DMA_DATA_W),
+        .RD_PIPE    (1)
     ) u_act_pool (
         .clk            (clk),
         .rst_n          (rst_n),
-        .p0_banks       (eff_p0_banks),
-        .wgt_banks      (eff_wgt_banks),
+        .p0_banks       (latched_p0_banks),
+        .wgt_banks      (latched_wgt_banks),
         // Partition 0 (logical phys0)
         .p0_a_en        (act_a_en),
         .p0_a_we        (act_a_we),
@@ -1434,11 +1413,11 @@ module npu_top #(
     // DB_EN places the current tile in one half of the partition compute is
     // reading. After a fusion swap that partition is phys1 rather than phys0.
     wire [ACT_ADDR_W-1:0] ifm_db_half = act_role_swap
-        ? p1_half_words[ACT_ADDR_W-1:0]
-        : p0_half_words[ACT_ADDR_W-1:0];
+        ? latched_p1_half_words[ACT_ADDR_W-1:0]
+        : latched_p0_half_words[ACT_ADDR_W-1:0];
     wire [ACT_ADDR_W-1:0] ofm_db_half = act_role_swap
-        ? p0_half_words[ACT_ADDR_W-1:0]
-        : p1_half_words[ACT_ADDR_W-1:0];
+        ? latched_p0_half_words[ACT_ADDR_W-1:0]
+        : latched_p1_half_words[ACT_ADDR_W-1:0];
     wire [ACT_ADDR_W-1:0] effective_act_base = sram_act_base_16[ACT_ADDR_W-1:0]
         + (db_en_is_active && ping_pong_flag ? ifm_db_half : {ACT_ADDR_W{1'b0}});
     // Store DMA adds this same OFM half. The IFM half is a different size.
@@ -1483,7 +1462,7 @@ module npu_top #(
         .cfg_out_base   (sram_out_base_16[ACT_ADDR_W-1:0]),
         .cfg_ofm_base   (effective_ofm_base),
         .cfg_wgt_base   (compute_wgt_base[WGT_ADDR_W-1:0]),
-        .cfg_wgt_depth  (eff_wgt_depth),
+        .cfg_wgt_depth  (latched_wgt_depth),
         .cfg_pool_cfg   (reg_pool_cfg),
         .cfg_resize_cfg ((reg_layer_mode[3:0] == 4'd6) ? reg_deconv_cfg : reg_resize_cfg),
         .cfg_concat_cfg (reg_concat_cfg),

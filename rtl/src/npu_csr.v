@@ -27,7 +27,10 @@ module npu_csr #(
     parameter HAS_LUT       = 0,
     parameter HAS_IPU       = 0,
     parameter DMA_BUS_W_P   = `DMA_BUS_WIDTH,
-    parameter DMA_PROTO_P   = `DMA_BUS_PROTO
+    parameter DMA_PROTO_P   = `DMA_BUS_PROTO,
+    parameter IFM_DEPTH_P   = `IFM_DEPTH,
+    parameter OFM_DEPTH_P   = `OFM_DEPTH,
+    parameter WGT_DEPTH_P   = `WGT_DEPTH_W
 )(
     input  wire                 clk,
     input  wire                 rst_n,
@@ -201,16 +204,29 @@ module npu_csr #(
     output wire                cmdq_start,
     output wire                cmdq_step_en,
     output wire                cmdq_state_rst,
-    output wire [DATA_W-1:0]   reg_cmdq_addr
+    output wire [DATA_W-1:0]   reg_cmdq_addr,
+
+    // ─── Pre-decoded Elastic SRAM Pool Split (registered with r_eff_desc) ───
+    output wire [3:0]          reg_req_p0_banks,
+    output wire [3:0]          reg_req_wgt_banks,
+    output wire                reg_req_keeps_sram
 );
 
-    // ─── Internal address decoding ───
+    // ─── Internal address decoding & 1-stage registered Wishbone write buffer ───
+    // Decouples external Wishbone crossbar timing from the wide CSR/super_desc
+    // write fanout while keeping Wishbone B4 handshaking exact.
+    reg                wb_wr_pend;
+    reg [ADDR_W-1:0]   wb_wr_addr_r;
+    reg [DATA_W-1:0]   wb_wr_data_r;
+
     wire valid_access = wb_cyc_i & wb_stb_i;
     wire [ADDR_W-1:0] addr = wb_adr_i;
-    wire wb_req_ready = valid_access && !wb_ack_o && !(cmdq_csr_we && wb_we_i);
-    wire wr_fire      = cmdq_csr_we || (wb_req_ready && wb_we_i);
-    wire [ADDR_W-1:0] wr_addr = cmdq_csr_we ? cmdq_csr_addr  : addr;
-    wire [DATA_W-1:0] wr_data = cmdq_csr_we ? cmdq_csr_wdata : wb_dat_i;
+    wire wb_rd_ready  = valid_access && !wb_we_i && !wb_ack_o && !wb_wr_pend;
+    wire wb_wr_cap    = valid_access &&  wb_we_i && !wb_ack_o && !wb_wr_pend;
+    wire wb_wr_commit = wb_wr_pend && !cmdq_csr_we;
+    wire wr_fire      = cmdq_csr_we || wb_wr_commit;
+    wire [ADDR_W-1:0] wr_addr = cmdq_csr_we ? cmdq_csr_addr  : wb_wr_addr_r;
+    wire [DATA_W-1:0] wr_data = cmdq_csr_we ? cmdq_csr_wdata : wb_wr_data_r;
 
     // ─── Group 0: Control & Status Registers ───
     reg [DATA_W-1:0] r_ctrl;           // 0x000 — self-clearing bits
@@ -411,9 +427,17 @@ module npu_csr #(
     assign ctrl_super_slot_valid = r_super_ctrl[3] ? 1'b1 : (ctrl_super_slot < 2'd3);
     assign reg_layer_count = r_layer_count[7:0];
 
-    // ─── Register outputs ───
+    // ─── Register outputs (registered super-slot/normal mux for timing closure) ───
+    // All 44 descriptor outputs + super-derived geometry outputs are registered
+    // so hw_super_slot_en / hw_super_slot / r_super_desc* never feed u_ctrl or
+    // u_compute combinationally. Normal CSR writes always precede START by >=1
+    // cycle (WB turnaround or sequential CMDQ writes), and npu_ctrl already has
+    // 1-cycle wait states (S_SUPER_SLOT_WAIT / S_SUPER_TILE_SLOT0 /
+    // S_SUPER_STAGE_WAIT) after every super-slot switch.
     wire super_mux = ctrl_super_req && ctrl_super_slot_valid;
     wire [DATA_W-1:0] super_desc_active [0:43];
+    wire [DATA_W-1:0] norm_desc         [0:43];
+    wire [DATA_W-1:0] comb_desc         [0:43];
     genvar sg_i;
     generate
         for (sg_i = 0; sg_i < 44; sg_i = sg_i + 1) begin : g_super_slot_mux
@@ -422,98 +446,248 @@ module npu_csr #(
                 (ctrl_super_slot == 2'd1) ? r_super_desc1[sg_i] :
                 (ctrl_super_slot == 2'd2) ? r_super_desc2[sg_i] :
                                             r_super_desc3[sg_i];
+            assign comb_desc[sg_i] = super_mux ? super_desc_active[sg_i] : norm_desc[sg_i];
         end
     endgenerate
-    assign reg_layer_mode       = super_mux ? super_desc_active[0]  : r_layer_mode;
-    assign reg_in_dim_hw        = super_mux ? super_desc_active[1]  : r_in_dim_hw;
-    assign reg_in_dim_c         = super_mux ? super_desc_active[2]  : r_in_dim_c;
-    assign reg_out_dim_hw       = super_mux ? super_desc_active[3]  : r_out_dim_hw;
-    assign reg_out_dim_c        = super_mux ? super_desc_active[4]  : r_out_dim_c;
-    assign reg_kernel_size      = super_mux ? super_desc_active[5]  : r_kernel_size;
-    assign reg_stride           = super_mux ? super_desc_active[6]  : r_stride;
-    assign reg_padding          = super_mux ? super_desc_active[7]  : r_padding;
-    assign reg_pool_cfg         = super_mux ? super_desc_active[8]  : r_pool_cfg;
-    assign reg_resize_cfg       = super_mux ? super_desc_active[9]  : r_resize_cfg;
-    assign reg_deconv_cfg       = super_mux ? super_desc_active[10] : r_deconv_cfg;
-    assign reg_concat_cfg       = super_mux ? super_desc_active[11] : r_concat_cfg;
-    assign reg_tile_cfg         = super_mux ? super_desc_active[12] : r_tile_cfg;
-    assign reg_tile_count       = super_mux ? super_desc_active[13] : r_tile_count;
-    assign reg_sram_base        = super_mux ? super_desc_active[14] : r_sram_base;
-    assign reg_dma_in_addr      = super_mux ? super_desc_active[15] : r_dma_in_addr;
-    assign reg_dma_out_addr     = super_mux ? super_desc_active[16] : r_dma_out_addr;
-    assign reg_dma_wgt_addr     = super_mux ? super_desc_active[17] : r_dma_wgt_addr;
-    assign reg_dma_param_addr   = super_mux ? super_desc_active[18] : r_dma_param_addr;
-    assign reg_dma_in_stride    = super_mux ? super_desc_active[19] : r_dma_in_stride;
-    assign reg_dma_out_stride   = super_mux ? super_desc_active[20] : r_dma_out_stride;
-    assign reg_dma_ctrl         = super_mux ? super_desc_active[21] : r_dma_ctrl;
-    assign reg_dma_add_b_addr   = super_mux ? super_desc_active[22] : r_dma_add_b_addr;
-    assign reg_dma_add_param_addr = super_mux ? super_desc_active[23] : r_dma_add_param;
-    assign reg_dma_in_size      = super_mux ? super_desc_active[24] : r_dma_in_size;
-    assign reg_dma_wgt_size     = super_mux ? super_desc_active[25] : r_dma_wgt_size;
-    assign reg_dma_out_size     = super_mux ? super_desc_active[26] : r_dma_out_size;
-    assign reg_dma_tile_in_size = super_mux ? super_desc_active[27] : r_dma_tile_in_size;
-    assign reg_dma_tile_out_size = super_mux ? super_desc_active[28] : r_dma_tile_out_size;
-    assign reg_dma_store_mode   = super_mux ? super_desc_active[29] : r_dma_store_mode;
-    assign reg_dma_row_cfg      = super_mux ? super_desc_active[30] : r_dma_row_cfg;
-    assign reg_dma_wgt_per_oc   = super_mux ? super_desc_active[31] : r_dma_wgt_per_oc;
-    assign reg_wgt_layout       = super_mux ? super_desc_active[32] : r_wgt_layout;
-    assign reg_tile_in_hw       = super_mux ? super_desc_active[33] : r_tile_in_hw;
-    assign reg_next_param_addr  = super_mux ? super_desc_active[34] : r_next_param_addr;
-    assign reg_next_param_cfg   = super_mux ? super_desc_active[35] : r_next_param_cfg;
-    assign reg_param_bank_ctrl  = super_mux ? super_desc_active[36] : r_param_bank_ctrl;
-    assign reg_post_ctrl        = super_mux ? super_desc_active[37] : r_post_ctrl;
-    assign reg_post_param_addr  = reg_dma_param_addr; // dual-mapped
-    assign reg_post_param_count = super_mux ? super_desc_active[38] : r_post_param_count;
-    assign reg_post_clamp       = super_mux ? super_desc_active[39] : r_post_clamp;
-    assign reg_post_act_cfg     = super_mux ? super_desc_active[40] : r_post_act_cfg;
-    assign reg_post_add_param_addr = reg_dma_add_param_addr; // dual-mapped
-    assign reg_post_add_input_addr = reg_dma_add_b_addr; // dual-mapped
-    assign reg_post_add_stride  = super_mux ? super_desc_active[41] : r_post_add_stride;
-    assign reg_wgt_sram_base    = super_mux ? super_desc_active[42] : 32'd0;
-    assign reg_param_sram_base  = super_mux ? super_desc_active[43] : 32'd0;
+    assign norm_desc[0]  = r_layer_mode;
+    assign norm_desc[1]  = r_in_dim_hw;
+    assign norm_desc[2]  = r_in_dim_c;
+    assign norm_desc[3]  = r_out_dim_hw;
+    assign norm_desc[4]  = r_out_dim_c;
+    assign norm_desc[5]  = r_kernel_size;
+    assign norm_desc[6]  = r_stride;
+    assign norm_desc[7]  = r_padding;
+    assign norm_desc[8]  = r_pool_cfg;
+    assign norm_desc[9]  = r_resize_cfg;
+    assign norm_desc[10] = r_deconv_cfg;
+    assign norm_desc[11] = r_concat_cfg;
+    assign norm_desc[12] = r_tile_cfg;
+    assign norm_desc[13] = r_tile_count;
+    assign norm_desc[14] = r_sram_base;
+    assign norm_desc[15] = r_dma_in_addr;
+    assign norm_desc[16] = r_dma_out_addr;
+    assign norm_desc[17] = r_dma_wgt_addr;
+    assign norm_desc[18] = r_dma_param_addr;
+    assign norm_desc[19] = r_dma_in_stride;
+    assign norm_desc[20] = r_dma_out_stride;
+    assign norm_desc[21] = r_dma_ctrl;
+    assign norm_desc[22] = r_dma_add_b_addr;
+    assign norm_desc[23] = r_dma_add_param;
+    assign norm_desc[24] = r_dma_in_size;
+    assign norm_desc[25] = r_dma_wgt_size;
+    assign norm_desc[26] = r_dma_out_size;
+    assign norm_desc[27] = r_dma_tile_in_size;
+    assign norm_desc[28] = r_dma_tile_out_size;
+    assign norm_desc[29] = r_dma_store_mode;
+    assign norm_desc[30] = r_dma_row_cfg;
+    assign norm_desc[31] = r_dma_wgt_per_oc;
+    assign norm_desc[32] = r_wgt_layout;
+    assign norm_desc[33] = r_tile_in_hw;
+    assign norm_desc[34] = r_next_param_addr;
+    assign norm_desc[35] = r_next_param_cfg;
+    assign norm_desc[36] = r_param_bank_ctrl;
+    assign norm_desc[37] = r_post_ctrl;
+    assign norm_desc[38] = r_post_param_count;
+    assign norm_desc[39] = r_post_clamp;
+    assign norm_desc[40] = r_post_act_cfg;
+    assign norm_desc[41] = r_post_add_stride;
+    assign norm_desc[42] = 32'd0;
+    assign norm_desc[43] = 32'd0;
 
     // Super-block slot-specific kernel geometry (Conv1x1 / DW3x3 / Conv1x1 / Add)
     // derived purely by shifts/add without expanding the 44-word slot arrays.
-    wire [31:0] super_dw_k_depth = (reg_in_dim_c << 3) + reg_in_dim_c;
-    assign reg_kernel_eff     = super_mux
-                              ? ((ctrl_super_slot == 2'd1) ? {16'd3, 16'd3}
-                               : (ctrl_super_slot == 2'd3) ? 32'd0 : {16'd1, 16'd1})
-                              : r_kernel_eff;
-    assign reg_kernel_vol     = super_mux
-                              ? ((ctrl_super_slot == 2'd1) ? {16'd0, 16'd9}
-                               : (ctrl_super_slot == 2'd3) ? 32'd0 : {16'd0, 16'd1})
-                              : r_kernel_vol;
-    assign reg_k_depth        = super_mux
-                              ? ((ctrl_super_slot == 2'd1) ? super_dw_k_depth
-                               : (ctrl_super_slot == 2'd3) ? 32'd0 : reg_in_dim_c)
-                              : r_k_depth;
-    assign reg_in_hw_elems    = r_in_hw_elems;
-    assign reg_in_total_words = super_mux ? (reg_dma_in_size >> 2) : r_in_total_words;
-    assign reg_tile_tail_hw   = r_tile_tail_hw;
-    wire [31:0] sp_th_w  = {16'd0, reg_tile_cfg[15:0]};
-    wire [31:0] sp_tw_w  = {16'd0, reg_tile_cfg[31:16]};
+    wire [31:0] super_dw_k_depth = (comb_desc[2] << 3) + comb_desc[2];
+    wire [31:0] comb_kernel_eff  = super_mux
+                                 ? ((ctrl_super_slot == 2'd1) ? {16'd3, 16'd3}
+                                  : (ctrl_super_slot == 2'd3) ? 32'd0 : {16'd1, 16'd1})
+                                 : r_kernel_eff;
+    wire [31:0] comb_kernel_vol  = super_mux
+                                 ? ((ctrl_super_slot == 2'd1) ? {16'd0, 16'd9}
+                                  : (ctrl_super_slot == 2'd3) ? 32'd0 : {16'd0, 16'd1})
+                                 : r_kernel_vol;
+    wire [31:0] comb_k_depth     = super_mux
+                                 ? ((ctrl_super_slot == 2'd1) ? super_dw_k_depth
+                                  : (ctrl_super_slot == 2'd3) ? 32'd0 : comb_desc[2])
+                                 : r_k_depth;
+    wire [31:0] comb_in_total_words = super_mux ? (comb_desc[24] >> 2) : r_in_total_words;
+    wire [31:0] sp_th_w  = {16'd0, comb_desc[12][15:0]};
+    wire [31:0] sp_tw_w  = {16'd0, comb_desc[12][31:16]};
     wire [31:0] sp_lth_w = {16'd0, r_tile_tail_hw[15:0]};
     wire [31:0] sp_ltw_w = {16'd0, r_tile_tail_hw[31:16]};
-    assign reg_tile_vol_00    = (super_mux && ctrl_super_slot == 2'd3)
-                              ? {14'd0, r_ctrl_out_xfer_0[15:0], 2'b00}
-                              : (super_mux && ctrl_super_slot == 2'd0)
-                              ? (r_tile_vol_00 + ((sp_th_w + sp_tw_w) << 1) + 32'd4)
-                              : r_tile_vol_00;
-    assign reg_tile_vol_01    = (super_mux && ctrl_super_slot == 2'd3)
-                              ? {14'd0, r_ctrl_out_xfer_0[31:16], 2'b00}
-                              : (super_mux && ctrl_super_slot == 2'd0)
-                              ? (r_tile_vol_01 + ((sp_th_w + sp_ltw_w) << 1) + 32'd4)
-                              : r_tile_vol_01;
-    assign reg_tile_vol_10    = (super_mux && ctrl_super_slot == 2'd3)
-                              ? {14'd0, r_ctrl_out_xfer_1[15:0], 2'b00}
-                              : (super_mux && ctrl_super_slot == 2'd0)
-                              ? (r_tile_vol_10 + ((sp_lth_w + sp_tw_w) << 1) + 32'd4)
-                              : r_tile_vol_10;
-    assign reg_tile_vol_11    = (super_mux && ctrl_super_slot == 2'd3)
-                              ? {14'd0, r_ctrl_out_xfer_1[31:16], 2'b00}
-                              : (super_mux && ctrl_super_slot == 2'd0)
-                              ? (r_tile_vol_11 + ((sp_lth_w + sp_ltw_w) << 1) + 32'd4)
-                              : r_tile_vol_11;
+    wire [31:0] comb_tile_vol_00 = (super_mux && ctrl_super_slot == 2'd3)
+                                 ? {14'd0, r_ctrl_out_xfer_0[15:0], 2'b00}
+                                 : (super_mux && ctrl_super_slot == 2'd0)
+                                 ? (r_tile_vol_00 + ((sp_th_w + sp_tw_w) << 1) + 32'd4)
+                                 : r_tile_vol_00;
+    wire [31:0] comb_tile_vol_01 = (super_mux && ctrl_super_slot == 2'd3)
+                                 ? {14'd0, r_ctrl_out_xfer_0[31:16], 2'b00}
+                                 : (super_mux && ctrl_super_slot == 2'd0)
+                                 ? (r_tile_vol_01 + ((sp_th_w + sp_ltw_w) << 1) + 32'd4)
+                                 : r_tile_vol_01;
+    wire [31:0] comb_tile_vol_10 = (super_mux && ctrl_super_slot == 2'd3)
+                                 ? {14'd0, r_ctrl_out_xfer_1[15:0], 2'b00}
+                                 : (super_mux && ctrl_super_slot == 2'd0)
+                                 ? (r_tile_vol_10 + ((sp_lth_w + sp_tw_w) << 1) + 32'd4)
+                                 : r_tile_vol_10;
+    wire [31:0] comb_tile_vol_11 = (super_mux && ctrl_super_slot == 2'd3)
+                                 ? {14'd0, r_ctrl_out_xfer_1[31:16], 2'b00}
+                                 : (super_mux && ctrl_super_slot == 2'd0)
+                                 ? (r_tile_vol_11 + ((sp_lth_w + sp_ltw_w) << 1) + 32'd4)
+                                 : r_tile_vol_11;
+
+    // Pre-decode elastic SRAM pool partition split in parallel with r_eff_desc
+    // registration so npu_top / npu_ctrl / u_act_pool receive registered bank
+    // counts directly instead of decoding comb_desc through 6 LUT levels.
+    localparam CSR_ACT_BANK_DEPTH = (((IFM_DEPTH_P % 4096) == 0)
+                                  && ((OFM_DEPTH_P % 4096) == 0)
+                                  && ((WGT_DEPTH_P % 4096) == 0))
+                                  ? 4096
+                                  : ((IFM_DEPTH_P < OFM_DEPTH_P) ? IFM_DEPTH_P : OFM_DEPTH_P);
+    localparam CSR_NUM_POOL_BANKS = (IFM_DEPTH_P + OFM_DEPTH_P + WGT_DEPTH_P) / CSR_ACT_BANK_DEPTH;
+    localparam CSR_DEF_P0_BANKS   = IFM_DEPTH_P / CSR_ACT_BANK_DEPTH;
+    localparam CSR_DEF_WGT_BANKS  = WGT_DEPTH_P / CSR_ACT_BANK_DEPTH;
+
+    wire        comb_dw_stream_cfg = (comb_desc[0][3:0] == 4'd1)
+                                  && (comb_desc[12][15:0] == 16'd0)
+                                  && ({8'd0, comb_desc[5][7:0]} == comb_desc[1][31:16])
+                                  && ({8'd0, comb_desc[5][15:8]} == comb_desc[1][15:0])
+                                  && (comb_desc[3] == 32'h0001_0001)
+                                  && ((comb_desc[24] >> 2) > IFM_DEPTH_P);
+    wire        comb_pool_stream_cfg = (comb_desc[0][3:0] == 4'd3)
+                                    && comb_desc[8][20]
+                                    && (comb_desc[12][15:0] == 16'd0)
+                                    && ((comb_desc[24] >> 2) > IFM_DEPTH_P);
+    wire        comb_slice_stream_cfg = comb_dw_stream_cfg || comb_pool_stream_cfg;
+    wire [3:0]  comb_raw_ifm_banks = comb_desc[21][11:8];
+    wire [3:0]  comb_raw_wgt_banks = comb_desc[21][15:12];
+    wire [3:0]  comb_req_wgt_banks = (comb_slice_stream_cfg
+                                      || (comb_raw_wgt_banks == 4'd0)
+                                      || ({1'b0, comb_raw_wgt_banks} + 5'd2 > CSR_NUM_POOL_BANKS[4:0]))
+                                   ? CSR_DEF_WGT_BANKS[3:0]
+                                   : comb_raw_wgt_banks;
+    wire [3:0]  comb_req_act_banks = CSR_NUM_POOL_BANKS[3:0] - comb_req_wgt_banks;
+    wire [3:0]  comb_def_p0_clip   = (CSR_DEF_P0_BANKS[3:0] < comb_req_act_banks)
+                                   ? CSR_DEF_P0_BANKS[3:0]
+                                   : {1'b0, comb_req_act_banks[3:1]};
+    wire [3:0]  comb_req_p0_banks  = (comb_slice_stream_cfg
+                                      || (comb_raw_ifm_banks == 4'd0)
+                                      || (comb_raw_ifm_banks >= comb_req_act_banks))
+                                   ? comb_def_p0_clip
+                                   : comb_raw_ifm_banks;
+    wire        comb_req_keeps_sram = (comb_desc[21][2] || comb_desc[21][3])
+                                   && (comb_desc[12][15:0] == 16'd0);
+
+    reg [DATA_W-1:0] r_eff_desc [0:43];
+    (* max_fanout = 64 *) reg r_eff_int16;
+    reg [3:0]        r_req_p0_banks;
+    reg [3:0]        r_req_wgt_banks;
+    reg              r_req_keeps_sram;
+    reg [DATA_W-1:0] r_eff_kernel_eff;
+    reg [DATA_W-1:0] r_eff_kernel_vol;
+    reg [DATA_W-1:0] r_eff_k_depth;
+    reg [DATA_W-1:0] r_eff_in_total_words;
+    reg [DATA_W-1:0] r_eff_tile_vol_00;
+    reg [DATA_W-1:0] r_eff_tile_vol_01;
+    reg [DATA_W-1:0] r_eff_tile_vol_10;
+    reg [DATA_W-1:0] r_eff_tile_vol_11;
+
+    integer eff_k;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            for (eff_k = 0; eff_k < 44; eff_k = eff_k + 1)
+                r_eff_desc[eff_k] <= 32'd0;
+            r_eff_int16          <= 1'b0;
+            r_req_p0_banks       <= CSR_DEF_P0_BANKS[3:0];
+            r_req_wgt_banks      <= CSR_DEF_WGT_BANKS[3:0];
+            r_req_keeps_sram     <= 1'b0;
+            r_eff_kernel_eff     <= 32'd0;
+            r_eff_kernel_vol     <= 32'd0;
+            r_eff_k_depth        <= 32'd0;
+            r_eff_in_total_words <= 32'd0;
+            r_eff_tile_vol_00    <= 32'd0;
+            r_eff_tile_vol_01    <= 32'd0;
+            r_eff_tile_vol_10    <= 32'd0;
+            r_eff_tile_vol_11    <= 32'd0;
+        end else begin
+            for (eff_k = 0; eff_k < 44; eff_k = eff_k + 1)
+                r_eff_desc[eff_k] <= comb_desc[eff_k];
+            r_eff_int16          <= comb_desc[37][7];
+            r_req_p0_banks       <= comb_req_p0_banks;
+            r_req_wgt_banks      <= comb_req_wgt_banks;
+            r_req_keeps_sram     <= comb_req_keeps_sram;
+            r_eff_kernel_eff     <= comb_kernel_eff;
+            r_eff_kernel_vol     <= comb_kernel_vol;
+            r_eff_k_depth        <= comb_k_depth;
+            r_eff_in_total_words <= comb_in_total_words;
+            r_eff_tile_vol_00    <= comb_tile_vol_00;
+            r_eff_tile_vol_01    <= comb_tile_vol_01;
+            r_eff_tile_vol_10    <= comb_tile_vol_10;
+            r_eff_tile_vol_11    <= comb_tile_vol_11;
+        end
+    end
+
+    assign reg_req_p0_banks     = r_req_p0_banks;
+    assign reg_req_wgt_banks    = r_req_wgt_banks;
+    assign reg_req_keeps_sram   = r_req_keeps_sram;
+
+    assign reg_layer_mode       = r_eff_desc[0];
+    assign reg_in_dim_hw        = r_eff_desc[1];
+    assign reg_in_dim_c         = r_eff_desc[2];
+    assign reg_out_dim_hw       = r_eff_desc[3];
+    assign reg_out_dim_c        = r_eff_desc[4];
+    assign reg_kernel_size      = r_eff_desc[5];
+    assign reg_stride           = r_eff_desc[6];
+    assign reg_padding          = r_eff_desc[7];
+    assign reg_pool_cfg         = r_eff_desc[8];
+    assign reg_resize_cfg       = r_eff_desc[9];
+    assign reg_deconv_cfg       = r_eff_desc[10];
+    assign reg_concat_cfg       = r_eff_desc[11];
+    assign reg_tile_cfg         = r_eff_desc[12];
+    assign reg_tile_count       = r_eff_desc[13];
+    assign reg_sram_base        = r_eff_desc[14];
+    assign reg_dma_in_addr      = r_eff_desc[15];
+    assign reg_dma_out_addr     = r_eff_desc[16];
+    assign reg_dma_wgt_addr     = r_eff_desc[17];
+    assign reg_dma_param_addr   = r_eff_desc[18];
+    assign reg_dma_in_stride    = r_eff_desc[19];
+    assign reg_dma_out_stride   = r_eff_desc[20];
+    assign reg_dma_ctrl         = r_eff_desc[21];
+    assign reg_dma_add_b_addr   = r_eff_desc[22];
+    assign reg_dma_add_param_addr = r_eff_desc[23];
+    assign reg_dma_in_size      = r_eff_desc[24];
+    assign reg_dma_wgt_size     = r_eff_desc[25];
+    assign reg_dma_out_size     = r_eff_desc[26];
+    assign reg_dma_tile_in_size = r_eff_desc[27];
+    assign reg_dma_tile_out_size = r_eff_desc[28];
+    assign reg_dma_store_mode   = r_eff_desc[29];
+    assign reg_dma_row_cfg      = r_eff_desc[30];
+    assign reg_dma_wgt_per_oc   = r_eff_desc[31];
+    assign reg_wgt_layout       = r_eff_desc[32];
+    assign reg_tile_in_hw       = r_eff_desc[33];
+    assign reg_next_param_addr  = r_eff_desc[34];
+    assign reg_next_param_cfg   = r_eff_desc[35];
+    assign reg_param_bank_ctrl  = r_eff_desc[36];
+    assign reg_post_ctrl        = {r_eff_desc[37][31:8], r_eff_int16, r_eff_desc[37][6:0]};
+    assign reg_post_param_addr  = r_eff_desc[18]; // dual-mapped
+    assign reg_post_param_count = r_eff_desc[38];
+    assign reg_post_clamp       = r_eff_desc[39];
+    assign reg_post_act_cfg     = r_eff_desc[40];
+    assign reg_post_add_param_addr = r_eff_desc[23]; // dual-mapped
+    assign reg_post_add_input_addr = r_eff_desc[22]; // dual-mapped
+    assign reg_post_add_stride  = r_eff_desc[41];
+    assign reg_wgt_sram_base    = r_eff_desc[42];
+    assign reg_param_sram_base  = r_eff_desc[43];
+
+    assign reg_kernel_eff     = r_eff_kernel_eff;
+    assign reg_kernel_vol     = r_eff_kernel_vol;
+    assign reg_k_depth        = r_eff_k_depth;
+    assign reg_in_hw_elems    = r_in_hw_elems;
+    assign reg_in_total_words = r_eff_in_total_words;
+    assign reg_tile_tail_hw   = r_tile_tail_hw;
+    assign reg_tile_vol_00    = r_eff_tile_vol_00;
+    assign reg_tile_vol_01    = r_eff_tile_vol_01;
+    assign reg_tile_vol_10    = r_eff_tile_vol_10;
+    assign reg_tile_vol_11    = r_eff_tile_vol_11;
     assign reg_ctrl_load_cfg     = r_ctrl_load_cfg;
     assign reg_ctrl_2d_xfer_0    = r_ctrl_2d_xfer_0;
     assign reg_ctrl_2d_xfer_1    = r_ctrl_2d_xfer_1;
@@ -658,6 +832,9 @@ module npu_csr #(
             r_super_in_col_w   <= 32'd0;
             r_cmdq_addr        <= 32'd0;
             r_cmdq_ctrl        <= 32'd0;
+            wb_wr_pend         <= 1'b0;
+            wb_wr_addr_r       <= {ADDR_W{1'b0}};
+            wb_wr_data_r       <= {DATA_W{1'b0}};
             for (super_j = 0; super_j < 44; super_j = super_j + 1) begin
                 r_super_desc0[super_j] <= 32'd0;
                 r_super_desc1[super_j] <= 32'd0;
@@ -822,11 +999,19 @@ module npu_csr #(
                     endcase
             end
 
-            // ─── Wishbone bus ACK & READ handling ───
-            if (wb_req_ready) begin
+            // ─── Wishbone write capture & bus ACK / READ handling ───
+            if (wb_wr_cap) begin
+                wb_wr_pend   <= 1'b1;
+                wb_wr_addr_r <= addr;
+                wb_wr_data_r <= wb_dat_i;
+            end else if (wb_wr_commit) begin
+                wb_wr_pend   <= 1'b0;
+            end
+
+            if (wb_rd_ready) begin
                 wb_ack_o <= 1'b1;
 
-                if (!wb_we_i) begin
+                begin
                     // ════════════ READ ════════════
                     casez (addr)
                         // Group 0: Control & Status
@@ -986,6 +1171,8 @@ module npu_csr #(
                         default: wb_dat_o <= 32'd0;
                     endcase
                 end
+            end else if (wb_wr_commit) begin
+                wb_ack_o <= 1'b1;
             end else begin
                 wb_ack_o <= 1'b0;
             end

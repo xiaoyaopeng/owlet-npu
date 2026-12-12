@@ -59,7 +59,6 @@ module npu_sram_wide #(
             wire [SUB_ADDR_W-1:0] a_row     = a_addr[ADDR_W-1:4];
             wire [3:0]            b_rot     = b_addr[3:0];
             wire [SUB_ADDR_W-1:0] b_row     = b_addr[ADDR_W-1:4];
-            wire                  b_wide_we = (b_wmask != {BEAT_W/8{1'b0}});
 
             wire [31:0] sb_a_rdata [0:15];
             wire [31:0] sb_b_rdata [0:15];
@@ -123,12 +122,14 @@ module npu_sram_wide #(
                 wire [3:0]            sb_b_bwe;
                 wire [31:0]           sb_b_wd;
                 if (EXTERNAL_ROT) begin : g_b_ext_rot
-                    assign sb_b_bwe = sb_b_oob ? 4'd0
-                                    : b_wide_we ? b_wmask[4*sb +: 4]
-                                    : ((b_we && (sb[3:0] == b_rot)) ? 4'hF : 4'd0);
-                    assign sb_b_wd  = b_wide_we ? b_wdata_wide[32*sb +: 32] : b_wdata;
+                    // Parent (npu_act_pool) pre-rotates b_wmask/b_wdata_wide and folds
+                    // scalar b_we into b_wmask. u_sub_bank already gates writes on
+                    // b_en && !sb_b_oob, so gating sb_b_bwe on sb_b_oob is redundant.
+                    assign sb_b_bwe = b_wmask[4*sb +: 4];
+                    assign sb_b_wd  = b_wdata_wide[32*sb +: 32];
                 end else begin : g_b_int_rot
-                    wire [3:0] b_k  = sb[3:0] - b_rot;
+                    wire       b_wide_we = (b_wmask != {BEAT_W/8{1'b0}});
+                    wire [3:0] b_k       = sb[3:0] - b_rot;
                     assign sb_b_bwe = sb_b_oob ? 4'd0
                                     : b_wide_we ? b_wmask[4*b_k +: 4]
                                     : ((b_we && (sb[3:0] == b_rot)) ? 4'hF : 4'd0);

@@ -119,6 +119,9 @@ module npu_cmdq #(
     reg [2:0]        first_lane;     // Initial word lane offset on unaligned start
     reg [16:0]       fetch_body_rem; // Remaining payload words in current packet
     reg              eof_seen;
+    reg              scan_vld_r;     // 1-cycle pipelined EOF/packet-boundary scanner
+    reg [2:0]        scan_flane_r;
+    reg [31:0]       scan_word_r [0:3];
 
     wire ext_cancel = ctrl_abort || (ctrl_soft_rst && !soft_rst_hold);
 
@@ -152,7 +155,7 @@ module npu_cmdq #(
 
     // Background prefetch allowed when between layers (!hw_busy) OR while compute
     // is running with both data DMAs idle (!dma_bus_busy), and FIFO has >= half room.
-    wire can_start_fetch = cmdq_busy && !wb_cyc_o && !eof_seen && !soft_rst_hold
+    wire can_start_fetch = cmdq_busy && !wb_cyc_o && !eof_seen && !scan_vld_r && !soft_rst_hold
                         && !wait_done_exit && !hdr_halt_fetch
                         && (state != CQ_WAIT_SRST) && (state != CQ_DRAIN_YIELD)
                         && (state != CQ_DRAIN_ERR)
@@ -199,13 +202,13 @@ module npu_cmdq #(
         nxt_body_rem = fetch_body_rem;
         nxt_eof      = eof_seen;
         for (fi = 0; fi < BUS_WORDS; fi = fi + 1) begin
-            if (fi[2:0] >= first_lane) begin
+            if (fi[2:0] >= scan_flane_r) begin
                 if (!nxt_eof) begin
                     if (nxt_body_rem == 17'd0) begin
-                        if (beat_word[fi] == 32'hFFFF_FFFF)
+                        if (scan_word_r[fi] == 32'hFFFF_FFFF)
                             nxt_eof = 1'b1;
                         else
-                            nxt_body_rem = {beat_word[fi][15:0], 1'b0};
+                            nxt_body_rem = {scan_word_r[fi][15:0], 1'b0};
                     end else begin
                         nxt_body_rem = nxt_body_rem - 17'd1;
                     end
@@ -247,6 +250,12 @@ module npu_cmdq #(
             first_lane       <= 3'd0;
             fetch_body_rem   <= 17'd0;
             eof_seen         <= 1'b0;
+            scan_vld_r       <= 1'b0;
+            scan_flane_r     <= 3'd0;
+            scan_word_r[0]   <= 32'd0;
+            scan_word_r[1]   <= 32'd0;
+            scan_word_r[2]   <= 32'd0;
+            scan_word_r[3]   <= 32'd0;
             for (fi = 0; fi < FIFO_DEPTH; fi = fi + 1)
                 fifo_mem[fi] <= 32'd0;
         end else begin
@@ -254,6 +263,7 @@ module npu_cmdq #(
             csr_we           <= 1'b0;
             cmdq_done_pulse  <= 1'b0;
             cmdq_addr_upd_en <= 1'b0;
+            scan_vld_r       <= 1'b0;
 
             if (ext_cancel) begin
                 state           <= CQ_IDLE;
@@ -269,10 +279,15 @@ module npu_cmdq #(
                 soft_rst_hold   <= 1'b0;
                 fetch_body_rem  <= 17'd0;
                 eof_seen        <= 1'b0;
+                scan_vld_r      <= 1'b0;
                 param_bank      <= 1'b0;
                 param_preloaded <= 1'b0;
                 cur_pbc         <= 32'd0;
             end else begin
+                if (scan_vld_r) begin
+                    fetch_body_rem <= nxt_body_rem;
+                    eof_seen       <= nxt_eof;
+                end
                 if (ctrl_start && !cmdq_busy) begin
                     cmdq_done  <= 1'b0;
                     cmdq_error <= 1'b0;
@@ -293,8 +308,12 @@ module npu_cmdq #(
                             if (fi[2:0] >= first_lane)
                                 fifo_mem[fifo_wptr + (fi[3:0] - {1'b0, first_lane})] <= beat_word[fi];
                         end
-                        fetch_body_rem <= nxt_body_rem;
-                        eof_seen       <= nxt_eof;
+                        scan_vld_r     <= 1'b1;
+                        scan_flane_r   <= first_lane;
+                        scan_word_r[0] <= beat_word[0];
+                        scan_word_r[1] <= beat_word[1];
+                        scan_word_r[2] <= beat_word[2];
+                        scan_word_r[3] <= beat_word[3];
                         fifo_wptr      <= fifo_wptr + {1'b0, push_nwords};
                         first_lane     <= 3'd0;
                         if (beats_rem <= 5'd1) begin
@@ -340,6 +359,7 @@ module npu_cmdq #(
                             fifo_cnt        <= 5'd0;
                             fetch_body_rem  <= 17'd0;
                             eof_seen        <= 1'b0;
+                            scan_vld_r      <= 1'b0;
                             soft_rst_hold   <= 1'b0;
                             fetch_ptr       <= {cmdq_addr_in[ADDR_W-1:2], 2'b00};
                             cons_ptr        <= {cmdq_addr_in[ADDR_W-1:2], 2'b00};

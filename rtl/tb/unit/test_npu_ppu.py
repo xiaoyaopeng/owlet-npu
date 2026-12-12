@@ -15,7 +15,7 @@ MODE_ADD         = 0b01
 MODE_RELU_ONLY   = 0b10
 MODE_PASSTHROUGH = 0b11
 
-PIPELINE_LATENCY = 4  # 4 register stages (s1, s2, s3, out)
+PIPELINE_LATENCY = 5  # 5 register stages (s1, s2a, s2b, s3, out)
 
 
 async def reset_dut(dut):

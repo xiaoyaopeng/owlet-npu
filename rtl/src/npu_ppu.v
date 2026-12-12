@@ -4,7 +4,12 @@
 // Pipelined per-channel requantization:
 //   acc(40b) → +bias_q[ch] → ×M[ch] → >>S[ch](+round) → +zp[ch] → clamp → ReLU → out
 //
-// Pipeline: 4 register stages, 4-cycle latency, 1 result/cycle throughput.
+// Pipeline: 5 register stages, 5-cycle latency, 1 result/cycle throughput.
+//   S1: bias add
+//   S2a: split 25x18 parallel DSP partial products (lo[23:0]*M, hi[ACC_W-1:24]*M)
+//   S2b: partial-product recombine + rounding bit add
+//   S3: arithmetic right shift + 17-bit saturate
+//   S4: zero-point add + clamp + ReLU/ReLU6
 //
 // Modes:
 //   CONV_REQ (2'b00): Full pipeline — bias, mul, shift, zp, clamp, relu
@@ -57,7 +62,11 @@ module npu_ppu #(
     localparam MODE_PASSTHROUGH = 2'b11;
 
     // ─── Product width: ACC_W + MULT_W + 1 (sign bit from signed×extended) ───
-    localparam PROD_W = ACC_W + MULT_W + 1'b1;  // 40 + 15 + 1 = 56
+    localparam PROD_W    = ACC_W + MULT_W + 1'b1;  // 40 + 15 + 1 = 56 (or 60 for ACC_W=44)
+    localparam LO_BITS   = 24;
+    localparam HI_BITS   = ACC_W - LO_BITS;        // 16..24 (always <= 25 for 1 DSP48E1)
+    localparam PLO_W     = LO_BITS + MULT_W + 2;   // 41-bit signed (non-negative)
+    localparam PHI_W     = HI_BITS + MULT_W + 1;   // 32..40-bit signed
 
     // ─── Pipeline Stage Registers ───
 
@@ -74,7 +83,21 @@ module npu_ppu #(
     reg                         s1_int16;
     reg signed [ZP_W-1:0]       s1_clamp_max;
 
-    // Stage 2: after multiply
+    // Stage 2a: parallel single-DSP partial products (no DSP cascade -> >300 MHz)
+    reg signed [PLO_W-1:0]      s2a_plo;
+    reg signed [PHI_W-1:0]      s2a_phi;
+    reg signed [ACC_W-1:0]      s2a_bypass;
+    reg                         s2a_valid;
+    reg [1:0]                   s2a_mode;
+    reg [SHIFT_W-1:0]           s2a_shift_s;
+    reg signed [ZP_W-1:0]       s2a_zp;
+    reg                         s2a_relu_en;
+    reg                         s2a_relu6_en;
+    reg                         s2a_zp_en;
+    reg                         s2a_int16;
+    reg signed [ZP_W-1:0]       s2a_clamp_max;
+
+    // Stage 2b: recombined product + rounding bit
     reg signed [PROD_W-1:0]     s2_product;
     reg                         s2_valid;
     reg [1:0]                   s2_mode;
@@ -123,6 +146,19 @@ module npu_ppu #(
             s1_zp_en   <= 1'b0;
             s1_int16   <= 1'b0;
             s1_clamp_max <= 0;
+
+            s2a_plo    <= 0;
+            s2a_phi    <= 0;
+            s2a_bypass <= 0;
+            s2a_valid  <= 1'b0;
+            s2a_mode   <= MODE_PASSTHROUGH;
+            s2a_shift_s <= 0;
+            s2a_zp     <= 0;
+            s2a_relu_en <= 1'b0;
+            s2a_relu6_en <= 1'b0;
+            s2a_zp_en  <= 1'b0;
+            s2a_int16  <= 1'b0;
+            s2a_clamp_max <= 0;
 
             s2_product <= 0;
             s2_valid   <= 1'b0;
@@ -273,27 +309,40 @@ module npu_ppu #(
             s3_int16   <= s2_int16;
             s3_clamp_max <= s2_clamp_max;
 
-            // ─── Compute Stage 2: multiply + rounding bit (reads current s1 regs) ───
-            // Merge rounding add into S2 to avoid double barrel shifter in S3
-            if (s1_mode == MODE_CONV_REQ)
-                product_v = s1_biased * $signed({1'b0, s1_mult_m});
-            else
-                product_v = {{(PROD_W-ACC_W){s1_biased[ACC_W-1]}}, s1_biased};
+            // ─── Compute Stage 2b: recombine partial products + rounding bit ───
+            if (s2a_mode == MODE_CONV_REQ) begin
+                product_v = $signed({{(PROD_W-PLO_W){s2a_plo[PLO_W-1]}}, s2a_plo})
+                          + $signed({s2a_phi, {LO_BITS{1'b0}}});
+                if (s2a_shift_s > 0 && s2a_shift_s < PROD_W)
+                    product_v = product_v + ($signed({{(PROD_W-1){1'b0}}, 1'b1}) << (s2a_shift_s - 1));
+            end else begin
+                product_v = {{(PROD_W-ACC_W){s2a_bypass[ACC_W-1]}}, s2a_bypass};
+            end
 
-            // Add rounding bit now (was in S3): product + (1 << (shift-1))
-            if (s1_mode == MODE_CONV_REQ && s1_shift_s > 0 && s1_shift_s < PROD_W)
-                product_v = product_v + ($signed({{(PROD_W-1){1'b0}}, 1'b1}) << (s1_shift_s - 1));
+            s2_valid     <= s2a_valid;
+            s2_mode      <= s2a_mode;
+            s2_product   <= product_v;
+            s2_shift_s   <= s2a_shift_s;
+            s2_zp        <= s2a_zp;
+            s2_relu_en   <= s2a_relu_en;
+            s2_relu6_en  <= s2a_relu6_en;
+            s2_zp_en     <= s2a_zp_en;
+            s2_int16     <= s2a_int16;
+            s2_clamp_max <= s2a_clamp_max;
 
-            s2_valid   <= s1_valid;
-            s2_mode    <= s1_mode;
-            s2_product <= product_v;
-            s2_shift_s <= s1_shift_s;
-            s2_zp      <= s1_zp;
-            s2_relu_en <= s1_relu_en;
-            s2_relu6_en <= s1_relu6_en;
-            s2_zp_en   <= s1_zp_en;
-            s2_int16   <= s1_int16;
-            s2_clamp_max <= s1_clamp_max;
+            // ─── Compute Stage 2a: parallel single-DSP partial products ───
+            s2a_plo      <= $signed({1'b0, s1_biased[LO_BITS-1:0]}) * $signed({1'b0, s1_mult_m});
+            s2a_phi      <= $signed(s1_biased[ACC_W-1:LO_BITS])     * $signed({1'b0, s1_mult_m});
+            s2a_bypass   <= s1_biased;
+            s2a_valid    <= s1_valid;
+            s2a_mode     <= s1_mode;
+            s2a_shift_s  <= s1_shift_s;
+            s2a_zp       <= s1_zp;
+            s2a_relu_en  <= s1_relu_en;
+            s2a_relu6_en <= s1_relu6_en;
+            s2a_zp_en    <= s1_zp_en;
+            s2a_int16    <= s1_int16;
+            s2a_clamp_max <= s1_clamp_max;
 
             // ─── Compute Stage 1: bias addition (reads input ports) ───
             if (bias_en && mode == MODE_CONV_REQ)

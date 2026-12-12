@@ -41,6 +41,7 @@ module npu_sram_dp_bank #(
     output wire [DATA_W-1:0] b_rdata
 );
 
+/* verilator lint_off MULTIDRIVEN */
 `ifdef TARGET_FPGA_XILINX
     (* ram_style = "block" *)
     reg [DATA_W-1:0] sub_mem [0:DEPTH-1];
@@ -52,6 +53,7 @@ module npu_sram_dp_bank #(
     // compiler macro matching (DEPTH x DATA_W, BYTE_WE_B) for tape-out.
     reg [DATA_W-1:0] sub_mem [0:DEPTH-1];
 `endif
+/* verilator lint_on MULTIDRIVEN */
 
     reg [DATA_W-1:0] r_qa;
     reg [DATA_W-1:0] r_qb;
@@ -68,13 +70,22 @@ module npu_sram_dp_bank #(
 
     generate
         if (BYTE_WE_B != 0) begin : g_byte_we_b
-            integer bi;
+            // Two-process True Dual-Port READ_FIRST template with symmetric
+            // byte-wide write enables (Vivado UG901 / Quartus / Yosys).
+            wire [BWE_W-1:0] a_bwe = {BWE_W{a_we}};
+            integer ai, bi;
+
             always @(posedge clk) begin
                 if (a_en) begin
-                    if (a_we)
-                        sub_mem[a_addr] <= a_wdata;
+                    for (ai = 0; ai < BWE_W; ai = ai + 1) begin
+                        if (a_bwe[ai])
+                            sub_mem[a_addr][8*ai +: 8] <= a_wdata[8*ai +: 8];
+                    end
                     r_qa <= sub_mem[a_addr];
                 end
+            end
+
+            always @(posedge clk) begin
                 if (b_en) begin
                     for (bi = 0; bi < BWE_W; bi = bi + 1) begin
                         if (b_bwe[bi])
@@ -84,12 +95,16 @@ module npu_sram_dp_bank #(
                 end
             end
         end else begin : g_word_we_b
+            // Two-process True Dual-Port READ_FIRST template with word write enable.
             always @(posedge clk) begin
                 if (a_en) begin
                     if (a_we)
                         sub_mem[a_addr] <= a_wdata;
                     r_qa <= sub_mem[a_addr];
                 end
+            end
+
+            always @(posedge clk) begin
                 if (b_en) begin
                     if (b_bwe[0])
                         sub_mem[b_addr] <= b_wdata;
