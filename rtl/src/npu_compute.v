@@ -836,7 +836,7 @@ module npu_compute #(
     reg signed [ACC_W-1:0] pool_acc;     // Running sum or max
     reg signed [ACC_W-1:0] pool_val;     // Current pool element value
     reg [15:0]             pool_count;   // Valid element count (AvgPool)
-    reg [3:0]              pool_fh, pool_fw; // Window position
+    reg [7:0]              pool_fh, pool_fw; // Window position (8-bit for global pool >16)
     reg [15:0]             pool_oh, pool_ow; // Output pixel coords
     reg [15:0]             pool_ch;          // Current channel
     reg [7:0]              pool_kh, pool_kw; // Effective kernel size
@@ -883,12 +883,13 @@ module npu_compute #(
     reg [1:0]              pv_q_wptr, pv_q_rptr;
     reg [2:0]              pv_q_cnt, pv_inflight_cnt;
     // Vector Pool reuses racc[0:63] for accumulation and obuf[1023:0] for PPU output.
-    // Narrow-channel INT8 max-pool fills the 64-lane vector with adjacent
-    // output pixels: 4x16ch or 2x32ch. Each source pixel still uses one wide
-    // SRAM read, but comparison, PPU, and writeback are shared by the batch.
+    // Narrow-channel max-pool fills the 512-bit vector with adjacent output
+    // pixels: INT8 4x16ch / 2x32ch, or INT16 2x16ch (32 INT16 lanes = 64B).
+    // Each source pixel still uses one wide SRAM read, but comparison, PPU,
+    // and writeback are shared by the batch.
     wire [2:0] pool_vec_pix_cap_c =
         (!cfg_int16 && cfg_out_c == 16'd16) ? 3'd4 :
-        (!cfg_int16 && cfg_out_c == 16'd32) ? 3'd2 : 3'd1;
+        ((!cfg_int16 && cfg_out_c == 16'd32) || (cfg_int16 && cfg_out_c == 16'd16)) ? 3'd2 : 3'd1;
     reg  [2:0] pool_vec_pix_cap_r;
     reg        pool_vec_multi_r;
     wire [2:0] pool_vec_pix_cap = pool_vec_pix_cap_r;
@@ -1099,8 +1100,8 @@ module npu_compute #(
         end
     end
 
-    wire [6:0]  pv_nch_w        = cfg_int16 ? 7'd32
-                                : (pool_vec_multi ? cfg_out_c[6:0] : 7'd64);
+    wire [6:0]  pv_nch_w        = pool_vec_multi ? cfg_out_c[6:0]
+                                : (cfg_int16 ? 7'd32 : 7'd64);
     wire [8:0]  pv_tgt_w        = ({2'd0, pv_nch_w} + 9'd3) >> 2;
     wire [8:0]  rv_tgt_w        = ({2'd0, rsz_vec_nch} + 9'd3) >> 2;
     wire [8:0]  dw_param_tgt_w  = ({4'd0, dw_nch} + 9'd3) >> 2;
@@ -1142,7 +1143,7 @@ module npu_compute #(
         for (gp_bl = 0; gp_bl < PPU_N; gp_bl = gp_bl + 1) begin : g_pc_ridx
             wire [5:0] bgl_i = {bg_push_sub, gp_bl[3:0]};
             wire [5:0] bg_ch = (!use_row)
-                             ? (pool_vec_pix_cap[2] ? {2'd0, bgl_i[3:0]}
+                             ? ((pool_vec_pix_cap[2] || (cfg_int16 && pool_vec_pix_cap[1])) ? {2'd0, bgl_i[3:0]}
                                 : (pool_vec_pix_cap[1] ? {1'b0, bgl_i[4:0]} : bgl_i))
                              : ((row_pix_sh == 3'd0) ? bgl_i : {1'b0, lane_c_r[bgl_i][4:0]});
             assign pc_ridx_flat_w[6*gp_bl +: 6] = bg_push_on               ? bg_ch
@@ -1429,8 +1430,8 @@ module npu_compute #(
     // Both dw_oh_abs_r/dw_ow_abs_r and pool_oh_abs_r/pool_pix_abs_w_r already
     // pre-fold tile origin and -pad_top/-pad_left, collapsing each coordinate
     // into a single 16-bit add with zero use_row mux on act_rd_addr.
-    wire signed [15:0] pool_ih_s_w = $signed(pool_oh_abs_r) + $signed({12'd0, pool_fh});
-    wire signed [15:0] pool_iw_s_w = $signed(pool_pix_abs_w_r) + $signed({12'd0, pool_fw});
+    wire signed [15:0] pool_ih_s_w = $signed(pool_oh_abs_r) + $signed({8'd0, pool_fh});
+    wire signed [15:0] pool_iw_s_w = $signed(pool_pix_abs_w_r) + $signed({8'd0, pool_fw});
     wire signed [15:0] dw_ih_s_w   = $signed(dw_oh_abs_r) + $signed(dw_fh_dil_r);
     wire signed [15:0] dw_iw_s_w   = $signed(dw_ow_abs_r) + $signed(dw_fw_dil_r);
 
@@ -1673,8 +1674,8 @@ module npu_compute #(
     wire        pool_ifm_abs_w  = (cfg_tile_h == 16'd0) || pool_stream || pool_vec_stream;
     wire [15:0] dw_r_w          = (dw_ifm_abs_w ? dw_oh_abs_r : dw_oh_rel_r) + dw_fh_dil_r;
     wire [15:0] dw_c_w          = (dw_ifm_abs_w ? dw_ow_abs_r : dw_ow_rel_r) + dw_fw_dil_r;
-    wire [15:0] pool_r_w        = (pool_ifm_abs_w ? pool_oh_abs_r : pool_oh_rel_r) + {12'd0, pool_fh};
-    wire [15:0] pool_c_w        = (pool_ifm_abs_w ? pool_pix_abs_w_r : pool_pix_rel_w_r) + {12'd0, pool_fw};
+    wire [15:0] pool_r_w        = (pool_ifm_abs_w ? pool_oh_abs_r : pool_oh_rel_r) + {8'd0, pool_fh};
+    wire [15:0] pool_c_w        = (pool_ifm_abs_w ? pool_pix_abs_w_r : pool_pix_rel_w_r) + {8'd0, pool_fw};
     wire [15:0] rsz_r_w         = sh_ifm_abs_w ? rsz_ifm_ih_w : (rsz_ifm_ih_w - rsz_tile_ih_origin);
     wire [15:0] rsz_c_w         = sh_ifm_abs_w ? rsz_ifm_iw_w : (rsz_ifm_iw_w - rsz_tile_iw_origin);
     wire [15:0] sh_ifm_pw_w = sh_ifm_abs_w ? cfg_in_w : tile_in_w;
@@ -1751,8 +1752,8 @@ module npu_compute #(
 
     // ─── Vector Pool 1-tap/cyc Pipeline & Background Drain Control Wires ───
     wire [15:0] pv_pix_step_w = pool_vec_multi ? {13'd0, pool_vec_batch_n} : 16'd1;
-    wire        pv_fw_last_w  = ({4'd0, pool_fw} + 8'd1 >= pool_kw);
-    wire        pv_tend_w     = pv_fw_last_w && ({4'd0, pool_fh} + 8'd1 >= pool_kh);
+    wire        pv_fw_last_w  = ({1'b0, pool_fw} + 9'd1 >= {1'b0, pool_kw});
+    wire        pv_tend_w     = pv_fw_last_w && ({1'b0, pool_fh} + 9'd1 >= {1'b0, pool_kh});
     wire        pv_bend_w     = pv_tend_w && (!pool_vec_multi || (pool_vec_pix_idx + 3'd1 >= pool_vec_batch_n));
     wire        pv_cend_w     = pv_bend_w && (pool_ow + pv_pix_step_w >= out_tile_w) && (pool_oh + 16'd1 >= out_tile_h);
     wire        pv_iss_go_w   = (state == S_POOL_VEC_READ)
@@ -1783,8 +1784,10 @@ module npu_compute #(
         genvar pvl;
         for (pvl = 0; pvl < `MAC_LANES; pvl = pvl + 1) begin : g_pv_acc
             wire                    pv_pen  = pool_vec_multi
-                ? (pool_vec_pix_cap[2] ? (pv_f_pix[4] == {1'b0, pvl[5:4]})
-                                       : (pv_f_pix[4] == {2'd0, pvl[5]}))
+                ? (cfg_int16
+                   ? ((pvl < 32) && (pv_f_pix[4] == {2'd0, pvl[4]}))
+                   : (pool_vec_pix_cap[2] ? (pv_f_pix[4] == {1'b0, pvl[5:4]})
+                                          : (pv_f_pix[4] == {2'd0, pvl[5]})))
                 : (!cfg_int16 || (pvl < 32));
             // Explicit 3-way constant byte mux avoids 96 per-lane 512-bit dynamic shifters.
             wire [7:0]              pv_b8   = pool_vec_multi
@@ -1792,10 +1795,12 @@ module npu_compute #(
                                        : act_rd_data[8*pvl[4:0] +: 8])
                 : act_rd_data[8*pvl[5:0] +: 8];
             wire signed [ACC_W-1:0] pv_v8   = $signed({{(ACC_W-8){pv_b8[7]}}, pv_b8});
-            wire signed [ACC_W-1:0] pv_v16  = (pvl < 32)
-                ? $signed({{(ACC_W-16){act_rd_data[16*pvl[4:0] + 15]}}, act_rd_data[16*pvl[4:0] +: 16]})
-                : $signed({ACC_W{1'b0}});
-            wire signed [ACC_W-1:0] pv_val  = (!pool_vec_multi && cfg_int16) ? pv_v16 : pv_v8;
+            wire [15:0]             pv_h16  = (pvl < 32)
+                ? (pool_vec_multi ? act_rd_data[16*pvl[3:0] +: 16]
+                                  : act_rd_data[16*pvl[4:0] +: 16])
+                : 16'd0;
+            wire signed [ACC_W-1:0] pv_v16  = $signed({{(ACC_W-16){pv_h16[15]}}, pv_h16});
+            wire signed [ACC_W-1:0] pv_val  = cfg_int16 ? pv_v16 : pv_v8;
             assign pv_next_racc_w[pvl] = (!pv_f_oob[4] && pv_pen)
                 ? (pool_mode ? (racc[pvl] + pv_val) : ((pv_val > racc[pvl]) ? pv_val : racc[pvl]))
                 : racc[pvl];
@@ -1835,9 +1840,10 @@ module npu_compute #(
     wire        pv_vec_ok_w     = pool_vec_stream
         || (!pool_stream
             && (pool_vec_aligned
-                || (!cfg_int16 && !pool_mode
-                    && ((cfg_out_c == 16'd16 && out_tile_w[1:0] == 2'd0)
-                        || (cfg_out_c == 16'd32 && out_tile_w[0] == 1'b0))
+                || (!pool_mode
+                    && ((!cfg_int16 && ((cfg_out_c == 16'd16 && out_tile_w[1:0] == 2'd0)
+                                        || (cfg_out_c == 16'd32 && out_tile_w[0] == 1'b0)))
+                        || (cfg_int16 && cfg_out_c == 16'd16 && out_tile_w[0] == 1'b0))
                     && pool_cfg_h == 4'd2 && pool_cfg_w == 4'd2
                     && pool_cfg_sh == 4'd2 && pool_cfg_sw == 4'd2
                     && cfg_pad_top == 8'd0 && cfg_pad_left == 8'd0)));
@@ -3560,9 +3566,10 @@ module npu_compute #(
                 pv_vec_ok_r <= pool_vec_stream
                     || (!pool_stream
                         && (pool_vec_aligned
-                            || (!cfg_int16 && !pool_mode
-                                && ((cfg_out_c == 16'd16 && cur_tile_w_w[1:0] == 2'd0)
-                                    || (cfg_out_c == 16'd32 && cur_tile_w_w[0] == 1'b0))
+                            || (!pool_mode
+                                && ((!cfg_int16 && ((cfg_out_c == 16'd16 && cur_tile_w_w[1:0] == 2'd0)
+                                                    || (cfg_out_c == 16'd32 && cur_tile_w_w[0] == 1'b0)))
+                                    || (cfg_int16 && cfg_out_c == 16'd16 && cur_tile_w_w[0] == 1'b0))
                                 && pool_cfg_h == 4'd2 && pool_cfg_w == 4'd2
                                 && pool_cfg_sh == 4'd2 && pool_cfg_sw == 4'd2
                                 && cfg_pad_top == 8'd0 && cfg_pad_left == 8'd0)));
@@ -4813,13 +4820,13 @@ module npu_compute #(
                         ifm_a0_c  <= pool_c_w;
                     end
                     if (!pv_fw_last_w) begin
-                        pool_fw <= pool_fw + 4'd1;
+                        pool_fw <= pool_fw + 8'd1;
                     end else begin
-                        pool_fw <= 4'd0;
+                        pool_fw <= 8'd0;
                         if (!pv_tend_w) begin
-                            pool_fh <= pool_fh + 4'd1;
+                            pool_fh <= pool_fh + 8'd1;
                         end else begin
-                            pool_fh <= 4'd0;
+                            pool_fh <= 8'd0;
                             if (!pv_bend_w) begin
                                 pool_vec_pix_idx <= pool_vec_pix_idx + 3'd1;
                                 pool_pix_abs_w_r <= pool_pix_abs_w_r + {8'd0, pool_sw};
@@ -5008,16 +5015,16 @@ module npu_compute #(
                     `endif
                     if (is_oob) begin
                         // Out-of-bounds: skip, advance window position
-                        if ({4'd0, pool_fw} + 1 >= pool_kw) begin
-                            pool_fw <= 0;
-                            if ({4'd0, pool_fh} + 1 >= pool_kh) begin
+                        if ({1'b0, pool_fw} + 9'd1 >= {1'b0, pool_kw}) begin
+                            pool_fw <= 8'd0;
+                            if ({1'b0, pool_fh} + 9'd1 >= {1'b0, pool_kh}) begin
                                 // Window complete
                                 state <= S_POOL_DIV;
                             end else begin
-                                pool_fh <= pool_fh + 1;
+                                pool_fh <= pool_fh + 8'd1;
                             end
                         end else begin
-                            pool_fw <= pool_fw + 1;
+                            pool_fw <= pool_fw + 8'd1;
                         end
                     end else if (pool_rd_phase == 3'd0) begin
                         // Stage A0: capture coordinates into shared IFM address pipeline
@@ -5068,17 +5075,17 @@ module npu_compute #(
                 end
                 pool_count <= pool_count + 1;
                 // Advance window position
-                if ({4'd0, pool_fw} + 1 >= pool_kw) begin
-                    pool_fw <= 0;
-                    if ({4'd0, pool_fh} + 1 >= pool_kh) begin
+                if ({1'b0, pool_fw} + 9'd1 >= {1'b0, pool_kw}) begin
+                    pool_fw <= 8'd0;
+                    if ({1'b0, pool_fh} + 9'd1 >= {1'b0, pool_kh}) begin
                         // Window complete (SumPool bypasses S_POOL_DIV directly to S_POOL_PPU)
                         state <= pool_need_div ? S_POOL_DIV : S_POOL_PPU;
                     end else begin
-                        pool_fh <= pool_fh + 1;
+                        pool_fh <= pool_fh + 8'd1;
                         state <= S_POOL_READ;
                     end
                 end else begin
-                    pool_fw <= pool_fw + 1;
+                    pool_fw <= pool_fw + 8'd1;
                     state <= S_POOL_READ;
                 end
             end
@@ -6622,7 +6629,9 @@ module npu_compute #(
             if (pv_q_push_w) begin
                 pv_q_oh[pv_q_wptr]  <= pv_snap_oh_w;
                 pv_q_ow[pv_q_wptr]  <= pv_snap_ow_w;
-                pv_q_bch[pv_q_wptr] <= (pv_snap_mch_w >= 16'd64) ? 7'd64 : pv_snap_mch_w[6:0];
+                pv_q_bch[pv_q_wptr] <= ((cfg_int16 ? (pv_snap_mch_w << 1) : pv_snap_mch_w) >= 16'd64)
+                                     ? 7'd64
+                                     : (cfg_int16 ? {pv_snap_mch_w[5:0], 1'b0} : pv_snap_mch_w[6:0]);
                 pv_q_nb[pv_q_wptr]  <= pv_snap_nb_w;
                 pv_q_wptr           <= pv_q_wptr + 2'd1;
                 ppu_nlane           <= pv_snap_tot_w;
