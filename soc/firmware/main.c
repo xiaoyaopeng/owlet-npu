@@ -17,9 +17,20 @@
 #define MAIN_RAM_BASE   0x40000000UL
 #define NPU_BASE_ADDR   0x80000000UL
 
-/* UART (LiteX CSR UART) */
+/* UART (LiteX CSR UART). The DDR PHY and controller occupy the slots the
+ * simulation SoC leaves empty, so the board UART sits one bank higher. */
+#ifdef FPGA_DEMO
+#define UART_RXTX       (*(volatile uint32_t *)0xF0002800UL)
+#define UART_TXFULL     (*(volatile uint32_t *)0xF0002804UL)
+#define TIMER0_LOAD         (*(volatile uint32_t *)0xF0002000UL)
+#define TIMER0_RELOAD       (*(volatile uint32_t *)0xF0002004UL)
+#define TIMER0_EN           (*(volatile uint32_t *)0xF0002008UL)
+#define TIMER0_UPDATE_VALUE (*(volatile uint32_t *)0xF000200CUL)
+#define TIMER0_VALUE        (*(volatile uint32_t *)0xF0002010UL)
+#else
 #define UART_RXTX       (*(volatile uint32_t *)0xF0001800UL)
 #define UART_TXFULL     (*(volatile uint32_t *)0xF0001804UL)
+#endif
 
 /* ═══════════════════════════════════════════════════════════════════
  *  NPU register offsets
@@ -141,6 +152,21 @@
 
 /* Control bits */
 #define CTRL_START      (1U << 0)
+
+/* VexRiscv full data-cache writeback + invalidate. The NPU DMA port does not
+ * snoop this cache, and JTAG writes DRAM behind it. */
+static void flush_cpu_dcache(void) {
+#ifdef FPGA_DEMO
+    asm volatile(".word 0x500F" ::: "memory");
+#else
+    (void)0;
+#endif
+}
+
+static void npu_ctrl_start(void) {
+    flush_cpu_dcache();
+    NPU_REG(REG_CTRL) = CTRL_START;
+}
 #define CTRL_SOFT_RST   (1U << 2)
 #define CMDQ_START      (1U << 0)
 #define CMDQ_STEP_EN    (1U << 1)
@@ -1163,7 +1189,7 @@ static int run_super_block(const uint32_t *a, const uint32_t *dw,
         return 0;
     }
     NPU_REG(REG_IRQ_STATUS) = 0x7;
-    NPU_REG(REG_CTRL) = CTRL_START;
+    npu_ctrl_start();
     {
         int ret = npu_wait_done();
         NPU_REG(REG_SUPER_CTRL) = 0;
@@ -1291,7 +1317,7 @@ static int run_conv_pool_strips(const uint32_t *conv_e,
         if (g_bake_mode) {
             bake_commit_hw_run(0u);
         } else {
-            NPU_REG(REG_CTRL) = CTRL_START;
+            npu_ctrl_start();
             if (npu_wait_done() != 0)
                 return -2;
         }
@@ -1322,7 +1348,7 @@ static int run_conv_pool_strips(const uint32_t *conv_e,
             bake_commit_hw_run((s + 1u == strip_count)
                 ? (BAKE_FLG_LOGICAL_END | BAKE_FLG_HIST_ZPAD(1u)) : 0u);
         } else {
-            NPU_REG(REG_CTRL) = CTRL_START;
+            npu_ctrl_start();
             if (npu_wait_done() != 0)
                 return -3;
         }
@@ -1483,7 +1509,7 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
         if (g_bake_mode) {
             bake_commit_hw_run((out_y0 + strip_h >= out_h) ? BAKE_FLG_LOGICAL_END : 0u);
         } else {
-            NPU_REG(REG_CTRL) = CTRL_START;
+            npu_ctrl_start();
             if (npu_wait_done() != 0)
                 return -3;
         }
@@ -1842,6 +1868,10 @@ static int run_chained_model(test_case_t *tc) {
     if (g_act_words == 0)
         npu_hw_probe();
 
+    /* Drop anything JTAG wrote, and push the command stream out to DRAM
+     * before the NPU DMA port reads it. */
+    flush_cpu_dcache();
+
     const uint32_t *blob = (const uint32_t *)(uintptr_t)tc->blob_base;
     uint32_t magic = blob[0];
     uint32_t num_layers = blob[1];
@@ -1875,6 +1905,24 @@ static int run_chained_model(test_case_t *tc) {
 
         /* Advance cursor past header + wgt + param + input + output */
         cursor += LAYER_ENTRY_HDR_WORDS;
+#ifdef FPGA_DEMO
+        /* JTAG deposits only the packed blob. Copy the bytes the NPU DMA
+         * reads to the DDR addresses in the header. Golden outputs stay in
+         * the blob; copying them into the output workspace would let a
+         * missing store compare equal. The following dcache_flush writes
+         * this copy back before the DMA port reads it. */
+        {
+            const uint32_t *payload = cursor;
+            if (e[0] && e[29])
+                memcpy_32(e[29], payload, e[0]);             /* weights */
+            payload += e[0];
+            if (e[1] && e[30])
+                memcpy_32(e[30], payload, e[1]);             /* params */
+            payload += e[1];
+            if (e[2] && e[32])
+                memcpy_32(e[32], payload, e[2]);             /* layer-0 input */
+        }
+#endif
         cursor += e[0];  /* n_wgt */
         cursor += e[1];  /* n_param */
         cursor += e[2];  /* n_input */
@@ -2227,7 +2275,7 @@ static int run_chained_model(test_case_t *tc) {
         }
 
         npu[REG_IRQ_STATUS >> 2] = 0x7u;
-        npu[REG_CTRL >> 2] = CTRL_START;
+        npu_ctrl_start();
 
         {
             uint32_t timeout = 200000000u;
@@ -2402,7 +2450,7 @@ void main(void) {
         NPU_REG(REG_DMA_OUT_ADDR) = out_addr;
         dcache_flush();
 
-        NPU_REG(REG_CTRL) = CTRL_START;
+        npu_ctrl_start();
         dcache_flush();
 
         int ret = npu_wait_done();
@@ -2462,6 +2510,196 @@ void main(void) {
     while (1) {}
 #endif
 
+#ifdef FPGA_DEMO
+    /* BIOS memtest covers only the first 2 MiB. The blob and the NPU
+     * workspace sit above that, and the NPU CSR is reached across the
+     * sys/npu clock crossing. Check both before waiting on the doorbell. */
+    uart_puts("\n[DEMO] npu version ");
+    {
+        uint32_t ver = NPU_REG(REG_VERSION);
+        uart_put_hex32(ver);
+        uart_puts(" hw ");
+        uart_put_hex32(NPU_REG(REG_HW_CONFIG));
+        uart_putc('\n');
+        if (ver != 0x00010000u) {
+            uart_puts("[DEMO] NPU CSR FAIL\n");
+            while (1) {}
+        }
+    }
+    {
+        static const uint32_t probe_addr[] = { 0x40820000u, 0x41000000u };
+        uint32_t p;
+        for (p = 0; p < 2u; p++) {
+            volatile uint32_t *cell = (volatile uint32_t *)probe_addr[p];
+            uint32_t i;
+            for (i = 0; i < 16u; i++)
+                cell[i] = 0xA5A50000u ^ (probe_addr[p] + i);
+            flush_cpu_dcache();
+            for (i = 0; i < 16u; i++) {
+                if (cell[i] != (0xA5A50000u ^ (probe_addr[p] + i))) {
+                    uart_puts("[DEMO] DDR FAIL at 0x");
+                    uart_put_hex32(probe_addr[p]);
+                    uart_putc('\n');
+                    while (1) {}
+                }
+            }
+        }
+        uart_puts("[DEMO] DDR ok above 2MB\n");
+    }
+    {
+        uint32_t magic = *(volatile uint32_t *)BLOB_MODEL_BASE;
+        uint32_t tail_addr = BLOB_MODEL_BASE + (BLOB_MODEL_SIZE & ~3u) - 4u;
+        uint32_t tail = *(volatile uint32_t *)tail_addr;
+        uart_puts("[DEMO] blob magic ");
+        uart_put_hex32(magic);
+        uart_puts(" tail ");
+        uart_put_hex32(tail);
+        uart_putc('\n');
+        if (magic != BLOB_MAGIC) {
+            uart_puts("[DEMO] BLOB FAIL\n");
+            while (1) {}
+        }
+    }
+    /* First 64 KiB of DRAM holds this firmware. The doorbell sits just
+     * below the blob at 0x40010000 so a new picture can retrigger a run
+     * without rebooting into the DDR-training BIOS.
+     *   doorbell == 1  : full chained inference + golden verification
+     *   doorbell >= 2  : autonomous CMDQ FPS benchmark (1 warmup + N frames) */
+    volatile uint32_t *doorbell = (volatile uint32_t *)0x4000F000u;
+    uart_puts("[DEMO] blob 0x40010000, doorbell 0x4000F000\n");
+    uart_puts("[DEMO] waiting\n");
+    for (;;) {
+        uint32_t spin;
+        flush_cpu_dcache();
+        uint32_t cmd = *doorbell;
+        if (cmd == 0u) {
+            for (spin = 0; spin < 100000u; spin++) {}
+            continue;
+        }
+        if (cmd >= 2u) {
+            volatile uint32_t * const npu = (volatile uint32_t *)NPU_BASE_ADDR;
+            uint32_t n_frames = cmd;
+            uint64_t sum_cmdq = 0u;
+            uint64_t sum_total = 0u;
+            uint32_t min_cmdq = 0xFFFFFFFFu;
+            uint32_t max_cmdq = 0u;
+            int bench_err = 0;
+
+            TIMER0_EN = 0u;
+            TIMER0_LOAD = 0xFFFFFFFFu;
+            TIMER0_RELOAD = 0xFFFFFFFFu;
+            TIMER0_EN = 1u;
+
+            for (uint32_t f = 0u; f <= n_frames; f++) {
+                TIMER0_UPDATE_VALUE = 1u;
+                uint32_t t_tot0 = TIMER0_VALUE;
+
+                npu_reset_and_sync_shadow();
+                npu[REG_IRQ_STATUS >> 2] = 0xFu;
+                npu[REG_CMDQ_ADDR >> 2]  = (uint32_t)(uintptr_t)BAKED_STREAM_BASE;
+
+                TIMER0_UPDATE_VALUE = 1u;
+                uint32_t t_cq0 = TIMER0_VALUE;
+                npu[REG_CMDQ_CTRL >> 2]  = CMDQ_STATE_RST | CMDQ_START;
+
+                uint32_t timeout = 500000000u;
+                uint32_t cq_st = 0u;
+                while (timeout--) {
+                    cq_st = npu[REG_CMDQ_STATUS >> 2];
+                    if (cq_st & (CMDQ_ST_DONE | CMDQ_ST_ERR))
+                        break;
+                }
+                TIMER0_UPDATE_VALUE = 1u;
+                uint32_t t_end = TIMER0_VALUE;
+
+                if (!(cq_st & CMDQ_ST_DONE) || (cq_st & CMDQ_ST_ERR)) {
+                    uart_puts("[FPS] CMDQ ERROR/TIMEOUT cq_st=0x");
+                    uart_put_hex32(cq_st);
+                    uart_puts(" status=0x");
+                    uart_put_hex32(npu[REG_STATUS >> 2]);
+                    uart_puts(" err=0x");
+                    uart_put_hex32(npu[REG_ERROR_CODE >> 2]);
+                    uart_putc('\n');
+                    bench_err = 1;
+                    break;
+                }
+                if (f > 0u) {
+                    uint32_t dt_cq  = t_cq0 - t_end;
+                    uint32_t dt_tot = t_tot0 - t_end;
+                    sum_cmdq  += (uint64_t)dt_cq;
+                    sum_total += (uint64_t)dt_tot;
+                    if (dt_cq < min_cmdq) min_cmdq = dt_cq;
+                    if (dt_cq > max_cmdq) max_cmdq = dt_cq;
+                }
+            }
+            if (!bench_err) {
+                uint32_t avg_cq  = (uint32_t)(sum_cmdq / (uint64_t)n_frames);
+                uint32_t avg_tot = (uint32_t)(sum_total / (uint64_t)n_frames);
+                /* sys_clk = 100 MHz -> 100,000 ticks/ms; npu_clk = 50 MHz */
+                uint32_t ms_x100  = (uint32_t)(((uint64_t)avg_cq * 100u + 50000u) / 100000u);
+                uint32_t fps_x100 = (uint32_t)((10000000000ULL + ((uint64_t)avg_cq >> 1)) / (uint64_t)avg_cq);
+                uint32_t tms_x100 = (uint32_t)(((uint64_t)avg_tot * 100u + 50000u) / 100000u);
+                uint32_t tfps_x100 = (uint32_t)((10000000000ULL + ((uint64_t)avg_tot >> 1)) / (uint64_t)avg_tot);
+
+                uart_puts("\n[FPS] frames=");
+                uart_put_dec((int32_t)n_frames);
+                uart_puts(" avg_sys_cyc=");
+                uart_put_dec((int32_t)avg_cq);
+                uart_puts(" min=");
+                uart_put_dec((int32_t)min_cmdq);
+                uart_puts(" max=");
+                uart_put_dec((int32_t)max_cmdq);
+                uart_puts("\n[FPS] pure_cmdq=");
+                uart_put_dec((int32_t)(ms_x100 / 100u));
+                uart_putc('.');
+                if ((ms_x100 % 100u) < 10u) uart_putc('0');
+                uart_put_dec((int32_t)(ms_x100 % 100u));
+                uart_puts(" ms (");
+                uart_put_dec((int32_t)(fps_x100 / 100u));
+                uart_putc('.');
+                if ((fps_x100 % 100u) < 10u) uart_putc('0');
+                uart_put_dec((int32_t)(fps_x100 % 100u));
+                uart_puts(" FPS @ 50MHz NPU)\n[FPS] with_rst=");
+                uart_put_dec((int32_t)(tms_x100 / 100u));
+                uart_putc('.');
+                if ((tms_x100 % 100u) < 10u) uart_putc('0');
+                uart_put_dec((int32_t)(tms_x100 % 100u));
+                uart_puts(" ms (");
+                uart_put_dec((int32_t)(tfps_x100 / 100u));
+                uart_putc('.');
+                if ((tfps_x100 % 100u) < 10u) uart_putc('0');
+                uart_put_dec((int32_t)(tfps_x100 % 100u));
+                uart_puts(" FPS)\n");
+            }
+            *doorbell = 0u;
+            flush_cpu_dcache();
+            uart_puts("[DEMO] waiting\n");
+            continue;
+        }
+        global_err = 0;
+        int ret = run_chained_model(&tc);
+        if (ret < 0) {
+            uart_puts("\n  MODEL ABORTED\n");
+            global_err++;
+        } else if (ret > 0) {
+            uart_puts("\n  FAIL — ");
+            uart_put_dec(ret);
+            uart_puts(" total mismatches\n");
+            global_err++;
+        } else {
+            uart_puts("\n  ALL LAYERS PASSED\n");
+        }
+        uart_puts("\n========================================\n");
+        if (global_err == 0)
+            uart_puts("  RESULT: PASS\n");
+        else
+            uart_puts("  RESULT: FAIL\n");
+        uart_puts("========================================\n");
+        *doorbell = 0u;
+        flush_cpu_dcache();
+        uart_puts("[DEMO] waiting\n");
+    }
+#else
     int ret = run_chained_model(&tc);
     if (ret < 0) {
         uart_puts("\n  MODEL ABORTED\n");
@@ -2478,8 +2716,10 @@ void main(void) {
         uart_puts("\n  ALL LAYERS PASSED\n");
 #endif
     }
+#endif /* FPGA_DEMO */
 #endif /* !RUN_FC_TEST */
 
+#ifndef FPGA_DEMO
     /* Final result */
     uart_puts("\n========================================\n");
     if (global_err == 0) {
@@ -2494,4 +2734,7 @@ void main(void) {
     uart_puts("========================================\n");
 
     while (1) {}
+#else
+    while (1) {}
+#endif
 }

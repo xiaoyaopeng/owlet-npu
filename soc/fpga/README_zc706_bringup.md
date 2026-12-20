@@ -15,11 +15,19 @@ make synth-xc7
 #    Or 128-bit AXI4 DMA configuration
 make synth-xc7 DMA_BUS_WIDTH=128 DMA_BUS_PROTO=1
 
-# 2. Generate LiteX / Vivado project files for ZC706 (no Vivado installation required)
+# 2. Functional SoC simulation (Verilator). Logs and objects stay under soc/.
+make zc706-sim
+
+# 3. Generate the LiteX / Vivado project (no Vivado required)
 make zc706-gen                     # 32-bit shared Wishbone + 512 KiB BRAM
 make zc706-gen DMA_BUS_WIDTH=128   # Dual-tier 32-bit CPU + 128-bit wide BRAM
 
-# 3. Run full Vivado synthesis / P&R / bitstream generation (requires Vivado >= 2020.1)
+# 4. Vivado synthesis only. Stops after the post-synthesis checkpoint.
+#    Vivado 2020.1 through 2025.2, 30-day Enterprise license (XC7Z045).
+#    Does not place, route, or write a bitstream.
+make zc706-synth
+
+# 5. Later: full place, route and bitstream on that same Vivado
 make zc706-build
 ```
 
@@ -27,7 +35,11 @@ make zc706-build
 
 ---
 
-## 2. Xilinx 7-Series (`xc7`) Synthesis Results (Yosys 0.65, Zero Black Boxes)
+## 2. Xilinx 7-Series (`xc7`) Synthesis Results (Yosys, Zero Black Boxes)
+
+Current full-chip result after the v0.0.2 storage wrappers and constant-slice muxes (`ARRAY_SIZE=8`, `SPAD_KB=172`, 32-bit Wishbone, `-DTARGET_FPGA_XILINX`): **159,181 Yosys Est. LCs** (72.8% of the XC7Z045 218,600 LUT budget), **176 RAMB36E1**, **159 DSP48E1**, `check` reports 0 problems. The design fits ZC706 on the Yosys estimate. Vivado `LUT6_2` packing is still expected to come in lower.
+
+The table below is the **pre-optimization baseline** kept for comparison. Do not use it as the current fit.
 
 Configuration: `ARRAY_SIZE=8`, `MAC_LANES=64`, `PPU_LANES=16`, `SPAD_KB=172` (`160 KiB` unified `10x16 KiB` elastic pool + `12 KiB PARAM`), `ACC_WIDTH=44`, `DMA_BUS_WIDTH=32`, `DMA_BUS_PROTO=0`, `-DSYNTHESIS`.
 
@@ -58,30 +70,52 @@ Configuration: `ARRAY_SIZE=8`, `MAC_LANES=64`, `PPU_LANES=16`, `SPAD_KB=172` (`1
 
 ---
 
-## 3. Target FPGA Device Fit & LUT Optimization Roadmap
+## 3. Target FPGA Device Fit
 
-| Target Device / Board | Available LUT | Available FF | Available BRAM36 | Available DSP | Owlet NPU Utilization (Yosys `xc7` Baseline) |
+| Target Device / Board | Available LUT | Available FF | Available BRAM36 | Available DSP | Owlet NPU Utilization (Yosys `xc7`, v0.0.2) |
 |-----------------------|--------------:|-------------:|-----------------:|--------------:|----------------------------------------------|
-| **Xilinx VCU118 (`XCVU9P`)** | `1,182,240` | `2,364,480` | `2,160` | `6,840` | Est. LCs `26.5%`, FF `1.7%`, BRAM `8.1%`, DSP `2.3%` — **fits as-is** |
-| **Xilinx KCU116 / KU115 (`XCKU115`)** | `663,360` | `1,326,720` | `2,160` | `5,520` | Est. LCs `47.2%`, FF `3.0%`, BRAM `8.1%`, DSP `2.9%` — **fits as-is** |
-| **Xilinx ZCU106 (`XCZU7EV`)** | `230,400` | `460,800` | `312` (+`96` URAM) | `1,728` | FF `8.6%`, BRAM `56.4%`, DSP `9.2%`; LUTs require Vivado synthesis + LUT optimization below |
-| **Xilinx ZC706 (`XC7Z045-2FFG900`)** | `218,600` | `437,200` | `545` | `900` | FF `9.1%`, BRAM `32.3%`, DSP `17.7%`; LUTs require Vivado synthesis + LUT optimization below |
+| **Xilinx VCU118 (`XCVU9P`)** | `1,182,240` | `2,364,480` | `2,160` | `6,840` | Est. LCs `13.5%`, BRAM `8.1%`, DSP `2.3%` — **fits** |
+| **Xilinx KCU116 / KU115 (`XCKU115`)** | `663,360` | `1,326,720` | `2,160` | `5,520` | Est. LCs `24.0%`, BRAM `8.1%`, DSP `2.9%` — **fits** |
+| **Xilinx ZCU106 (`XCZU7EV`)** | `230,400` | `460,800` | `312` (+`96` URAM) | `1,728` | Est. LCs `69.1%`, BRAM `56.4%`, DSP `9.2%` — **fits on the Yosys estimate** |
+| **Xilinx ZC706 (`XC7Z045-2FFG900`)** | `218,600` | `437,200` | `545` | `900` | Est. LCs `72.8%` (`159,181`), BRAM `32.3%` (`176`), DSP `17.7%` (`159`) — **fits; M0 pinout is filled** |
 
-### Actionable LUT Bottlenecks for Mid-Range Devices (`XC7Z045` / `XCZU7EV`)
-
-The per-module breakdown shows that **`88.5%` of total LUTs** come from just three wide-bus multiplexer structures (while `npu_ctrl + npu_csr + npu_dma x2 + npu_ppu x16 + npu_cmdq + npu_sram + npu_top` combined total only `42,482` LUTs):
-
-1. **`npu_compute` (`216,165` LUTs)**: per-lane dynamic 512-bit byte-alignment shifters replicated `64 x 3` times inside `g_row_lanes` for `wrow_mem / avec_mem / abuf_mem` writes, plus the `64:1` `abuf_rd_w` read crossbar. Sharing a single 512-bit byte-barrel rotator before `g_row_lanes` removes ~100k LUTs without changing cycle behavior.
-2. **`npu_sram_wide` (`6,099 x 10 = 60,990` LUTs)** + **`npu_act_pool` (`48,937` LUTs)**: each `16 KiB` bank currently replicates its own 512-bit subbank word-rotation network, stacked behind a 10-bank 512-bit crossbar. Hoisting word rotation into `npu_act_pool` (3 shared rotators for IFM/OFM/WGT instead of 10 per-bank copies) cuts SRAM wrapper LUTs by >60%.
-3. **Vivado vs Yosys LUT packing**: Yosys `synth_xilinx` without `LUT6_2` dual-output packing is typically `1.3x–1.5x` larger in LUT count than Vivado `synth_design` on wide mux networks.
+The shared byte rotators, target-platform memories, and constant-slice muxes that used to be listed here as future work landed in v0.0.2. The per-module table in section 2 is the baseline from before that work. Yosys still does not pack `LUT6_2`, so a Vivado run on the same netlist should report fewer LUTs than 159,181.
 
 ---
 
 ## 4. ZC706 Staged Bring-up Plan
 
-### M0: BRAM-only Minimal Bring-up
-- **Configuration**: VexRiscv + Owlet NPU (`sim_ddr_bridge=False`) + UART + `512 KiB` BRAM main RAM @ `100 MHz` (`zc706_npu.py`).
-- **Pins required**: `clk200_p/n`, `serial_tx/rx`, `cpu_reset`, `user_led` (fill in `TODO-VERIFY` pins in `xilinx_zc706.py` from the official Xilinx ZC706 Master XDC / UG954 before running `make zc706-build`).
+### Board demo: DDR3, JTAG in, JTAG console
+- **Clocks**: the board oscillator is 200 MHz. The CPU, UART, JTAGBone and DDR controller run at 100 MHz, which produces a 400 MHz CK (DDR3-800). The NPU is in its own 50 MHz domain. NPU RTL is not modified for this step. LED0 lights while the PLL is locked.
+- **Memory**: PL DDR3 SODIMM (`MT8JTF12864`, 1 GiB) replaces the BRAM main RAM. The CPU is VexRiscv (`standard`, RV32IM). Main RAM stays at `0x40000000`, which is the address the firmware already uses. There is no L2 cache, so a JTAG write is visible to the NPU DMA port after the CPU flushes its data cache.
+- **Console**: LiteX UART crossover on the PROG JTAG port. Start `litex_server --jtag --jtag-config openocd_zc706.cfg --jtag-chain 1`, then `litex_term crossover --csr-csv build/xilinx_zc706/csr.csv`. The on-board USB-UART and the JA Pmod are unused.
+- **Load path**: BIOS in ROM trains DDR and stops at the `litex>` prompt. `load_ddr.py` writes three things over the PROG-port JTAGBone: firmware at `0x40000000`, the model blob at `0x40010000`, and a doorbell `1` at `0x4000F000`. On the JTAG console, `boot 0x40000000` starts the firmware. It runs the blob and prints `RESULT`. Writing `1` to the doorbell reruns chained verification; writing `N >= 2` runs `1` warmup + `N` timed autonomous `CMDQ` frames measured on-chip with 100 MHz `timer0` without retraining DDR.
+- **Build**: `make zc706-build` (128-bit DMA, `--sys-clk-freq 100e6`, `--npu-clk-freq 50e6`).
+
+### On-Board Verification Results (ZC706 Silicon, 50 MHz NPU / 100 MHz SoC)
+- **Implementation**: Vivado place-and-route closed all timing constraints (`WNS +1.380 ns` on 100 MHz `sys_clk`, `+1.461 ns` on 50 MHz `npu_clk`, `WHS +0.059 ns`, 0 routing errors).
+- **DDR3-800 Bring-up**: 1 GiB 64-bit SODIMM passed write leveling, write latency calibration, DQ-DQS training, and read leveling across all 8 byte lanes (`m0`–`m7`), followed by `Memtest OK` (2.0 MiB).
+- **End-to-End INT8 Inference (Autonomous `CMDQ`, 1 warmup + 5 timed frames on 100 MHz `timer0`)**:
+
+| Public Model | Input | Layers | Golden Check | Latency (`pure_cmdq`) | Throughput (50 MHz NPU) |
+|--------------|-------|-------:|--------------|----------------------:|------------------------:|
+| **YOLO-Tiny** (`model_c_int8`) | `416x416` | 17 | **PASS** (17/17 bit-exact) | `397.16 ms` | **2.52 FPS** |
+| **MobileNetV2** (`model_s_int8`) | `224x224` | 64 (9 super-blocks) | **PASS** (1,000 logits bit-exact) | `297.21 ms` | **3.36 FPS** |
+| **ResNet-18** (`model_e_int8`) | `224x224` | 31 | **PASS** (1,000 logits bit-exact) | `1407.40 ms` | **0.71 FPS** |
+
+### M0 notes (superseded by the DDR demo)
+- **Configuration**: VexRiscv + Owlet NPU (`sim_ddr_bridge=False`) + UART. `CPU_RESET` (active-high) resets the PLL. LED0 lights while the PLL is locked.
+- **Pins** in `xilinx_zc706.py` (M0 set; DDR3 stays out until M1):
+
+| Signal | Pin | IOSTANDARD | Board net |
+|--------|-----|------------|-----------|
+| `clk200_p` / `clk200_n` | H9 / G9 | DIFF_SSTL15 | Fixed 200 MHz SYSCLK, bank 33 (1.5 V) |
+| `serial_tx` / `serial_rx` | AB21 / AK21 | LVCMOS25 | JA Pmod pin 3 / pin 2 |
+| `cpu_reset` | A8 | LVCMOS15 | PL CPU_RESET, active-high |
+| `user_led0` | Y21 | LVCMOS25 | GPIO LED 0, on when MMCM locked |
+
+- **Console**: the on-board USB-UART bridge is connected to PS MIO and does not reach the PL. Use a USB-UART Pmod on JA (pin 2 = FPGA RX, pin 3 = FPGA TX, GND on pin 5). LiteX `--uart-name=crossover` plus JTAG is the other console path and does not use these pins.
+- **This step**: `make zc706-sim`, then `make zc706-synth` on Vivado 2020.1 through 2025.2 with the 30-day Enterprise license. Synthesis writes a checkpoint and utilization report under `soc/fpga/build/` and stops. Place-and-route is `make zc706-build`, later.
 - **Pass criteria**: Upload single-layer Conv2D test over UART -> NPU completes via CSR/IRQ -> output matches `csim` bit-exact and `PERF_CNT` matches Verilator simulation cycle-for-cycle.
 
 ### M1: LiteDRAM DDR3 Full-Network Execution

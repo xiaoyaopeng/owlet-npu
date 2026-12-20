@@ -13,7 +13,8 @@ ARCH    = -march=rv32im -mabi=ilp32
 
 CFLAGS  = $(ARCH) -Os -Wall -Wextra -ffreestanding -nostdlib -nostartfiles $(DEFINES)
 ASFLAGS = $(ARCH) -ffreestanding -nostdlib
-LDFLAGS = $(ARCH) -nostdlib -nostartfiles -Wl,-T,linker.ld -Wl,--gc-sections
+LINKER  ?= linker.ld
+LDFLAGS = $(ARCH) -nostdlib -nostartfiles -Wl,-T,$(LINKER) -Wl,--gc-sections
 
 SRCS_C = main.c
 SRCS_S = start.S
@@ -62,6 +63,10 @@ DEFINES += -DPERF_ONLY
 endif
 ifeq ($(PERF_HIST),1)
 DEFINES += -DPERF_HIST
+endif
+ifeq ($(FPGA_DEMO),1)
+DEFINES += -DFPGA_DEMO
+override LINKER := linker_fpga.ld
 endif
 DEFINES += -DRUN_MODEL_GENERIC -DMODEL_LABEL=\"$(MODEL)\"
 ifeq ($(findstring model_c,$(MODEL)),model_c)
@@ -113,5 +118,10 @@ $(MAIN_RAM_INIT): $(TARGET).bin $(TEST_DATA_BIN) build_main_ram.py
 clean:
 	rm -f *.o *.elf *.bin *.hex *.dis $(TEST_DATA_BIN) $(MAIN_RAM_INIT) $(TEST_DATA_H)
 
-.PHONY: all clean FORCE
+# DDR-resident image. Loaded over JTAG at 0x40000000 after the BIOS prompt.
+fpga-bin:
+	rm -f main.o start.o firmware.elf firmware.bin
+	$(MAKE) firmware.bin FPGA_DEMO=1 DMA_BUS_WIDTH=128 MODEL=$(MODEL)
+
+.PHONY: all clean FORCE fpga-bin
 FORCE:

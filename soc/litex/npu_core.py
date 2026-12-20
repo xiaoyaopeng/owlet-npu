@@ -5,6 +5,7 @@ Instantiates npu_top.v as a Wishbone peripheral with DMA master and IRQ.
 
 import os
 from migen import *
+from migen.genlib.cdc import MultiReg
 from litex.soc.interconnect import wishbone
 from litex.soc.interconnect.csr_eventmanager import EventManager, EventSourceLevel
 
@@ -15,7 +16,7 @@ SOC_SIM_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../sim"))
 
 
 class NPUCore(Module):
-    def __init__(self, platform, dma_bus_width=32, sim_ddr_bridge=True):
+    def __init__(self, platform, dma_bus_width=32, sim_ddr_bridge=True, clk_domain="sys"):
         if dma_bus_width not in (32, 64, 128):
             raise ValueError(f"Unsupported dma_bus_width={dma_bus_width}; must be 32, 64, or 128")
         word_shift = {32: 2, 64: 3, 128: 4}[dma_bus_width]
@@ -36,9 +37,15 @@ class NPUCore(Module):
         self.ev.done = EventSourceLevel()
         self.ev.finalize()
 
-        # Internal IRQ wire from NPU
+        # Internal IRQ wire from NPU. When the NPU clock is not sys, synchronize
+        # the level into the CPU domain before the event manager samples it.
         irq_signal = Signal()
-        self.comb += self.ev.done.trigger.eq(irq_signal)
+        if clk_domain == "sys":
+            self.comb += self.ev.done.trigger.eq(irq_signal)
+        else:
+            irq_sys = Signal()
+            self.specials += MultiReg(irq_signal, irq_sys, odomain="sys")
+            self.comb += self.ev.done.trigger.eq(irq_sys)
 
         # --- Address conversion ---
         # NPU slave: LiteX sends 30-bit word addr, NPU expects 12-bit byte addr
@@ -65,8 +72,8 @@ class NPUCore(Module):
         self.specials += Instance("npu_top",
             p_DMA_DATA_W = dma_bus_width,
             # Clock & Reset
-            i_clk     = ClockSignal(),
-            i_rst_n   = ~ResetSignal(),
+            i_clk     = ClockSignal(clk_domain),
+            i_rst_n   = ~ResetSignal(clk_domain),
 
             # Wishbone Slave (CSR)
             i_wb_slv_cyc_i = wb_slv.cyc,

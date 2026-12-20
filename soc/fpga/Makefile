@@ -6,7 +6,9 @@
 #   make synth-xc7 DMA_BUS_WIDTH=128 DMA_BUS_PROTO=1  # 128-bit AXI4 synthesis
 #   make zc706-gen                         # Generate ZC706 LiteX/Vivado project (no Vivado needed)
 #   make zc706-gen DMA_BUS_WIDTH=128       # Generate ZC706 dual-tier 128-bit BRAM SoC
-#   make zc706-build                       # Full Vivado bitstream build (requires Vivado)
+#   make zc706-sim                         # Verilator SoC simulation (outputs stay under soc/)
+#   make zc706-synth                       # Vivado synthesis only (2020.1 through 2025.2)
+#   make zc706-build                       # Full Vivado bitstream build (later; same Vivado)
 #   make clean                             # Remove generated logs & build outputs
 
 ARRAY_SIZE    ?= 8
@@ -14,7 +16,13 @@ SPAD_KB       ?= 172
 ACC_WIDTH     ?= 44
 DMA_BUS_WIDTH ?= 32
 DMA_BUS_PROTO ?= 0
+# CPU and DDR controller. 100 MHz -> DDR3-800 (400 MHz CK). The NPU clock
+# is separate; DDR3 will not lock if that CK is produced from a 50 MHz sys clock.
 SYS_CLK_FREQ  ?= 100e6
+NPU_CLK_FREQ  ?= 50e6
+# One Vivado process. Keep it off the full CPU quota.
+VIVADO_MAX_THREADS ?= 4
+GATEWARE      := build/xilinx_zc706/gateware
 
 DMA_PROTO_FLAG = $(if $(filter 1 axi4,$(DMA_BUS_PROTO)),-DDMA_AXI4 -DDMA_BUS_PROTO=1,-DDMA_BUS_PROTO=0)
 HW_DEFINES     = -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
@@ -22,7 +30,7 @@ HW_DEFINES     = -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(A
 
 SYNTH_LOG     ?= synth_xc7_w$(DMA_BUS_WIDTH)_p$(DMA_BUS_PROTO).log
 
-.PHONY: synth-xc7 zc706-gen zc706-build clean
+.PHONY: synth-xc7 zc706-gen zc706-sim zc706-synth zc706-build clean
 
 synth-xc7:
 	@echo "Running Yosys Xilinx 7-Series (xc7) synthesis (BUS_W=$(DMA_BUS_WIDTH), PROTO=$(DMA_BUS_PROTO))..."
@@ -34,10 +42,34 @@ synth-xc7:
 
 zc706-gen:
 	python3 zc706_npu.py --build --no-compile-gateware --no-compile-software \
-		--sys-clk-freq $(SYS_CLK_FREQ) --dma-bus-width $(DMA_BUS_WIDTH)
+		--sys-clk-freq $(SYS_CLK_FREQ) --npu-clk-freq $(NPU_CLK_FREQ) \
+		--dma-bus-width 128 \
+		--vivado-max-threads $(VIVADO_MAX_THREADS)
+
+zc706-sim:
+	OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
+		$(MAKE) -C ../sim run DMA_BUS_WIDTH=$(DMA_BUS_WIDTH)
+
+zc706-synth: zc706-gen
+	python3 vivado_synth_only.py $(GATEWARE)/xilinx_zc706.tcl
+	@command -v vivado >/dev/null 2>&1 || { \
+		echo "Vivado is not on PATH."; \
+		echo "Install Vivado 2020.1 through 2025.2 with the 30-day Enterprise license, then re-run make zc706-synth."; \
+		echo "Synthesis-only script is ready: $(GATEWARE)/xilinx_zc706_synth_only.tcl"; \
+		exit 1; }
+	@version=$$(vivado -version | head -n 1); \
+	echo "$$version"; \
+	case "$$version" in \
+		*v2026*|*v2027*|*v2028*|*v2029*) \
+			echo "zc706-synth expects Vivado 2025.2 or earlier."; \
+			exit 1 ;; \
+	esac
+	cd $(GATEWARE) && vivado -mode batch -source xilinx_zc706_synth_only.tcl
 
 zc706-build:
-	python3 zc706_npu.py --build --sys-clk-freq $(SYS_CLK_FREQ) --dma-bus-width $(DMA_BUS_WIDTH)
+	python3 zc706_npu.py --build --sys-clk-freq $(SYS_CLK_FREQ) --npu-clk-freq $(NPU_CLK_FREQ) \
+		--dma-bus-width 128 \
+		--vivado-max-threads $(VIVADO_MAX_THREADS)
 
 clean:
 	rm -rf build synth_xc7_*.log

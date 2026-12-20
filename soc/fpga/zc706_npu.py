@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
-ZC706 FPGA target for Owlet NPU (M0: BRAM-only bring-up).
+ZC706 FPGA target for Owlet NPU.
 
-SoC: VexRiscv + Owlet NPU (CSR slave @ 0x8000_0000 + DMA master + IRQ) + UART + BRAM main RAM.
+CPU, UART, JTAGBone and the DDR3 controller run at 100 MHz so the SODIMM
+sees a 400 MHz CK (DDR3-800, the slowest rate whose DLL still locks).
+The NPU stays in its own 50 MHz domain. NPU RTL is unchanged.
 
-Generate Vivado project & synthesizable Verilog (no Vivado required):
     cd soc/fpga
-    python3 zc706_npu.py --build --no-compile-gateware --no-compile-software
+    make zc706-build
 
-Full Vivado bitstream build & JTAG load (on a machine with Vivado >= 2020.1):
-    cd soc/fpga
-    python3 zc706_npu.py --build --load
-
-M1 adds LiteDRAM DDR3 (see xilinx_zc706.py TODO-M1) for full-network runs.
+JTAG on the board PROG port is both the console and the path that writes
+the model blob into DDR. See load_ddr.py.
 """
 
 import os
@@ -26,108 +24,133 @@ from litex.soc.interconnect import wishbone
 from litex.soc.integration.soc import SoCRegion
 from litex.soc.integration.soc_core import SoCCore
 from litex.soc.integration.builder import Builder
-from litex.soc.cores.clock import S7MMCM
+from litex.soc.cores.clock import S7MMCM, S7IDELAYCTRL
+
+from litedram.modules import MT8JTF12864
+from litedram.phy import s7ddrphy
+from litedram.frontend.wishbone import LiteDRAMWishbone2Native
 
 from xilinx_zc706 import Platform
 from npu_core import NPUCore
+from wb_cdc import WishboneCDC
 
 
-# CRG: 200 MHz LVDS in -> MMCM -> sys_clk_freq (default 100 MHz) ----------------------------------
+# CRG: 200 MHz board clock -> 100 MHz sys, 400 MHz DDR PHY, 50 MHz NPU --------
 
 class CRG(Module):
-    def __init__(self, platform, sys_clk_freq=100e6):
+    def __init__(self, platform, sys_clk_freq, npu_clk_freq):
+        self.rst = Signal()
         self.clock_domains.cd_sys = ClockDomain()
+        self.clock_domains.cd_sys4x = ClockDomain()
+        self.clock_domains.cd_idelay = ClockDomain()
+        self.clock_domains.cd_npu = ClockDomain()
+
         clk200 = platform.request("clk200")
-        self.submodules.mmcm = mmcm = S7MMCM(speedgrade=-2)
-        mmcm.register_clkin(clk200, 200e6)
-        mmcm.create_clkout(self.cd_sys, sys_clk_freq)
-        platform.add_false_path_constraints(
-            self.cd_sys.clk,
-            platform.lookup_request("cpu_reset", loose=True),
-        )
+        # ZC706 SW13 is active-high: the pin is pulled down and goes high
+        # while the button is pressed. PLL reset is active-high.
+        rst = platform.request("cpu_reset")
+
+        # MMCM, not the PLL: a PLL solution for these four clocks lands the
+        # VCO at 1600 MHz, which is outside the -2 MMCM range and at the
+        # edge of this Zynq speed grade. The MMCM solver stays at or below
+        # 1440 MHz.
+        self.submodules.pll = pll = S7MMCM(speedgrade=-2)
+        self.comb += pll.reset.eq(rst | self.rst)
+        pll.register_clkin(clk200, 200e6)
+        pll.create_clkout(self.cd_sys, sys_clk_freq)
+        pll.create_clkout(self.cd_sys4x, 4 * sys_clk_freq)
+        pll.create_clkout(self.cd_idelay, 200e6)
+        pll.create_clkout(self.cd_npu, npu_clk_freq)
+        platform.add_false_path_constraints(self.cd_sys.clk, pll.clkin)
+        platform.add_false_path_constraints(self.cd_sys.clk, self.cd_npu.clk)
+
+        self.submodules.idelayctrl = S7IDELAYCTRL(self.cd_idelay)
+
+        # LED0 on while the PLL is locked.
+        self.comb += platform.request("user_led", 0).eq(pll.locked)
 
 
 # SoC ----------------------------------------------------------------------------------------------
 
 class ZC706NPUSoC(SoCCore):
-    def __init__(self, platform, sys_clk_freq=100e6, dma_bus_width=32, **kwargs):
+    def __init__(self, platform, sys_clk_freq=100e6, npu_clk_freq=50e6,
+                 dma_bus_width=128, **kwargs):
         if dma_bus_width not in (32, 64, 128):
             raise ValueError(f"Unsupported dma_bus_width={dma_bus_width}; must be 32, 64, or 128")
 
-        # M0: 512 KiB BRAM main RAM for single-layer / small bring-up tests.
-        # XC7Z045 provides 545 RAMB36E1 (~19.6 Mb); 512 KiB uses 128 RAMB36E1.
-        main_ram_size = 512 * 1024
-
+        # JTAGBone is how the host writes the model blob into DDR.
+        kwargs["with_jtagbone"] = True
         kwargs.setdefault("cpu_type", "vexriscv")
         kwargs.setdefault("cpu_variant", "standard")
-        kwargs.setdefault("integrated_rom_size", 64 * 1024)
+        # BIOS trains the DDR PHY and has to fit in ROM. 128 KiB leaves room
+        # for the LiteDRAM init code on top of the usual LiteX BIOS.
+        kwargs.setdefault("integrated_rom_size", 128 * 1024)
         kwargs.setdefault("integrated_sram_size", 8 * 1024)
-        if dma_bus_width == 32:
-            kwargs.setdefault("integrated_main_ram_size", main_ram_size)
-        else:
-            kwargs["integrated_main_ram_size"] = 0
+        kwargs["integrated_main_ram_size"] = 0
         kwargs.setdefault("ident", "Owlet NPU ZC706 SoC")
+        # Console over the PROG JTAG bridge. Force this: the LiteX parser
+        # otherwise passes uart_name="serial" and the JA pins stay the console.
+        kwargs["uart_name"] = "crossover"
+        kwargs.setdefault("uart_baudrate", 115200)
 
         SoCCore.__init__(
             self,
             platform,
-            clk_freq = int(sys_clk_freq),
+            clk_freq=int(sys_clk_freq),
             **kwargs,
         )
 
-        # Clock & Reset Generator
-        self.submodules.crg = CRG(platform, sys_clk_freq)
+        self.submodules.crg = CRG(platform, sys_clk_freq, npu_clk_freq)
 
-        # Owlet NPU Peripheral (direct synthesizable Wishbone master, no sim DDR bridge)
+        # DDR3-800: controller clock is sys (100 MHz), PHY clock is sys4x.
+        # No L2 cache: JTAG writes and the NPU DMA port must both see DRAM,
+        # not a line that is still sitting in a cache.
+        self.submodules.ddrphy = s7ddrphy.K7DDRPHY(
+            platform.request("ddram"),
+            memtype="DDR3",
+            nphases=4,
+            sys_clk_freq=sys_clk_freq,
+        )
+        self.add_sdram(
+            "sdram",
+            phy=self.ddrphy,
+            module=MT8JTF12864(sys_clk_freq, "1:4"),
+            l2_cache_size=0,
+        )
+
         if hasattr(platform.toolchain, "pre_synthesis_commands"):
             platform.toolchain.pre_synthesis_commands.append(
-                "set_property verilog_define {TARGET_FPGA_XILINX=1} [current_fileset]"
+                "set_property verilog_define {{TARGET_FPGA_XILINX=1}} [current_fileset]"
             )
         self.submodules.npu = npu = NPUCore(
             platform,
             dma_bus_width=dma_bus_width,
             sim_ddr_bridge=False,
+            clk_domain="npu",
         )
 
-        # NPU CSR slave @ 0x8000_0000 (4 KiB)
+        # CPU CSR bus is in the sys domain. The NPU slave is in the npu domain.
+        csr_bus = wishbone.Interface(data_width=32, adr_width=30)
+        self.submodules.npu_csr_cdc = WishboneCDC(csr_bus, npu.wb_slave, "sys", "npu")
         self.bus.add_slave(
             "npu",
-            npu.wb_slave,
+            csr_bus,
             region=SoCRegion(origin=0x8000_0000, size=0x1000, cached=False),
         )
 
-        # NPU DMA master -> main RAM
-        if dma_bus_width == 32:
-            self.bus.add_master("npu_dma", master=npu.wb_master)
-        else:
-            # Dual-tier bus: 32-bit CPU control bus + wide (64/128-bit) memory bus
-            word_shift = {64: 3, 128: 4}[dma_bus_width]
-            wide_adr_w = 32 - word_shift
-
-            cpu_ram_bus  = wishbone.Interface(data_width=32, adr_width=30)
-            cpu_wide_raw = wishbone.Interface(data_width=dma_bus_width, adr_width=wide_adr_w)
-            cpu_wide_bus = wishbone.Interface(data_width=dma_bus_width, adr_width=wide_adr_w, bursting=True)
-            wide_ram_bus = wishbone.Interface(data_width=dma_bus_width, adr_width=wide_adr_w, bursting=True)
-
-            self.submodules.cpu_ram_up = wishbone.UpConverter(cpu_ram_bus, cpu_wide_raw)
-            self.comb += [
-                cpu_wide_raw.connect(cpu_wide_bus, omit={"cti", "bte"}),
-                cpu_wide_bus.cti.eq(0),
-                cpu_wide_bus.bte.eq(0),
-            ]
-            self.submodules.main_ram = wishbone.SRAM(
-                main_ram_size, bus=wide_ram_bus, init=[], name="main_ram"
+        # NPU DMA master stays in the npu domain. LiteDRAM crosses into sys.
+        dma_port = self.sdram.crossbar.get_port(
+            data_width=dma_bus_width,
+            clock_domain="npu",
+        )
+        self.submodules.npu_dma = ClockDomainsRenamer("npu")(
+            LiteDRAMWishbone2Native(
+                wishbone=npu.wb_master,
+                port=dma_port,
+                base_address=self.bus.regions["main_ram"].origin,
             )
-            self.submodules.main_ram_arb = wishbone.Arbiter(
-                [cpu_wide_bus, npu.wb_master], wide_ram_bus
-            )
-            self.bus.add_slave(
-                "main_ram",
-                cpu_ram_bus,
-                region=SoCRegion(origin=self.mem_map["main_ram"], size=main_ram_size, mode="rwx"),
-            )
+        )
 
-        # NPU IRQ
         self.irq.add("npu")
 
 
@@ -136,18 +159,21 @@ def main():
 
     parser = LiteXArgumentParser(
         platform=Platform,
-        description="Owlet NPU on Xilinx ZC706 (M0 BRAM-only bring-up)",
+        description="Owlet NPU on Xilinx ZC706 (DDR3 + JTAGBone, NPU at 50 MHz)",
     )
     parser.add_target_argument("--sys-clk-freq", default=100e6, type=float,
-                               help="System clock frequency in Hz (default: 100e6)")
-    parser.add_target_argument("--dma-bus-width", default=32, type=int, choices=[32, 64, 128],
-                               help="NPU DMA Wishbone data width in bits (default: 32)")
+                               help="CPU / DDR controller clock (default: 100e6, DDR3-800)")
+    parser.add_target_argument("--npu-clk-freq", default=50e6, type=float,
+                               help="NPU clock (default: 50e6)")
+    parser.add_target_argument("--dma-bus-width", default=128, type=int, choices=[32, 64, 128],
+                               help="NPU DMA Wishbone data width in bits (default: 128)")
     args = parser.parse_args()
 
     platform = Platform()
     soc = ZC706NPUSoC(
         platform,
         sys_clk_freq=args.sys_clk_freq,
+        npu_clk_freq=args.npu_clk_freq,
         dma_bus_width=args.dma_bus_width,
         **parser.soc_argdict,
     )
