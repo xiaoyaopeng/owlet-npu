@@ -93,6 +93,9 @@ The shared byte rotators, target-platform memories, and constant-slice muxes tha
 - **Build**: `make zc706-build` (128-bit DMA, `--sys-clk-freq 100e6`, `--npu-clk-freq 50e6`).
 
 ### On-Board Verification Results (ZC706 Silicon, 50 MHz NPU / 100 MHz SoC)
+
+![ZC706 board running the NPU SoC over the on-board JTAG port](zc706_bringup.jpg)
+
 - **Implementation**: Vivado place-and-route closed all timing constraints (`WNS +1.380 ns` on 100 MHz `sys_clk`, `+1.461 ns` on 50 MHz `npu_clk`, `WHS +0.059 ns`, 0 routing errors).
 - **DDR3-800 Bring-up**: 1 GiB 64-bit SODIMM passed write leveling, write latency calibration, DQ-DQS training, and read leveling across all 8 byte lanes (`m0`–`m7`), followed by `Memtest OK` (2.0 MiB).
 - **End-to-End INT8 Inference (Autonomous `CMDQ`, 1 warmup + 5 timed frames on 100 MHz `timer0`)**:
