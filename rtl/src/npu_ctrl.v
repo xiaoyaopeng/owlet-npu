@@ -91,7 +91,11 @@ module npu_ctrl #(
 
     // ─── DMA Bank Select (explicit, replaces address compare in npu_top) ───
     output reg  [1:0]   dma_sram_sel,    // 0=weight, 1=IFM, 2=param, 3=OFM
+`ifdef TARGET_FPGA_XILINX
+    (* max_fanout = 32 *) output reg act_role_swap, // 1 = IFM/OFM physical banks swapped (fused reuse)
+`else
     output reg          act_role_swap,   // 1 = IFM/OFM physical banks swapped (fused reuse)
+`endif
 
     // ─── Layer Configuration (from CSR register file) ───
     input  wire [31:0]  cfg_dma_in_addr,
@@ -972,8 +976,26 @@ module npu_ctrl #(
     wire [31:0] store_group_off_bytes = sh_esz32({16'd0, store_group_base_ch}, cfg_int16);
     wire [15:0] cur_store_pw          = (tile_out_w_actual != 0) ? tile_out_w_actual
                                       : cur_is_last_x ? cfg_tile_tail_hw[31:16] : cfg_tile_w;
-    wire [31:0] gm_xfer_words32       = sh_esz32(mul24x7({8'd0, cur_store_pw}, store_group_nch[6:0]), cfg_int16) >> 2;
-    wire [15:0] prep_store_xfer_words = group_major_en ? gm_xfer_words32[15:0] : tile_out_words;
+    // 2-stage continuous pipeline for group-major transfer word count:
+    // cur_store_pw and store_group_nch are stable throughout tile compute
+    // (>= 9 cycles before tile_done/compute_done), eliminating the 4.5 ns
+    // combinational 24x7 multiplier across u_compute -> u_ctrl.
+    reg  [15:0] r_gm_pw;
+    reg  [6:0]  r_gm_nch;
+    reg  [15:0] r_gm_xfer_words;
+    wire [31:0] gm_xfer_words32_r     = sh_esz32(mul24x7({8'd0, r_gm_pw}, r_gm_nch), cfg_int16) >> 2;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            r_gm_pw         <= 16'd0;
+            r_gm_nch        <= 7'd0;
+            r_gm_xfer_words <= 16'd0;
+        end else begin
+            r_gm_pw         <= cur_store_pw;
+            r_gm_nch        <= store_group_nch[6:0];
+            r_gm_xfer_words <= gm_xfer_words32_r[15:0];
+        end
+    end
+    wire [15:0] prep_store_xfer_words = group_major_en ? r_gm_xfer_words : tile_out_words;
     wire [15:0] prep_tile_row_len     = (tile_out_w_actual != 0) ? actual_tile_out_row_words
                                                                  : tile_out_words;
 

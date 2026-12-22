@@ -1885,9 +1885,8 @@ module npu_compute #(
                     && pool_cfg_sh == 4'd2 && pool_cfg_sw == 4'd2
                     && cfg_pad_top == 8'd0 && cfg_pad_left == 8'd0)));
     wire        pv_fast_path_w  = (state == S_POOL_SETUP) && pv_vec_ok_r && pv_fast_cache_hit_r;
-    wire        pv_param_done_w = (state == S_POOL_VEC_PARAM) && pc_rd_pipe[1]
-                               && (cache_cap < {4'd0, pv_tgt_r})
-                               && (cache_cap + 9'd1 >= {4'd0, pv_tgt_r});
+    reg         pv_cap_last_r;
+    wire        pv_param_done_w = (state == S_POOL_VEC_PARAM) && pc_rd_pipe[1] && pv_cap_last_r;
     wire        pv_racc_acc_w   = pv_smp_act_w && (!pv_f_bend[4] || pv_smp_div_w);
     wire        pv_racc_clr_w   = pv_fast_path_w || pv_param_done_w
                                || pv_smp_snap_w || pv_div_snap_w;
@@ -2687,6 +2686,7 @@ module npu_compute #(
             dw_a1_vld <= 1'b0; dw_a1_last <= 1'b0; dw_a1_clr <= 1'b0;
             ifm_a0_r <= 16'd0; ifm_a0_c <= 16'd0;
             pv_tgt_r <= 5'd1;
+            pv_cap_last_r <= 1'b0;
             ga_cur_dec_oh_r <= 19'sd0; ga_cur_dec_ow_r <= 19'sd0;
             ga_cur_dec_oh_hi_r <= 20'sd0; ga_cur_dec_ow_hi_r <= 20'sd0;
             ga_cur_oh_abs_sh_r <= 19'sd0; ga_cur_ow_abs_sw_r <= 19'sd0;
@@ -4859,6 +4859,7 @@ module npu_compute #(
                         cached_param_vld <= 1'b0;
                         cache_issue      <= 9'd0;
                         cache_cap        <= 9'd0;
+                        pv_cap_last_r    <= (pv_tgt_w[4:0] == 5'd1);
                         state            <= S_POOL_VEC_PARAM;
                     end
                 end else begin
@@ -4877,8 +4878,9 @@ module npu_compute #(
                     cache_issue   <= cache_issue + 9'd1;
                 end
                 if (pc_rd_pipe[1] && cache_cap < {4'd0, pv_tgt_r}) begin
-                    cache_cap <= cache_cap + 9'd1;
-                    if (cache_cap + 9'd1 >= {4'd0, pv_tgt_r}) begin
+                    cache_cap     <= cache_cap + 9'd1;
+                    pv_cap_last_r <= (cache_cap[4:0] + 5'd2 == pv_tgt_r);
+                    if (pv_cap_last_r) begin
                         cached_param_vld  <= !pool_vec_stream;
                         cached_param_base <= pv_param_base_w;
                         cached_param_nch  <= pv_nch_w;

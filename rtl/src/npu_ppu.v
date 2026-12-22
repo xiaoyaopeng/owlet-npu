@@ -100,7 +100,11 @@ module npu_ppu #(
     // Stage 2b: recombined product + rounding bit
     reg signed [PROD_W-1:0]     s2_product;
     reg                         s2_valid;
+`ifdef TARGET_FPGA_XILINX
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO" *) reg [1:0] s2_mode;
+`else
     reg [1:0]                   s2_mode;
+`endif
     reg [SHIFT_W-1:0]           s2_shift_s;
     reg signed [ZP_W-1:0]       s2_zp;
     reg                         s2_relu_en;
@@ -121,9 +125,29 @@ module npu_ppu #(
     reg signed [ZP_W-1:0]       s3_clamp_max;
 
     // ═══════════════════════════════════════════════════════════════════
-    // Pipeline — single always block with all computations inline
+    // Valid-flag pipeline (only 5 FFs per lane need async reset)
     // ═══════════════════════════════════════════════════════════════════
-    always @(posedge clk or negedge rst_n) begin : pipeline
+    always @(posedge clk or negedge rst_n) begin : pipeline_valid
+        if (!rst_n) begin
+            s1_valid  <= 1'b0;
+            s2a_valid <= 1'b0;
+            s2_valid  <= 1'b0;
+            s3_valid  <= 1'b0;
+            out_valid <= 1'b0;
+        end else begin
+            s1_valid  <= in_valid;
+            s2a_valid <= s1_valid;
+            s2_valid  <= s2a_valid;
+            s3_valid  <= s2_valid;
+            out_valid <= s3_valid;
+        end
+    end
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Datapath pipeline (no async reset — gated by valid flags above;
+    // removes ~4k pure-data FFs across 16 lanes from the reset tree)
+    // ═══════════════════════════════════════════════════════════════════
+    always @(posedge clk) begin : pipeline
         // Blocking-assignment intermediates (not registers)
         reg signed [ACC_W-1:0]  biased_v;  // 40-bit to match CSIM trunc_40bit
         reg signed [PROD_W-1:0] product_v;
@@ -134,56 +158,7 @@ module npu_ppu #(
         reg signed [ZP_W:0]     clamp_hi;  // Upper clamp bound (32767 or clamp_max for ReLU6)
         reg [SHIFT_W-1:0]       shift_amt;
 
-        if (!rst_n) begin
-            s1_biased  <= 0;
-            s1_valid   <= 1'b0;
-            s1_mode    <= MODE_PASSTHROUGH;
-            s1_mult_m  <= 0;
-            s1_shift_s <= 0;
-            s1_zp      <= 0;
-            s1_relu_en <= 1'b0;
-            s1_relu6_en <= 1'b0;
-            s1_zp_en   <= 1'b0;
-            s1_int16   <= 1'b0;
-            s1_clamp_max <= 0;
-
-            s2a_plo    <= 0;
-            s2a_phi    <= 0;
-            s2a_bypass <= 0;
-            s2a_valid  <= 1'b0;
-            s2a_mode   <= MODE_PASSTHROUGH;
-            s2a_shift_s <= 0;
-            s2a_zp     <= 0;
-            s2a_relu_en <= 1'b0;
-            s2a_relu6_en <= 1'b0;
-            s2a_zp_en  <= 1'b0;
-            s2a_int16  <= 1'b0;
-            s2a_clamp_max <= 0;
-
-            s2_product <= 0;
-            s2_valid   <= 1'b0;
-            s2_mode    <= MODE_PASSTHROUGH;
-            s2_shift_s <= 0;
-            s2_zp      <= 0;
-            s2_relu_en <= 1'b0;
-            s2_relu6_en <= 1'b0;
-            s2_zp_en   <= 1'b0;
-            s2_int16   <= 1'b0;
-            s2_clamp_max <= 0;
-
-            s3_shifted <= 0;
-            s3_valid   <= 1'b0;
-            s3_mode    <= MODE_PASSTHROUGH;
-            s3_zp      <= 0;
-            s3_relu_en <= 1'b0;
-            s3_relu6_en <= 1'b0;
-            s3_zp_en   <= 1'b0;
-            s3_int16   <= 1'b0;
-            s3_clamp_max <= 0;
-
-            out_data   <= 0;
-            out_valid  <= 1'b0;
-        end else begin
+        begin
             // ─── Compute Stage 4 output FIRST (reads current s3 regs) ───
             // Compute effective clamp upper bound: relu6 uses clamp_max, else type max
             if (s3_relu6_en)
@@ -197,8 +172,6 @@ module npu_ppu #(
                 zp_result = s3_shifted + $signed({{1{s3_zp[ZP_W-1]}}, s3_zp});
             else
                 zp_result = s3_shifted;
-
-            out_valid <= s3_valid;
 
             if (s3_mode == MODE_PASSTHROUGH) begin
                 // Passthrough still must saturate to the data-type range — the
@@ -299,7 +272,6 @@ module npu_ppu #(
             else
                 shifted_v = shifted_full[ZP_W:0];
 
-            s3_valid   <= s2_valid;
             s3_mode    <= s2_mode;
             s3_shifted <= shifted_v;
             s3_zp      <= s2_zp;
@@ -319,7 +291,6 @@ module npu_ppu #(
                 product_v = {{(PROD_W-ACC_W){s2a_bypass[ACC_W-1]}}, s2a_bypass};
             end
 
-            s2_valid     <= s2a_valid;
             s2_mode      <= s2a_mode;
             s2_product   <= product_v;
             s2_shift_s   <= s2a_shift_s;
@@ -334,7 +305,6 @@ module npu_ppu #(
             s2a_plo      <= $signed({1'b0, s1_biased[LO_BITS-1:0]}) * $signed({1'b0, s1_mult_m});
             s2a_phi      <= $signed(s1_biased[ACC_W-1:LO_BITS])     * $signed({1'b0, s1_mult_m});
             s2a_bypass   <= s1_biased;
-            s2a_valid    <= s1_valid;
             s2a_mode     <= s1_mode;
             s2a_shift_s  <= s1_shift_s;
             s2a_zp       <= s1_zp;
@@ -350,7 +320,6 @@ module npu_ppu #(
             else
                 biased_v = acc_in;
 
-            s1_valid   <= in_valid;
             s1_mode    <= mode;
             s1_biased  <= biased_v;
             s1_mult_m  <= mult_m;

@@ -189,6 +189,8 @@ module npu_dma #(
     reg [15:0]              r_row_word_count;
     reg [15:0]              r_src_row_len;
     reg [ADDR_W-1:0]        r_row_base;
+    reg                     r_mode_2d;
+    reg                     r_stride_non_contig;
     reg [`SRAM_B_WIDTH-1:0] store_wide_buf;
     reg [`SRAM_B_WIDTH-1:0] store_pf_buf;
     reg                     store_pf_valid;
@@ -214,8 +216,8 @@ module npu_dma #(
     wire la_ready_clean = (la_ready_i === 1'b1);
 `endif
 
-    wire        mode_2d        = (r_row_len != 16'd0) && (r_row_count != 16'd0);
-    wire        non_contig_1d  = (!mode_2d) && (r_stride != 32'd0) && (r_stride != 32'd4);
+    wire        mode_2d        = r_mode_2d;
+    wire        non_contig_1d  = (!r_mode_2d) && r_stride_non_contig;
     wire [15:0] effective_src_len = (r_src_row_len != 16'd0) ? r_src_row_len : r_row_len;
     wire [5:0]  rem_in_beat    = 6'd16 - {1'b0, store_wide_idx};
 
@@ -398,12 +400,12 @@ module npu_dma #(
             r_stride         <= {ADDR_W{1'b0}};
             r_row_len        <= 16'd0;
             r_row_count      <= 16'd0;
-            r_row_word_count <= 16'd0;
-            r_src_row_len    <= 16'd0;
-            r_row_base       <= {ADDR_W{1'b0}};
-            store_wide_buf   <= {`SRAM_B_WIDTH{1'b0}};
-            store_pf_buf     <= {`SRAM_B_WIDTH{1'b0}};
-            store_pf_valid   <= 1'b0;
+            r_row_word_count    <= 16'd0;
+            r_src_row_len       <= 16'd0;
+            r_row_base          <= {ADDR_W{1'b0}};
+            r_mode_2d           <= 1'b0;
+            r_stride_non_contig <= 1'b0;
+            store_pf_valid      <= 1'b0;
             pf_state         <= 2'd0;
             store_wide_idx   <= 5'd0;
             r_cur_nwords     <= 3'd1;
@@ -437,11 +439,13 @@ module npu_dma #(
                         r_xfer_len       <= xfer_len;
                         r_rem_tot        <= xfer_len;
                         r_rem_row        <= cfg_row_len;
-                        r_dir            <= dir;
-                        r_stride         <= (cfg_row_len != 16'd0) ? cfg_out_stride : 32'd0;
-                        r_row_len        <= cfg_row_len;
-                        r_row_count      <= cfg_row_count;
-                        r_src_row_len    <= cfg_src_row_len;
+                        r_dir               <= dir;
+                        r_stride            <= (cfg_row_len != 16'd0) ? cfg_out_stride : 32'd0;
+                        r_row_len           <= cfg_row_len;
+                        r_row_count         <= cfg_row_count;
+                        r_mode_2d           <= (cfg_row_len != 16'd0) && (cfg_row_count != 16'd0);
+                        r_stride_non_contig <= (cfg_row_len != 16'd0) && (cfg_out_stride != 32'd0) && (cfg_out_stride != 32'd4);
+                        r_src_row_len       <= cfg_src_row_len;
                         r_row_word_count <= 16'd0;
                         r_row_base       <= ext_addr;
                         xfer_count       <= 16'd0;
@@ -525,6 +529,8 @@ module npu_dma #(
                                 r_ext_addr       <= r_row_base + r_stride;
                                 r_row_base       <= r_row_base + r_stride;
                                 r_row_count      <= r_row_count - 16'd1;
+                                if (r_row_count == 16'd1)
+                                    r_mode_2d    <= 1'b0;
                                 r_row_word_count <= 16'd0;
                                 r_rem_row        <= r_row_len;
                                 wb_adr_o         <= align_ext_addr(r_row_base + r_stride);
@@ -593,7 +599,6 @@ module npu_dma #(
                         wb_stb_o <= 1'b0;
                         state    <= S_DONE;
                     end else begin
-                        store_wide_buf <= sram_rdata_wide;
                         store_wide_idx <= 5'd0;
                         r_cur_nwords   <= req_nwords;
                         r_st_burst_end <= req_burst_end;
@@ -635,7 +640,6 @@ module npu_dma #(
                             pf_state <= 2'd3;
                         end else begin
                             pf_state       <= 2'd0;
-                            store_pf_buf   <= sram_rdata_wide;
                             store_pf_valid <= 1'b1;
                         end
 
@@ -659,6 +663,8 @@ module npu_dma #(
                                 r_ext_addr       <= r_row_base + r_stride;
                                 r_row_base       <= r_row_base + r_stride;
                                 r_row_count      <= r_row_count - 16'd1;
+                                if (r_row_count == 16'd1)
+                                    r_mode_2d    <= 1'b0;
                                 r_row_word_count <= 16'd0;
                                 r_rem_row        <= r_row_len;
                             end else begin
@@ -679,7 +685,6 @@ module npu_dma #(
                                 state          <= S_STORE_RD;
                             end else begin
                                 if (st_wide_wrap) begin
-                                    store_wide_buf <= store_pf_buf;
                                     store_pf_valid <= 1'b0;
                                 end
                                 store_wide_idx <= nxt_wide_idx;
@@ -707,6 +712,23 @@ module npu_dma #(
                 default: state <= S_IDLE;
             endcase
         end
+    end
+
+    // Wide 512-bit store data buffers: intentionally omit async reset to keep
+    // 1,024 pure-data FFs off the reset recovery tree (always written before read).
+    wire store_buf_load_sram = (state == S_STORE_REQ) && !abort;
+    wire store_buf_load_pf   = (state == S_STORE) && !abort
+                             && wb_cyc_o && wb_stb_o && wb_ack_i
+                             && !st_xfer_end && !r_st_burst_end && st_wide_wrap;
+    wire store_pf_cap_en     = (state == S_STORE) && !abort
+                             && ((SRAM_RD_LAT > 1) ? (pf_state == 2'd3) : pf_state[1]);
+    always @(posedge clk) begin
+        if (store_buf_load_sram)
+            store_wide_buf <= sram_rdata_wide;
+        else if (store_buf_load_pf)
+            store_wide_buf <= store_pf_buf;
+        if (store_pf_cap_en)
+            store_pf_buf <= sram_rdata_wide;
     end
 
 endmodule

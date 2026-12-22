@@ -652,9 +652,11 @@ module npu_csr #(
 
     reg [DATA_W-1:0] r_eff_desc [0:43];
 `ifdef TARGET_FPGA_XILINX
-    (* max_fanout = 64 *) reg r_eff_int16;
+    (* max_fanout = 64 *) reg        r_eff_int16;
+    (* max_fanout = 64 *) reg [3:0]  r_eff_op_mode;
 `else
     reg              r_eff_int16;
+    reg [3:0]        r_eff_op_mode;
 `endif
     reg [3:0]        r_req_p0_banks;
     reg [3:0]        r_req_wgt_banks;
@@ -674,6 +676,7 @@ module npu_csr #(
             for (eff_k = 0; eff_k < 44; eff_k = eff_k + 1)
                 r_eff_desc[eff_k] <= 32'd0;
             r_eff_int16            <= 1'b0;
+            r_eff_op_mode          <= 4'd0;
             r_req_p0_banks         <= CSR_DEF_P0_BANKS[3:0];
             r_req_wgt_banks        <= CSR_DEF_WGT_BANKS[3:0];
             r_req_keeps_sram       <= 1'b0;
@@ -703,6 +706,7 @@ module npu_csr #(
                 for (eff_k = 0; eff_k < 44; eff_k = eff_k + 1)
                     r_eff_desc[eff_k] <= norm_desc[eff_k];
                 r_eff_int16          <= norm_desc[37][7];
+                r_eff_op_mode        <= norm_desc[0][3:0];
                 r_eff_kernel_eff     <= r_kernel_eff;
                 r_eff_kernel_vol     <= r_kernel_vol;
                 r_eff_k_depth        <= r_k_depth;
@@ -736,6 +740,7 @@ module npu_csr #(
                     super_ld_step <= super_ld_step + 4'd1;
                 end else begin
                     r_eff_int16          <= r_eff_desc[37][7];
+                    r_eff_op_mode        <= r_eff_desc[0][3:0];
                     r_eff_kernel_eff     <= super_kernel_eff;
                     r_eff_kernel_vol     <= super_kernel_vol;
                     r_eff_k_depth        <= super_k_depth;
@@ -769,7 +774,7 @@ module npu_csr #(
     assign reg_req_wgt_banks    = r_req_wgt_banks;
     assign reg_req_keeps_sram   = r_req_keeps_sram;
 
-    assign reg_layer_mode       = r_eff_desc[0];
+    assign reg_layer_mode       = {r_eff_desc[0][31:4], r_eff_op_mode};
     assign reg_in_dim_hw        = r_eff_desc[1];
     assign reg_in_dim_c         = r_eff_desc[2];
     assign reg_out_dim_hw       = r_eff_desc[3];

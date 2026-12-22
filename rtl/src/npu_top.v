@@ -124,7 +124,41 @@ module npu_top #(
     wire [1:0]  super_slot_select;
     // Cancel all in-flight datapath activity on SOFT_RST or ABORT. SRAM
     // contents and programmed CSRs intentionally remain intact.
-    wire        engine_rst_n = rst_n & ~(ctrl_soft_rst | ctrl_abort);
+    // Per-submodule registered reset tree (async assert on !rst_n, simultaneous
+    // sync release on posedge clk): eliminates the combinational LUT glitch
+    // hazard on async CLR pins and breaks the 13k-load global reset net.
+    wire        engine_rst_req_n = ~(ctrl_soft_rst | ctrl_abort);
+`ifdef TARGET_FPGA_XILINX
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 256 *) reg rst_n_ctrl;
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 256 *) reg rst_n_pool;
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 256 *) reg rst_n_dma_rd;
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 256 *) reg rst_n_dma_wr;
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 256 *) reg rst_n_axi;
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 256 *) reg rst_n_ppu;
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 256 *) reg rst_n_compute;
+`else
+    reg rst_n_ctrl, rst_n_pool;
+    reg rst_n_dma_rd, rst_n_dma_wr, rst_n_axi, rst_n_ppu, rst_n_compute;
+`endif
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rst_n_ctrl    <= 1'b0;
+            rst_n_pool    <= 1'b0;
+            rst_n_dma_rd  <= 1'b0;
+            rst_n_dma_wr  <= 1'b0;
+            rst_n_axi     <= 1'b0;
+            rst_n_ppu     <= 1'b0;
+            rst_n_compute <= 1'b0;
+        end else begin
+            rst_n_ctrl    <= 1'b1;
+            rst_n_pool    <= 1'b1;
+            rst_n_dma_rd  <= engine_rst_req_n;
+            rst_n_dma_wr  <= engine_rst_req_n;
+            rst_n_axi     <= engine_rst_req_n;
+            rst_n_ppu     <= engine_rst_req_n;
+            rst_n_compute <= engine_rst_req_n;
+        end
+    end
     wire [7:0]  reg_layer_count;
     wire        hw_busy, hw_done, hw_error;
     wire [3:0]  hw_error_code;
@@ -209,25 +243,34 @@ module npu_top #(
     wire [3:0]  req_wgt_banks;
     wire        req_keeps_sram;
     wire        start_keeps_sram = !ctrl_super_req && req_keeps_sram;
+`ifdef TARGET_FPGA_XILINX
+    (* max_fanout = 32 *) reg [3:0] latched_p0_banks;
+    (* max_fanout = 32 *) reg [3:0] latched_wgt_banks;
+    (* max_fanout = 32 *) reg [3:0] latched_p1_banks;
+`else
     reg  [3:0]  latched_p0_banks;
     reg  [3:0]  latched_wgt_banks;
+    reg  [3:0]  latched_p1_banks;
+`endif
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             latched_p0_banks  <= DEFAULT_P0_BANKS[3:0];
             latched_wgt_banks <= DEFAULT_WGT_BANKS[3:0];
+            latched_p1_banks  <= NUM_POOL_BANKS[3:0] - DEFAULT_P0_BANKS[3:0] - DEFAULT_WGT_BANKS[3:0];
         end else if (ctrl_soft_rst) begin
             latched_p0_banks  <= DEFAULT_P0_BANKS[3:0];
             latched_wgt_banks <= DEFAULT_WGT_BANKS[3:0];
+            latched_p1_banks  <= NUM_POOL_BANKS[3:0] - DEFAULT_P0_BANKS[3:0] - DEFAULT_WGT_BANKS[3:0];
         end else if (ctrl_start && !hw_busy && !start_keeps_sram) begin
             latched_p0_banks  <= req_p0_banks;
             latched_wgt_banks <= req_wgt_banks;
+            latched_p1_banks  <= NUM_POOL_BANKS[3:0] - req_p0_banks - req_wgt_banks;
         end
     end
     // Registered partition geometry for u_ctrl / u_act_pool / u_compute:
     // latched on ctrl_start (cycle 0 in S_IDLE) and consumed starting cycle 1
     // (S_START_PREP onwards), keeping r_super_ctrl / hw_busy / req_*_banks off
     // all critical paths in u_ctrl, u_act_pool, and u_compute.
-    wire [3:0]  latched_p1_banks      = NUM_POOL_BANKS[3:0] - latched_p0_banks - latched_wgt_banks;
     wire [15:0] latched_p0_half_words = ({12'd0, latched_p0_banks} * ACT_BANK_DEPTH[15:0]) >> 1;
     wire [15:0] latched_p1_half_words = ({12'd0, latched_p1_banks} * ACT_BANK_DEPTH[15:0]) >> 1;
     wire [31:0] latched_wgt_depth     = {28'd0, latched_wgt_banks} * ACT_BANK_DEPTH;
@@ -683,7 +726,7 @@ module npu_top #(
         .PARAM_DEPTH (PARAM_DEPTH)
     ) u_ctrl (
         .clk            (clk),
-        .rst_n          (rst_n),
+        .rst_n          (rst_n_ctrl),
         // CSR interface
         .ctrl_start     (ctrl_start),
         .ctrl_abort     (ctrl_abort),
@@ -900,7 +943,7 @@ module npu_top #(
         .SRAM_ADDR_W (16)
     ) u_dma_rd (
         .clk            (clk),
-        .rst_n          (engine_rst_n),
+        .rst_n          (rst_n_dma_rd),
         // Load channel (DDR → SRAM Port A)
         .start          (dma_start && !dma_dir),
         .abort          (ctrl_abort),
@@ -954,7 +997,7 @@ module npu_top #(
         .SRAM_RD_LAT (2)
     ) u_dma_wr (
         .clk            (clk),
-        .rst_n          (engine_rst_n),
+        .rst_n          (rst_n_dma_wr),
         // Store channel (OFM Wide Port B → DDR)
         .start          (st_dma_start || (!st_dma_active && dma_start && dma_dir)),
         .abort          (ctrl_abort),
@@ -1097,7 +1140,7 @@ module npu_top #(
         .DATA_W (DMA_DATA_W)
     ) u_axi4_bridge (
         .clk              (clk),
-        .rst_n            (engine_rst_n),
+        .rst_n            (rst_n_axi),
         .wb_cyc_i         (arb_wb_cyc),
         .wb_stb_i         (arb_wb_stb),
         .wb_we_i          (arb_wb_we),
@@ -1200,7 +1243,7 @@ module npu_top #(
         .SHARED_B_WR (1)
     ) u_act_pool (
         .clk            (clk),
-        .rst_n          (rst_n),
+        .rst_n          (rst_n_pool),
         .p0_banks       (latched_p0_banks),
         .wgt_banks      (latched_wgt_banks),
         // Partition 0 (logical phys0)
@@ -1370,7 +1413,7 @@ module npu_top #(
         .ZP_W    (`PARAM_ZP_BITS)
     ) u_ppu_bank (
         .clk        (clk),
-        .rst_n      (engine_rst_n),
+        .rst_n      (rst_n_ppu),
         .mode       (reg_post_ctrl[1:0]),
         .relu_en    (reg_post_ctrl[2]),
         .relu6_en   (reg_post_ctrl[3]),
@@ -1437,7 +1480,7 @@ module npu_top #(
         .ACC_W        (`ACC_WIDTH)
     ) u_compute (
         .clk            (clk),
-        .rst_n          (engine_rst_n),
+        .rst_n          (rst_n_compute),
         .start          (compute_start),
         .done           (compute_done_w),
         // Layer config from CSR
