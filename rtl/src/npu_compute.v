@@ -267,7 +267,9 @@ module npu_compute #(
         S_RSZ_VEC_PPU     = 7'd90,
         S_RSZ_VEC_WAIT    = 7'd91,
         S_RSZ_VEC_WB      = 7'd92;
+`ifdef TARGET_FPGA_XILINX
     (* fsm_encoding = "one_hot" *)
+`endif
     reg [6:0] state;
 
     // ─── Tile iteration ───
@@ -588,7 +590,11 @@ module npu_compute #(
     reg [15:0] ifm_a0_r, ifm_a0_c;
     // keep prevents Vivado from merging + ifm_a1_term_c into an unregistered DSP48E1
     // MREG->P adder (1.635 ns CLK->P), preserving fast FF outputs on both MACs!
+`ifdef TARGET_FPGA_XILINX
     (* keep = "true" *) reg [ACT_ADDR_W+1:0] ifm_a1_term_r, ifm_a1_term_c;
+`else
+    reg [ACT_ADDR_W+1:0] ifm_a1_term_r, ifm_a1_term_c;
+`endif
     reg [ACT_ADDR_W+1:0] act_base_elem_r;
     reg        px_rem_nz_r;
     reg        px_step_wrap_r;
@@ -669,7 +675,11 @@ module npu_compute #(
     // ga_fh/ga_fw so row_gather_issue never cascades two DSP48E1s in series.
     reg [15:0] ga_fh_dil_r, ga_fw_dil_r;
     reg [15:0] ga_fh0_dil_r, ga_fw0_dil_r;
+`ifdef TARGET_FPGA_XILINX
     (* max_fanout = 128 *) reg [10:0] mac_koff_r;
+`else
+    reg [10:0] mac_koff_r;
+`endif
     reg signed [32:0] add_rnd_a_r, add_rnd_b_r;
     reg [15:0] ga_next_tap, ga_next_ch, ga_next_fh, ga_next_fw; // next slice coords
     reg [15:0] ks0_tap_r, ks0_ch_r, ks0_fh_r, ks0_fw_r;         // saved coords at row_ks0
@@ -1240,7 +1250,11 @@ module npu_compute #(
     // fanout from 1,152 down to 144. Since row_pix_sh is in {0..3} and
     // row_bank_sh = 10 - row_pix_sh >= 7, a_full[10:6] is a carry-free bit
     // concatenation (zero CARRY4s, 1 LUT6 level) instead of an 11-bit adder.
+`ifdef TARGET_FPGA_XILINX
     (* dont_touch = "true" *) wire [4:0] abuf_rd_a_grp [0:7][0:7];
+`else
+    wire [4:0] abuf_rd_a_grp [0:7][0:7];
+`endif
     genvar gag, gl;
     generate
         for (gag = 0; gag < 8; gag = gag + 1) begin : g_abuf_addr_grp
@@ -1740,8 +1754,13 @@ module npu_compute #(
                                                         : rsz_ch;
     wire [39:0] ifm_base_40_w  = {{(40-ACT_ADDR_W-2){1'b0}}, act_base_elem_r};
     wire [31:0] ifm_ch_32_w    = {16'd0, sh_ifm_a0_ch_w};
+`ifdef TARGET_FPGA_XILINX
     (* use_dsp = "yes" *) wire [39:0] ifm_m_term_r_w = ifm_a0_r * sh_ifm_row_stride_r + ifm_base_40_w;
     (* use_dsp = "yes" *) wire [31:0] ifm_m_term_c_w = ifm_a0_c * sh_ifm_pc_r + ifm_ch_32_w;
+`else
+    wire [39:0] ifm_m_term_r_w = ifm_a0_r * sh_ifm_row_stride_r + ifm_base_40_w;
+    wire [31:0] ifm_m_term_c_w = ifm_a0_c * sh_ifm_pc_r + ifm_ch_32_w;
+`endif
     always @(posedge clk) begin
         ifm_a1_term_r <= ifm_m_term_r_w[ACT_ADDR_W+1:0];
         ifm_a1_term_c <= ifm_m_term_c_w[ACT_ADDR_W+1:0];
@@ -2142,7 +2161,11 @@ module npu_compute #(
     wire [15:0] giss_c1_tp_rem_1 = ga_tp_rem_r - 16'd1;
     // keep prevents Vivado from factoring giss_c1_burst back in front of the CARRY4;
     // giss_fw_run_r guarantees cfg_dilation_w == 1 so ga_fw_dil_r == ga_fw (8-bit) on burst!
+`ifdef TARGET_FPGA_XILINX
     (* keep = "true" *) wire [7:0] giss_c1_fw_b8 = ga_fw[7:0] + {4'd0, giss_c1_rem4};
+`else
+    wire [7:0] giss_c1_fw_b8 = ga_fw[7:0] + {4'd0, giss_c1_rem4};
+`endif
     wire [15:0] giss_c1_fw_b     = {8'd0, giss_c1_fw_b8};
     wire [15:0] giss_c1_fw_1     = {8'd0, ga_fw[7:0] + 8'd1};
     wire [7:0]  giss_c1_kw_rem_b = ga_kw_rem_r - {4'd0, giss_c1_rem4};

@@ -155,3 +155,31 @@ Yosys 0.65 全芯片零黑盒映射至 Xilinx 7-Series 器件原语（`32b WB`�
    - `DMA_BUS_WIDTH`：`32`（默认）、`64` 或 `128`（控制 DMA 数据位宽与片上 SRAM Port A 写入位宽，硬件自动处理任意 4B 对齐起止地址与字节/字写掩码）；
    - `DMA_BUS_PROTO`：`0` = Wishbone-B4 Master（默认），`1` / `-DDMA_AXI4` = AXI4 `INCR` 突发主接口（经 `npu_wb_to_axi4` 输出标准 `m_axi_*` 端口；`128-bit AXI4` 全芯片 Yosys 通用综合为 `48,945` cells，较默认 `32-bit WB` 仅增加 `+2.76%`）；
    - LiteX SoC 仿真与 ZC706 FPGA 目标均可通过 `DMA_BUS_WIDTH=32|64|128` 一键切换“32-bit CPU 控制总线 + 宽口主存数据总线”双层架构。
+
+---
+
+## 7. FPGA 与 ASIC 目标平台切换及 ASIC 后端移植清单
+
+### 7.1 编译期目标平台宏（`rtl/include/npu_defines.vh`）
+
+RTL 已内置三档综合目标切换宏，未指定时**默认启用 `TARGET_ASIC`**（厂商无关单副本存储）：
+
+| 宏定义 | 目标平台 | 已接入模块与行为差异 |
+|---|---|---|
+| `-DTARGET_ASIC`（默认） | ASIC / 通用综合 | 屏蔽所有 Xilinx/Altera 专属综合属性（`ram_style`、`use_dsp`、`max_fanout`、`keep`、`dont_touch`、`fsm_encoding`）；`npu_csr.v` 中 `r_super_mem_b0..b3` 切换为紧凑 `44x32` 深度（零空位 FF）；`npu_sram_dp_bank.v` 保留单点 Foundry DP-SRAM 替换口。 |
+| `-DTARGET_FPGA_XILINX` | Xilinx 7-Series / UltraScale | 为 `npu_sram_dp_bank` 添加 `ram_style = "block"`，为 `npu_param_cache` / `npu_csr` 超级块表添加 `ram_style = "distributed"`（64 深度对齐 `RAM64M`），并在 `npu_compute` / `npu_csr` 启用 Vivado 专属时序/扇出/DSP 属性。 |
+| `-DTARGET_FPGA_ALTERA` | Intel / Altera FPGA | 为 SRAM 启用 `ramstyle = "no_rw_check"`，为参数缓存与超级块表启用 `ramstyle = "MLAB, no_rw_check"`（64 深度对齐 MLAB）。 |
+
+### 7.2 ASIC 后端移植重点关注清单（对 ASIC 相对不友好项）
+
+以下 5 项在 FPGA 上利用了 LUTRAM / BRAM 硬核特性，进 ASIC 物理实现前需按表逐项替换为工艺厂宏单元或做轻量结构适配：
+
+| # | 位置与对象 | FPGA 实现方式 | ASIC 直接标准单元综合的痛点 | ASIC 后端处理建议 |
+|---|---|---|---|---|
+| 1 | `rtl/src/npu_compute.v`：`abuf_mem[0:31]`（64 路 × `32x16-bit`，**1W+8R**） | Xilinx 自动复制 3 份 `RAM32M`（1W+3R）凑齐 8 读口，成本极低。 | 标准 SRAM/RF Compiler 通常仅支持 1R1W/2R1W；用标准单元 FF 综合会生成 64×8 = 512 组 32:1×16-bit 读出 mux，面积与布线拥塞偏高。 | 在 `TARGET_ASIC` 下替换为定制 Latch-based Multi-Read RF，或按 8 个像素槽拆分为 8 组独立 1W+1R 小库以彻底消除 8 读口复制。 |
+| 2 | `rtl/src/npu_compute.v`：`wrow_mem[0:63]`（64×`64x16`）与 `avec_mem[0:15]`（64×`16x16`）（均为 **1W+1R**） | 映射为 `RAM64M` / `RAM32M` 分布式 LUTRAM。 | 合计 80 KiB 暂存（约 655 Kbit），若不换宏直接综合为标准单元 FF，会消耗过多触发器面积与时钟树功耗。 | 因 128 个数组均为严格单写单读（1W+1R），在 `TARGET_ASIC` 下统一封装为 `npu_rf_1r1w` 并替换为 Foundry Register File / Latch Array 宏。 |
+| 3 | `rtl/src/npu_sram_dp_bank.v`：16-subbank 物理拆库（共 176 个 `32-bit` 小 DP-SRAM） | 1:1 贴合 Xilinx `RAMB36E1`（176 块），零浪费。 | 176 个 1 KiB 级微型 Dual-Port SRAM 的外围电路（译码、感放、BIST、电源环）占比过高，面积效率通常仅 30–40%。 | 在 `TARGET_ASIC` 下将 16 个 32-bit subbank 合并为更宽字宽的 Foundry DP-SRAM 宏（如 `256x128` 或 `256x512` 带字节写使能），宏数量由 176 降至 11–44 个。 |
+| 4 | `rtl/src/npu_csr.v`：`r_super_mem_b0..b3`（4 × `44x32-bit`，**1W+2R** 读） | `TARGET_FPGA_*` 下用 64 深度映射到 `RAM64M` / `MLAB`。 | **`TARGET_ASIC` 已切换为精确 44 深度（零空位，比 64 深度省 2,560 FF）**；总容量 5,632 bit，若追求更小面积仍可换宏。 | 可直接留标准单元 FF + ICG（容量不大且省去宏间距），或替换为 4 个 `44x32` 1R1W RF 宏（读端口 WB 调试回读与硬件加载互斥，可复用单读口）。 |
+| 5 | `rtl/src/npu_param_cache.v`：`mem_rest[0:3]`（16×`4x65`）与 `mem_zp[0:3]`（16×`4x16`） | 映射为 1,088 个分布式 LUTRAM。 | 总量仅 5,184 bit（4 深度小阵列），无需也不适合换 SRAM 宏。 | ASIC 下直接保留标准单元 FF + ICG 综合即可，4:1 读出 mux 面积与时序均很轻。 |
+
+> 注：后续若推进 Vector Pool 44-bit 比较器与 `racc` 解耦，应坚持使用标准可综合 Verilog（不直接例化 `DSP48E1` 原语），让 FPGA 自动吸收进 DSP48E1、ASIC 自动综合为更短的关键 MAC 环路。

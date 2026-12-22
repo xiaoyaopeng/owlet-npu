@@ -293,30 +293,37 @@ module npu_csr #(
                             && r_super_ctrl[0];
     // 0x400-0x4FF: selected descriptor window (44 implemented words, 4 slots).
     // Slots 0..2 hold Conv1x1 -> DW3x3 -> Conv1x1; slot 3 holds optional residual Add.
-    // Stored in 4 parallel 64x32-bit distributed RAM banks (word w lives in
-    // bank w[1:0] at address {slot[1:0], w[5:2]}). Switching super slots
-    // streams 4 words/cycle into r_eff_desc[0:43] (11 cycles + 1 derived-latch
-    // cycle), replacing 4x44x32 = 5,632 FFs + 4:1/44:1 muxes with ~256 LUTRAMs.
+    // Stored in 4 parallel distributed RAM / RF banks (word w lives in bank w[1:0]).
+    // Switching super slots streams 4 words/cycle into r_eff_desc[0:43] (11 cycles +
+    // 1 derived-latch cycle), eliminating the 4x44x32 FF mux tree.
+    // - TARGET_FPGA_XILINX / TARGET_FPGA_ALTERA: 64-entry depth ({slot, w[5:2]})
+    //   for native RAM64M / MLAB LUTRAM inference.
+    // - TARGET_ASIC: compact 44-entry depth (slot*11 + w[5:2], 0 wasted entries,
+    //   saves 2,560 FFs vs 64-deep array; replace with 4x 44x32 1R1W RF macros).
 `ifdef TARGET_FPGA_XILINX
+    localparam SUPER_MEM_DEPTH = 64;
     (* ram_style = "distributed" *) reg [DATA_W-1:0] r_super_mem_b0 [0:63];
     (* ram_style = "distributed" *) reg [DATA_W-1:0] r_super_mem_b1 [0:63];
     (* ram_style = "distributed" *) reg [DATA_W-1:0] r_super_mem_b2 [0:63];
     (* ram_style = "distributed" *) reg [DATA_W-1:0] r_super_mem_b3 [0:63];
 `elsif TARGET_FPGA_ALTERA
+    localparam SUPER_MEM_DEPTH = 64;
     (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b0 [0:63];
     (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b1 [0:63];
     (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b2 [0:63];
     (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b3 [0:63];
 `else
-    reg [DATA_W-1:0] r_super_mem_b0 [0:63];
-    reg [DATA_W-1:0] r_super_mem_b1 [0:63];
-    reg [DATA_W-1:0] r_super_mem_b2 [0:63];
-    reg [DATA_W-1:0] r_super_mem_b3 [0:63];
+    localparam SUPER_MEM_DEPTH = 44;
+    // TARGET_ASIC: replace with 4x 44x32-bit 1R1W RF macros (or latch array) in backend.
+    reg [DATA_W-1:0] r_super_mem_b0 [0:43];
+    reg [DATA_W-1:0] r_super_mem_b1 [0:43];
+    reg [DATA_W-1:0] r_super_mem_b2 [0:43];
+    reg [DATA_W-1:0] r_super_mem_b3 [0:43];
 `endif
     // synopsys translate_off
     integer sm_init_i;
     initial begin
-        for (sm_init_i = 0; sm_init_i < 64; sm_init_i = sm_init_i + 1) begin
+        for (sm_init_i = 0; sm_init_i < SUPER_MEM_DEPTH; sm_init_i = sm_init_i + 1) begin
             r_super_mem_b0[sm_init_i] = 32'd0;
             r_super_mem_b1[sm_init_i] = 32'd0;
             r_super_mem_b2[sm_init_i] = 32'd0;
@@ -599,9 +606,24 @@ module npu_csr #(
                               && !r_super_frozen
                               && (r_super_ctrl[3] || r_super_ctrl[9:8] < 2'd3)
                               && (wr_addr[7:2] < 6'd44);
+`ifdef TARGET_ASIC
+    function [5:0] super_compact_addr;
+        input [1:0] sl;
+        input [3:0] st;
+        reg [3:0] st_c;
+        begin
+            st_c = (st < 4'd11) ? st : 4'd0;
+            super_compact_addr = {1'b0, sl, 3'd0} + {3'd0, sl, 1'b0} + {4'd0, sl} + {2'd0, st_c};
+        end
+    endfunction
+    wire [5:0]  super_wr_raddr = super_compact_addr(r_super_ctrl[9:8], wr_addr[7:4]);
+    wire [5:0]  super_ld_raddr = super_compact_addr(ctrl_super_slot, super_ld_step);
+    wire [5:0]  super_wb_raddr = super_compact_addr(r_super_ctrl[9:8], addr[7:4]);
+`else
     wire [5:0]  super_wr_raddr = {r_super_ctrl[9:8], wr_addr[7:4]};
     wire [5:0]  super_ld_raddr = {ctrl_super_slot, super_ld_step};
     wire [5:0]  super_wb_raddr = {r_super_ctrl[9:8], addr[7:4]};
+`endif
 
     always @(posedge clk) begin
         if (super_win_we) begin
@@ -629,7 +651,11 @@ module npu_csr #(
     assign ctrl_super_busy   = super_mux && (super_slot_mismatch || r_super_dirty || super_ld_active);
 
     reg [DATA_W-1:0] r_eff_desc [0:43];
+`ifdef TARGET_FPGA_XILINX
     (* max_fanout = 64 *) reg r_eff_int16;
+`else
+    reg              r_eff_int16;
+`endif
     reg [3:0]        r_req_p0_banks;
     reg [3:0]        r_req_wgt_banks;
     reg              r_req_keeps_sram;
