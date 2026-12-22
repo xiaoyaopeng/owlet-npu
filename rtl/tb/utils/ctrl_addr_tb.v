@@ -34,6 +34,7 @@ module ctrl_addr_tb;
         .ctrl_super_req(1'b0), .ctrl_super_has_add(1'b0),
         .ctrl_super_stream_param(1'b0), .ctrl_super_slot(2'd0),
         .ctrl_super_slot_valid(1'b0),
+        .ctrl_super_busy(1'b0),
         .hw_busy(), .hw_done(), .hw_error(), .hw_error_code(), .hw_curr_layer(),
         .dma_start(), .dma_dir(), .dma_ext_addr(), .dma_sram_addr(),
         .dma_xfer_len(), .dma_busy(1'b0), .dma_done(1'b0),

@@ -60,6 +60,7 @@ module npu_ctrl_super_tb;
         .ctrl_start(ctrl_start), .ctrl_abort(ctrl_abort), .ctrl_soft_rst(1'b0),
         .ctrl_super_req(1'b1), .ctrl_super_has_add(1'b0),
         .ctrl_super_stream_param(1'b0), .ctrl_super_slot_valid(1'b1),
+        .ctrl_super_busy(1'b0),
         .ctrl_super_slot(2'd0), .super_slot_select(super_slot),
         .hw_busy(hw_busy), .hw_done(hw_done), .hw_error(hw_error),
         .hw_error_code(hw_error_code),

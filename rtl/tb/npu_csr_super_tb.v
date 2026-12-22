@@ -10,7 +10,7 @@ module npu_csr_super_tb;
     wire [31:0] rdata;
     wire ack;
     reg hw_done = 0, hw_error = 0;
-    wire ctrl_start, super_req, super_valid;
+    wire ctrl_start, super_req, super_valid, super_busy;
     wire [1:0] super_slot;
     wire [31:0] layer_mode, wgt_base, param_base;
 
@@ -40,6 +40,7 @@ module npu_csr_super_tb;
         .cmdq_addr_upd_en(1'b0), .cmdq_addr_upd(32'd0),
         .ctrl_start(ctrl_start), .ctrl_super_req(super_req),
         .ctrl_super_slot(super_slot), .ctrl_super_slot_valid(super_valid),
+        .ctrl_super_busy(super_busy),
         .reg_layer_mode(layer_mode), .reg_wgt_sram_base(wgt_base),
         .reg_param_sram_base(param_base)
     );
@@ -48,6 +49,7 @@ module npu_csr_super_tb;
         begin
             @(negedge clk); adr = a; wdata = d; we = 1; cyc = 1; stb = 1;
             @(negedge clk); cyc = 0; stb = 0; we = 0;
+            @(negedge clk);
             @(negedge clk);
         end
     endtask
@@ -79,6 +81,8 @@ module npu_csr_super_tb;
         wb_write(12'h4A8, 32'h0000_0123); // word 42: WGT base
         wb_write(12'h4AC, 32'h0000_0456); // word 43: PARAM base
         wb_write(12'h160, 32'h0000_0103); // request=1, START slot=1
+        repeat (14) @(negedge clk);
+        if (super_busy) $fatal(1, "super loader did not complete");
         if (!super_req || !super_valid || super_slot != 1) $fatal(1, "slot select");
         if (layer_mode !== 32'h2222_0001) $fatal(1, "slot mux");
         if (wgt_base !== 32'h123 || param_base !== 32'h456) $fatal(1, "base mux");

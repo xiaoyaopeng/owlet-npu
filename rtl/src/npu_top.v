@@ -118,6 +118,7 @@ module npu_top #(
     wire        ctrl_start, ctrl_abort, ctrl_soft_rst, ctrl_auto_next;
     wire        ctrl_super_req, ctrl_super_has_add, ctrl_super_stream_param;
     wire        ctrl_super_slot_valid;
+    wire        ctrl_super_busy;
     wire [1:0]  ctrl_super_slot;
     wire        super_slot_en;
     wire [1:0]  super_slot_select;
@@ -555,6 +556,7 @@ module npu_top #(
         .ctrl_super_stream_param(ctrl_super_stream_param),
         .ctrl_super_slot(ctrl_super_slot),
         .ctrl_super_slot_valid(ctrl_super_slot_valid),
+        .ctrl_super_busy(ctrl_super_busy),
         .reg_layer_count(reg_layer_count),
         .irq_o          (irq_o),
         // Layer parameters
@@ -691,6 +693,7 @@ module npu_top #(
         .ctrl_super_stream_param(ctrl_super_stream_param),
         .ctrl_super_slot(ctrl_super_slot),
         .ctrl_super_slot_valid(ctrl_super_slot_valid),
+        .ctrl_super_busy(ctrl_super_busy),
         .super_slot_en   (super_slot_en),
         .super_slot_select(super_slot_select),
         .hw_busy        (hw_busy),

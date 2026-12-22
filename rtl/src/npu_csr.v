@@ -85,6 +85,7 @@ module npu_csr #(
     output wire                 ctrl_super_stream_param, // Stream per-stage params into PARAM[0]
     output wire [1:0]           ctrl_super_slot,
     output wire                 ctrl_super_slot_valid,
+    output wire                 ctrl_super_busy,
 
     // ─── Layer Count Output ───
     output wire [7:0]           reg_layer_count, // Total layer count for auto-next
@@ -292,12 +293,43 @@ module npu_csr #(
                             && r_super_ctrl[0];
     // 0x400-0x4FF: selected descriptor window (44 implemented words, 4 slots).
     // Slots 0..2 hold Conv1x1 -> DW3x3 -> Conv1x1; slot 3 holds optional residual Add.
-    // Split into four 1D slot banks so synthesis uses a 4:1 slot mux instead
-    // of multiplying the slot index by non-power-of-two stride 44 on every port.
-    reg [DATA_W-1:0] r_super_desc0 [0:43];
-    reg [DATA_W-1:0] r_super_desc1 [0:43];
-    reg [DATA_W-1:0] r_super_desc2 [0:43];
-    reg [DATA_W-1:0] r_super_desc3 [0:43];
+    // Stored in 4 parallel 64x32-bit distributed RAM banks (word w lives in
+    // bank w[1:0] at address {slot[1:0], w[5:2]}). Switching super slots
+    // streams 4 words/cycle into r_eff_desc[0:43] (11 cycles + 1 derived-latch
+    // cycle), replacing 4x44x32 = 5,632 FFs + 4:1/44:1 muxes with ~256 LUTRAMs.
+`ifdef TARGET_FPGA_XILINX
+    (* ram_style = "distributed" *) reg [DATA_W-1:0] r_super_mem_b0 [0:63];
+    (* ram_style = "distributed" *) reg [DATA_W-1:0] r_super_mem_b1 [0:63];
+    (* ram_style = "distributed" *) reg [DATA_W-1:0] r_super_mem_b2 [0:63];
+    (* ram_style = "distributed" *) reg [DATA_W-1:0] r_super_mem_b3 [0:63];
+`elsif TARGET_FPGA_ALTERA
+    (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b0 [0:63];
+    (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b1 [0:63];
+    (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b2 [0:63];
+    (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b3 [0:63];
+`else
+    reg [DATA_W-1:0] r_super_mem_b0 [0:63];
+    reg [DATA_W-1:0] r_super_mem_b1 [0:63];
+    reg [DATA_W-1:0] r_super_mem_b2 [0:63];
+    reg [DATA_W-1:0] r_super_mem_b3 [0:63];
+`endif
+    // synopsys translate_off
+    integer sm_init_i;
+    initial begin
+        for (sm_init_i = 0; sm_init_i < 64; sm_init_i = sm_init_i + 1) begin
+            r_super_mem_b0[sm_init_i] = 32'd0;
+            r_super_mem_b1[sm_init_i] = 32'd0;
+            r_super_mem_b2[sm_init_i] = 32'd0;
+            r_super_mem_b3[sm_init_i] = 32'd0;
+        end
+    end
+    // synopsys translate_on
+    reg [DATA_W-1:0] r_super_slot0_dma_ctrl;
+    reg              r_eff_is_super;
+    reg [1:0]        r_eff_super_slot;
+    reg              r_super_dirty;
+    reg              super_ld_active;
+    reg [3:0]        super_ld_step;
 
     // ─── Group 3: Post-Processing Configuration ───
     reg [DATA_W-1:0] r_post_ctrl;     // 0x180
@@ -427,28 +459,14 @@ module npu_csr #(
     assign ctrl_super_slot_valid = r_super_ctrl[3] ? 1'b1 : (ctrl_super_slot < 2'd3);
     assign reg_layer_count = r_layer_count[7:0];
 
-    // ─── Register outputs (registered super-slot/normal mux for timing closure) ───
-    // All 44 descriptor outputs + super-derived geometry outputs are registered
-    // so hw_super_slot_en / hw_super_slot / r_super_desc* never feed u_ctrl or
-    // u_compute combinationally. Normal CSR writes always precede START by >=1
-    // cycle (WB turnaround or sequential CMDQ writes), and npu_ctrl already has
-    // 1-cycle wait states (S_SUPER_SLOT_WAIT / S_SUPER_TILE_SLOT0 /
-    // S_SUPER_STAGE_WAIT) after every super-slot switch.
+    // ─── Register outputs (registered super-slot loader / normal mux) ───
+    // Normal CSR mode copies norm_desc[0:43] into r_eff_desc[0:43] in 1 cycle
+    // (unchanged). Super-block mode streams 4 words/cycle from r_super_mem_b0..b3
+    // into r_eff_desc[0:43] over 11 cycles (+1 cycle to latch derived geometry)
+    // and holds ctrl_super_busy=1 while loading; npu_ctrl waits on ctrl_super_busy
+    // in S_SUPER_SLOT_WAIT / S_SUPER_TILE_SLOT0 / S_SUPER_STAGE_WAIT.
     wire super_mux = ctrl_super_req && ctrl_super_slot_valid;
-    wire [DATA_W-1:0] super_desc_active [0:43];
-    wire [DATA_W-1:0] norm_desc         [0:43];
-    wire [DATA_W-1:0] comb_desc         [0:43];
-    genvar sg_i;
-    generate
-        for (sg_i = 0; sg_i < 44; sg_i = sg_i + 1) begin : g_super_slot_mux
-            assign super_desc_active[sg_i] =
-                (ctrl_super_slot == 2'd0) ? r_super_desc0[sg_i] :
-                (ctrl_super_slot == 2'd1) ? r_super_desc1[sg_i] :
-                (ctrl_super_slot == 2'd2) ? r_super_desc2[sg_i] :
-                                            r_super_desc3[sg_i];
-            assign comb_desc[sg_i] = super_mux ? super_desc_active[sg_i] : norm_desc[sg_i];
-        end
-    endgenerate
+    wire [DATA_W-1:0] norm_desc [0:43];
     assign norm_desc[0]  = r_layer_mode;
     assign norm_desc[1]  = r_in_dim_hw;
     assign norm_desc[2]  = r_in_dim_c;
@@ -495,49 +513,43 @@ module npu_csr #(
     assign norm_desc[43] = 32'd0;
 
     // Super-block slot-specific kernel geometry (Conv1x1 / DW3x3 / Conv1x1 / Add)
-    // derived purely by shifts/add without expanding the 44-word slot arrays.
-    wire [31:0] super_dw_k_depth = (comb_desc[2] << 3) + comb_desc[2];
-    wire [31:0] comb_kernel_eff  = super_mux
-                                 ? ((ctrl_super_slot == 2'd1) ? {16'd3, 16'd3}
-                                  : (ctrl_super_slot == 2'd3) ? 32'd0 : {16'd1, 16'd1})
-                                 : r_kernel_eff;
-    wire [31:0] comb_kernel_vol  = super_mux
-                                 ? ((ctrl_super_slot == 2'd1) ? {16'd0, 16'd9}
-                                  : (ctrl_super_slot == 2'd3) ? 32'd0 : {16'd0, 16'd1})
-                                 : r_kernel_vol;
-    wire [31:0] comb_k_depth     = super_mux
-                                 ? ((ctrl_super_slot == 2'd1) ? super_dw_k_depth
-                                  : (ctrl_super_slot == 2'd3) ? 32'd0 : comb_desc[2])
-                                 : r_k_depth;
-    wire [31:0] comb_in_total_words = super_mux ? (comb_desc[24] >> 2) : r_in_total_words;
-    wire [31:0] sp_th_w  = {16'd0, comb_desc[12][15:0]};
-    wire [31:0] sp_tw_w  = {16'd0, comb_desc[12][31:16]};
+    // derived from r_eff_desc once the 11-cycle RAM load completes.
+    wire [31:0] super_dw_k_depth = (r_eff_desc[2] << 3) + r_eff_desc[2];
+    wire [31:0] super_kernel_eff = (r_eff_super_slot == 2'd1) ? {16'd3, 16'd3}
+                                 : (r_eff_super_slot == 2'd3) ? 32'd0 : {16'd1, 16'd1};
+    wire [31:0] super_kernel_vol = (r_eff_super_slot == 2'd1) ? {16'd0, 16'd9}
+                                 : (r_eff_super_slot == 2'd3) ? 32'd0 : {16'd0, 16'd1};
+    wire [31:0] super_k_depth    = (r_eff_super_slot == 2'd1) ? super_dw_k_depth
+                                 : (r_eff_super_slot == 2'd3) ? 32'd0 : r_eff_desc[2];
+    wire [31:0] super_in_total_words = r_eff_desc[24] >> 2;
+    wire [31:0] sp_th_w  = {16'd0, r_eff_desc[12][15:0]};
+    wire [31:0] sp_tw_w  = {16'd0, r_eff_desc[12][31:16]};
     wire [31:0] sp_lth_w = {16'd0, r_tile_tail_hw[15:0]};
     wire [31:0] sp_ltw_w = {16'd0, r_tile_tail_hw[31:16]};
-    wire [31:0] comb_tile_vol_00 = (super_mux && ctrl_super_slot == 2'd3)
-                                 ? {14'd0, r_ctrl_out_xfer_0[15:0], 2'b00}
-                                 : (super_mux && ctrl_super_slot == 2'd0)
-                                 ? (r_tile_vol_00 + ((sp_th_w + sp_tw_w) << 1) + 32'd4)
-                                 : r_tile_vol_00;
-    wire [31:0] comb_tile_vol_01 = (super_mux && ctrl_super_slot == 2'd3)
-                                 ? {14'd0, r_ctrl_out_xfer_0[31:16], 2'b00}
-                                 : (super_mux && ctrl_super_slot == 2'd0)
-                                 ? (r_tile_vol_01 + ((sp_th_w + sp_ltw_w) << 1) + 32'd4)
-                                 : r_tile_vol_01;
-    wire [31:0] comb_tile_vol_10 = (super_mux && ctrl_super_slot == 2'd3)
-                                 ? {14'd0, r_ctrl_out_xfer_1[15:0], 2'b00}
-                                 : (super_mux && ctrl_super_slot == 2'd0)
-                                 ? (r_tile_vol_10 + ((sp_lth_w + sp_tw_w) << 1) + 32'd4)
-                                 : r_tile_vol_10;
-    wire [31:0] comb_tile_vol_11 = (super_mux && ctrl_super_slot == 2'd3)
-                                 ? {14'd0, r_ctrl_out_xfer_1[31:16], 2'b00}
-                                 : (super_mux && ctrl_super_slot == 2'd0)
-                                 ? (r_tile_vol_11 + ((sp_lth_w + sp_ltw_w) << 1) + 32'd4)
-                                 : r_tile_vol_11;
+    wire [31:0] super_tile_vol_00 = (r_eff_super_slot == 2'd3)
+                                  ? {14'd0, r_ctrl_out_xfer_0[15:0], 2'b00}
+                                  : (r_eff_super_slot == 2'd0)
+                                  ? (r_tile_vol_00 + ((sp_th_w + sp_tw_w) << 1) + 32'd4)
+                                  : r_tile_vol_00;
+    wire [31:0] super_tile_vol_01 = (r_eff_super_slot == 2'd3)
+                                  ? {14'd0, r_ctrl_out_xfer_0[31:16], 2'b00}
+                                  : (r_eff_super_slot == 2'd0)
+                                  ? (r_tile_vol_01 + ((sp_th_w + sp_ltw_w) << 1) + 32'd4)
+                                  : r_tile_vol_01;
+    wire [31:0] super_tile_vol_10 = (r_eff_super_slot == 2'd3)
+                                  ? {14'd0, r_ctrl_out_xfer_1[15:0], 2'b00}
+                                  : (r_eff_super_slot == 2'd0)
+                                  ? (r_tile_vol_10 + ((sp_lth_w + sp_tw_w) << 1) + 32'd4)
+                                  : r_tile_vol_10;
+    wire [31:0] super_tile_vol_11 = (r_eff_super_slot == 2'd3)
+                                  ? {14'd0, r_ctrl_out_xfer_1[31:16], 2'b00}
+                                  : (r_eff_super_slot == 2'd0)
+                                  ? (r_tile_vol_11 + ((sp_lth_w + sp_ltw_w) << 1) + 32'd4)
+                                  : r_tile_vol_11;
 
     // Pre-decode elastic SRAM pool partition split in parallel with r_eff_desc
-    // registration so npu_top / npu_ctrl / u_act_pool receive registered bank
-    // counts directly instead of decoding comb_desc through 6 LUT levels.
+    // registration. In super-block mode, slot 0's dma_ctrl shadow provides
+    // immediate bank counts on cycle 0 of START.
     localparam CSR_ACT_BANK_DEPTH = (((IFM_DEPTH_P % 4096) == 0)
                                   && ((OFM_DEPTH_P % 4096) == 0)
                                   && ((WGT_DEPTH_P % 4096) == 0))
@@ -547,19 +559,22 @@ module npu_csr #(
     localparam CSR_DEF_P0_BANKS   = IFM_DEPTH_P / CSR_ACT_BANK_DEPTH;
     localparam CSR_DEF_WGT_BANKS  = WGT_DEPTH_P / CSR_ACT_BANK_DEPTH;
 
-    wire        comb_dw_stream_cfg = (comb_desc[0][3:0] == 4'd1)
-                                  && (comb_desc[12][15:0] == 16'd0)
-                                  && ({8'd0, comb_desc[5][7:0]} == comb_desc[1][31:16])
-                                  && ({8'd0, comb_desc[5][15:8]} == comb_desc[1][15:0])
-                                  && (comb_desc[3] == 32'h0001_0001)
-                                  && ((comb_desc[24] >> 2) > IFM_DEPTH_P);
-    wire        comb_pool_stream_cfg = (comb_desc[0][3:0] == 4'd3)
-                                    && comb_desc[8][20]
-                                    && (comb_desc[12][15:0] == 16'd0)
-                                    && ((comb_desc[24] >> 2) > IFM_DEPTH_P);
+    wire        comb_dw_stream_cfg = !super_mux
+                                  && (norm_desc[0][3:0] == 4'd1)
+                                  && (norm_desc[12][15:0] == 16'd0)
+                                  && ({8'd0, norm_desc[5][7:0]} == norm_desc[1][31:16])
+                                  && ({8'd0, norm_desc[5][15:8]} == norm_desc[1][15:0])
+                                  && (norm_desc[3] == 32'h0001_0001)
+                                  && ((norm_desc[24] >> 2) > IFM_DEPTH_P);
+    wire        comb_pool_stream_cfg = !super_mux
+                                    && (norm_desc[0][3:0] == 4'd3)
+                                    && norm_desc[8][20]
+                                    && (norm_desc[12][15:0] == 16'd0)
+                                    && ((norm_desc[24] >> 2) > IFM_DEPTH_P);
     wire        comb_slice_stream_cfg = comb_dw_stream_cfg || comb_pool_stream_cfg;
-    wire [3:0]  comb_raw_ifm_banks = comb_desc[21][11:8];
-    wire [3:0]  comb_raw_wgt_banks = comb_desc[21][15:12];
+    wire [31:0] comb_dma_ctrl_eff  = super_mux ? r_super_slot0_dma_ctrl : norm_desc[21];
+    wire [3:0]  comb_raw_ifm_banks = comb_dma_ctrl_eff[11:8];
+    wire [3:0]  comb_raw_wgt_banks = comb_dma_ctrl_eff[15:12];
     wire [3:0]  comb_req_wgt_banks = (comb_slice_stream_cfg
                                       || (comb_raw_wgt_banks == 4'd0)
                                       || ({1'b0, comb_raw_wgt_banks} + 5'd2 > CSR_NUM_POOL_BANKS[4:0]))
@@ -574,8 +589,44 @@ module npu_csr #(
                                       || (comb_raw_ifm_banks >= comb_req_act_banks))
                                    ? comb_def_p0_clip
                                    : comb_raw_ifm_banks;
-    wire        comb_req_keeps_sram = (comb_desc[21][2] || comb_desc[21][3])
-                                   && (comb_desc[12][15:0] == 16'd0);
+    wire        comb_req_keeps_sram = !super_mux
+                                   && (norm_desc[21][2] || norm_desc[21][3])
+                                   && (norm_desc[12][15:0] == 16'd0);
+
+    // ─── Super-block RAM write/read & 4-word/cycle slot loader ───
+    wire        super_win_we   = wr_fire
+                              && (wr_addr[11:8] == 4'h4)
+                              && !r_super_frozen
+                              && (r_super_ctrl[3] || r_super_ctrl[9:8] < 2'd3)
+                              && (wr_addr[7:2] < 6'd44);
+    wire [5:0]  super_wr_raddr = {r_super_ctrl[9:8], wr_addr[7:4]};
+    wire [5:0]  super_ld_raddr = {ctrl_super_slot, super_ld_step};
+    wire [5:0]  super_wb_raddr = {r_super_ctrl[9:8], addr[7:4]};
+
+    always @(posedge clk) begin
+        if (super_win_we) begin
+            case (wr_addr[3:2])
+                2'd0: r_super_mem_b0[super_wr_raddr] <= wr_data;
+                2'd1: r_super_mem_b1[super_wr_raddr] <= wr_data;
+                2'd2: r_super_mem_b2[super_wr_raddr] <= wr_data;
+                2'd3: r_super_mem_b3[super_wr_raddr] <= wr_data;
+            endcase
+        end
+    end
+
+    wire [DATA_W-1:0] super_ld_d0 = r_super_mem_b0[super_ld_raddr];
+    wire [DATA_W-1:0] super_ld_d1 = r_super_mem_b1[super_ld_raddr];
+    wire [DATA_W-1:0] super_ld_d2 = r_super_mem_b2[super_ld_raddr];
+    wire [DATA_W-1:0] super_ld_d3 = r_super_mem_b3[super_ld_raddr];
+    wire [DATA_W-1:0] super_wb_rdata =
+        (addr[3:2] == 2'd0) ? r_super_mem_b0[super_wb_raddr] :
+        (addr[3:2] == 2'd1) ? r_super_mem_b1[super_wb_raddr] :
+        (addr[3:2] == 2'd2) ? r_super_mem_b2[super_wb_raddr] :
+                              r_super_mem_b3[super_wb_raddr];
+
+    wire super_slot_mismatch = !r_eff_is_super || (r_eff_super_slot != ctrl_super_slot);
+    wire super_need_ld       = super_mux && (super_slot_mismatch || r_super_dirty);
+    assign ctrl_super_busy   = super_mux && (super_slot_mismatch || r_super_dirty || super_ld_active);
 
     reg [DATA_W-1:0] r_eff_desc [0:43];
     (* max_fanout = 64 *) reg r_eff_int16;
@@ -591,38 +642,100 @@ module npu_csr #(
     reg [DATA_W-1:0] r_eff_tile_vol_10;
     reg [DATA_W-1:0] r_eff_tile_vol_11;
 
-    integer eff_k;
+    integer eff_k, eff_g;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             for (eff_k = 0; eff_k < 44; eff_k = eff_k + 1)
                 r_eff_desc[eff_k] <= 32'd0;
-            r_eff_int16          <= 1'b0;
-            r_req_p0_banks       <= CSR_DEF_P0_BANKS[3:0];
-            r_req_wgt_banks      <= CSR_DEF_WGT_BANKS[3:0];
-            r_req_keeps_sram     <= 1'b0;
-            r_eff_kernel_eff     <= 32'd0;
-            r_eff_kernel_vol     <= 32'd0;
-            r_eff_k_depth        <= 32'd0;
-            r_eff_in_total_words <= 32'd0;
-            r_eff_tile_vol_00    <= 32'd0;
-            r_eff_tile_vol_01    <= 32'd0;
-            r_eff_tile_vol_10    <= 32'd0;
-            r_eff_tile_vol_11    <= 32'd0;
+            r_eff_int16            <= 1'b0;
+            r_req_p0_banks         <= CSR_DEF_P0_BANKS[3:0];
+            r_req_wgt_banks        <= CSR_DEF_WGT_BANKS[3:0];
+            r_req_keeps_sram       <= 1'b0;
+            r_eff_kernel_eff       <= 32'd0;
+            r_eff_kernel_vol       <= 32'd0;
+            r_eff_k_depth          <= 32'd0;
+            r_eff_in_total_words   <= 32'd0;
+            r_eff_tile_vol_00      <= 32'd0;
+            r_eff_tile_vol_01      <= 32'd0;
+            r_eff_tile_vol_10      <= 32'd0;
+            r_eff_tile_vol_11      <= 32'd0;
+            r_super_slot0_dma_ctrl <= 32'd0;
+            r_eff_is_super         <= 1'b0;
+            r_eff_super_slot       <= 2'd0;
+            r_super_dirty          <= 1'b0;
+            super_ld_active        <= 1'b0;
+            super_ld_step          <= 4'd0;
         end else begin
-            for (eff_k = 0; eff_k < 44; eff_k = eff_k + 1)
-                r_eff_desc[eff_k] <= comb_desc[eff_k];
-            r_eff_int16          <= comb_desc[37][7];
-            r_req_p0_banks       <= comb_req_p0_banks;
-            r_req_wgt_banks      <= comb_req_wgt_banks;
-            r_req_keeps_sram     <= comb_req_keeps_sram;
-            r_eff_kernel_eff     <= comb_kernel_eff;
-            r_eff_kernel_vol     <= comb_kernel_vol;
-            r_eff_k_depth        <= comb_k_depth;
-            r_eff_in_total_words <= comb_in_total_words;
-            r_eff_tile_vol_00    <= comb_tile_vol_00;
-            r_eff_tile_vol_01    <= comb_tile_vol_01;
-            r_eff_tile_vol_10    <= comb_tile_vol_10;
-            r_eff_tile_vol_11    <= comb_tile_vol_11;
+            if (super_win_we && (r_super_ctrl[9:8] == 2'd0) && (wr_addr[7:2] == 6'd21))
+                r_super_slot0_dma_ctrl <= wr_data;
+
+            r_req_p0_banks   <= comb_req_p0_banks;
+            r_req_wgt_banks  <= comb_req_wgt_banks;
+            r_req_keeps_sram <= comb_req_keeps_sram;
+
+            if (!super_mux) begin
+                for (eff_k = 0; eff_k < 44; eff_k = eff_k + 1)
+                    r_eff_desc[eff_k] <= norm_desc[eff_k];
+                r_eff_int16          <= norm_desc[37][7];
+                r_eff_kernel_eff     <= r_kernel_eff;
+                r_eff_kernel_vol     <= r_kernel_vol;
+                r_eff_k_depth        <= r_k_depth;
+                r_eff_in_total_words <= r_in_total_words;
+                r_eff_tile_vol_00    <= r_tile_vol_00;
+                r_eff_tile_vol_01    <= r_tile_vol_01;
+                r_eff_tile_vol_10    <= r_tile_vol_10;
+                r_eff_tile_vol_11    <= r_tile_vol_11;
+                r_eff_is_super       <= 1'b0;
+                r_super_dirty        <= 1'b0;
+                super_ld_active      <= 1'b0;
+                super_ld_step        <= 4'd0;
+            end else if (super_win_we && (r_super_ctrl[9:8] == ctrl_super_slot)) begin
+                r_super_dirty   <= 1'b1;
+                super_ld_active <= 1'b0;
+                super_ld_step   <= 4'd0;
+            end else if (super_ld_active) begin
+                if (r_eff_super_slot != ctrl_super_slot) begin
+                    r_eff_super_slot <= ctrl_super_slot;
+                    r_eff_is_super   <= 1'b0;
+                    super_ld_step    <= 4'd0;
+                end else if (super_ld_step < 4'd11) begin
+                    for (eff_g = 0; eff_g < 11; eff_g = eff_g + 1) begin
+                        if (super_ld_step == eff_g[3:0]) begin
+                            r_eff_desc[4*eff_g + 0] <= super_ld_d0;
+                            r_eff_desc[4*eff_g + 1] <= super_ld_d1;
+                            r_eff_desc[4*eff_g + 2] <= super_ld_d2;
+                            r_eff_desc[4*eff_g + 3] <= super_ld_d3;
+                        end
+                    end
+                    super_ld_step <= super_ld_step + 4'd1;
+                end else begin
+                    r_eff_int16          <= r_eff_desc[37][7];
+                    r_eff_kernel_eff     <= super_kernel_eff;
+                    r_eff_kernel_vol     <= super_kernel_vol;
+                    r_eff_k_depth        <= super_k_depth;
+                    r_eff_in_total_words <= super_in_total_words;
+                    r_eff_tile_vol_00    <= super_tile_vol_00;
+                    r_eff_tile_vol_01    <= super_tile_vol_01;
+                    r_eff_tile_vol_10    <= super_tile_vol_10;
+                    r_eff_tile_vol_11    <= super_tile_vol_11;
+                    r_eff_is_super       <= 1'b1;
+                    r_super_dirty        <= 1'b0;
+                    super_ld_active      <= 1'b0;
+                    super_ld_step        <= 4'd0;
+                end
+            end else if (super_need_ld) begin
+                // Cycle 0 of reload: super_ld_step is already 0, so words 0..3
+                // are available on super_ld_d0..d3 immediately.
+                r_eff_desc[0]    <= super_ld_d0;
+                r_eff_desc[1]    <= super_ld_d1;
+                r_eff_desc[2]    <= super_ld_d2;
+                r_eff_desc[3]    <= super_ld_d3;
+                r_eff_super_slot <= ctrl_super_slot;
+                r_eff_is_super   <= 1'b0;
+                r_super_dirty    <= 1'b0;
+                super_ld_active  <= 1'b1;
+                super_ld_step    <= 4'd1;
+            end
         end
     end
 
@@ -731,8 +844,6 @@ module npu_csr #(
     wire [DATA_W-1:0] cmdq_status_reg = {cmdq_steps_done, 13'd0,
                                           cmdq_error, cmdq_done, cmdq_busy};
 
-    integer super_j;
-
     // ─── Main register write/read logic ───
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -835,12 +946,6 @@ module npu_csr #(
             wb_wr_pend         <= 1'b0;
             wb_wr_addr_r       <= {ADDR_W{1'b0}};
             wb_wr_data_r       <= {DATA_W{1'b0}};
-            for (super_j = 0; super_j < 44; super_j = super_j + 1) begin
-                r_super_desc0[super_j] <= 32'd0;
-                r_super_desc1[super_j] <= 32'd0;
-                r_super_desc2[super_j] <= 32'd0;
-                r_super_desc3[super_j] <= 32'd0;
-            end
         end else begin
             // ─── Self-clearing control bits (pulse for 1 cycle) ───
             r_ctrl[0]      <= 1'b0;  // START auto-clear
@@ -981,19 +1086,9 @@ module npu_csr #(
                         12'h198: r_dma_add_b_addr   <= wr_data; // dual-map
                         12'h19C: r_post_add_stride  <= wr_data;
 
-                        // Super descriptor window (slots 0..2 always writable;
-                        // slot 3 writable when bit 3 enables residual Add).
-                        12'b0100_????_????:
-                            if (!r_super_frozen
-                                && (r_super_ctrl[3] || r_super_ctrl[9:8] < 2'd3)
-                                && wr_addr[7:2] < 6'd44) begin
-                                case (r_super_ctrl[9:8])
-                                    2'd0: r_super_desc0[wr_addr[7:2]] <= wr_data;
-                                    2'd1: r_super_desc1[wr_addr[7:2]] <= wr_data;
-                                    2'd2: r_super_desc2[wr_addr[7:2]] <= wr_data;
-                                    2'd3: r_super_desc3[wr_addr[7:2]] <= wr_data;
-                                endcase
-                            end
+                        // Super descriptor window (0x400..0x4AF) is written by dedicated
+                        // r_super_mem_b0..b3 distributed RAM block above.
+                        12'b0100_????_????: ;
 
                         default: ; // ignore writes to RO/reserved
                     endcase
@@ -1158,14 +1253,9 @@ module npu_csr #(
 
                         12'b0100_????_????:
                             if ((r_super_ctrl[3] || r_super_ctrl[9:8] < 2'd3)
-                                && addr[7:2] < 6'd44) begin
-                                case (r_super_ctrl[9:8])
-                                    2'd0: wb_dat_o <= r_super_desc0[addr[7:2]];
-                                    2'd1: wb_dat_o <= r_super_desc1[addr[7:2]];
-                                    2'd2: wb_dat_o <= r_super_desc2[addr[7:2]];
-                                    2'd3: wb_dat_o <= r_super_desc3[addr[7:2]];
-                                endcase
-                            end else
+                                && addr[7:2] < 6'd44)
+                                wb_dat_o <= super_wb_rdata;
+                            else
                                 wb_dat_o <= 32'd0;
 
                         default: wb_dat_o <= 32'd0;

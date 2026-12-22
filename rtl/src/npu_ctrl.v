@@ -35,6 +35,7 @@ module npu_ctrl #(
     input  wire         ctrl_super_stream_param, // Stream per-stage params on demand
     input  wire [1:0]   ctrl_super_slot,
     input  wire         ctrl_super_slot_valid,
+    input  wire         ctrl_super_busy,
     output reg          super_slot_en,
     output reg  [1:0]   super_slot_select,
     output reg          hw_busy,         // Busy status to CSR
@@ -2916,7 +2917,7 @@ module npu_ctrl #(
                 end
 
                 // ─── Generalized INT8 stride-1 Conv1x1→DW3x3→Conv1x1 super-tile path ───
-                S_SUPER_SLOT_WAIT: begin
+                S_SUPER_SLOT_WAIT: if (!ctrl_super_busy) begin
                     r_row_ctrl_group   <= row_ctrl_group_c;
                     r_row_ctrl_sh      <= row_ctrl_sh_c;
                     r_is_resize        <= 1'b0;
@@ -3142,7 +3143,7 @@ module npu_ctrl #(
                     end
                 end
 
-                S_SUPER_TILE_SLOT0: begin
+                S_SUPER_TILE_SLOT0: if (!ctrl_super_busy) begin
                     r_row_ctrl_group   <= row_ctrl_group_c;
                     r_row_ctrl_sh      <= row_ctrl_sh_c;
                     r_ks_pp_en         <= 1'b0;
@@ -3271,7 +3272,7 @@ module npu_ctrl #(
                     end
                 end
 
-                S_SUPER_STAGE_WAIT: begin
+                S_SUPER_STAGE_WAIT: if (!ctrl_super_busy) begin
                     r_row_ctrl_group   <= row_ctrl_group_c;
                     r_row_ctrl_sh      <= row_ctrl_sh_c;
                     r_ks_pp_en         <= 1'b0;
