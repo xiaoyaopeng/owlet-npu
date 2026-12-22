@@ -237,52 +237,51 @@ module npu_dma #(
     wire [DATA_W-1:0]    ld_wdata_comb   = unpack_load_beat(wb_dat_i, ld_loff);
 
     // ─── Combinational AXI4-friendly contiguous burst beat count (1..16, 4KB-safe) ───
-    wire [15:0] ld_rem_after_first = ld_rem_req - {13'd0, ld_nwords};
-    wire [15:0] ld_extra_beats = (BUS_WORDS == 4) ? ((ld_rem_after_first + 16'd3) >> 2) :
-                                 (BUS_WORDS == 2) ? ((ld_rem_after_first + 16'd1) >> 1) :
-                                                    ld_rem_after_first;
-    wire [16:0] ld_total_beats = non_contig_1d ? 17'd1 : (17'd1 + {1'b0, ld_extra_beats});
-    wire [12:0] bytes_to_4k    = 13'h1000 - {1'b0, cur_aligned_addr[11:0]};
-    wire [12:0] beats_to_4k    = (BUS_BYTES == 16) ? (bytes_to_4k >> 4) :
-                                 (BUS_BYTES == 8)  ? (bytes_to_4k >> 3) :
-                                                     (bytes_to_4k >> 2);
-    wire [16:0] ld_clamped_4k  = (ld_total_beats < {4'd0, beats_to_4k})
-                               ? ld_total_beats : {4'd0, beats_to_4k};
-    assign wb_burst_beats_o    = (ld_clamped_4k > 17'd16) ? 5'd16 :
-                                 (ld_clamped_4k == 17'd0) ? 5'd1  : ld_clamped_4k[4:0];
+    // Any single burst transfers at most 16 beats <= 64 words, so saturating
+    // remaining-word counts to 7 bits (127) and 4KB distance to 5 bits (16)
+    // is mathematically identical while cutting 28-level 17-bit arithmetic to ~6 LUTs.
+    wire [6:0]  ld_tot_s       = (|r_rem_tot[15:7]) ? 7'd127 : r_rem_tot[6:0];
+    wire [6:0]  ld_row_s       = (|r_rem_row[15:7]) ? 7'd127 : r_rem_row[6:0];
+    wire [6:0]  ld_req_s       = (mode_2d && (ld_row_s < ld_tot_s)) ? ld_row_s : ld_tot_s;
+    wire [7:0]  ld_b_raw       = (BUS_WORDS == 4) ? (({5'd0, ld_loff} + {1'b0, ld_req_s} + 8'd3) >> 2) :
+                                 (BUS_WORDS == 2) ? (({5'd0, ld_loff} + {1'b0, ld_req_s} + 8'd1) >> 1) :
+                                                    {1'b0, ld_req_s};
+    wire [4:0]  ld_tot_b_s     = non_contig_1d     ? 5'd1  :
+                                 (ld_b_raw > 8'd16) ? 5'd16 : ld_b_raw[4:0];
+    wire [4:0]  ld_bt_4k_s     = (BUS_BYTES == 16)
+                                 ? ((cur_aligned_addr[11:8] != 4'hF) ? 5'd16 : (5'd16 - {1'b0, cur_aligned_addr[7:4]}))
+                               : (BUS_BYTES == 8)
+                                 ? ((cur_aligned_addr[11:7] != 5'h1F) ? 5'd16 : (5'd16 - {1'b0, cur_aligned_addr[6:3]}))
+                                 : ((cur_aligned_addr[11:6] != 6'h3F) ? 5'd16 : (5'd16 - {1'b0, cur_aligned_addr[5:2]}));
+    wire [4:0]  ld_clamped_4k  = (ld_tot_b_s < ld_bt_4k_s) ? ld_tot_b_s : ld_bt_4k_s;
+    assign wb_burst_beats_o    = (ld_clamped_4k == 5'd0) ? 5'd1 : ld_clamped_4k;
 
     // ─── 4-Outstanding Lookahead Read Burst Descriptor Generator ───
     wire [ADDR_W-1:0] la_aligned_addr = align_ext_addr(la_ext_addr);
     wire [2:0]  la_loff      = addr_lane_off(la_ext_addr[3:2]);
-    wire [2:0]  la_max_bw    = non_contig_1d ? 3'd1 : (BUS_WORDS[2:0] - la_loff);
-    wire [15:0] la_rem_tot   = la_rem_tot_r;
-    wire [15:0] la_rem_row   = la_rem_row_r;
-    wire [15:0] la_rem_req   = (mode_2d && (la_rem_row < la_rem_tot)) ? la_rem_row : la_rem_tot;
-    wire [2:0]  la_tot_sat   = (la_rem_tot_r[15:3] != 13'd0) ? 3'd7 : la_rem_tot_r[2:0];
-    wire [2:0]  la_row_sat   = (la_rem_row_r[15:3] != 13'd0) ? 3'd7 : la_rem_row_r[2:0];
-    wire [2:0]  la_req_sat   = (mode_2d && (la_row_sat < la_tot_sat)) ? la_row_sat : la_tot_sat;
-    wire [2:0]  la_first_w   = (la_req_sat < la_max_bw) ? la_req_sat : la_max_bw;
-    wire [15:0] la_rem_after = la_rem_req - {13'd0, la_first_w};
-    wire [15:0] la_extra_b   = (BUS_WORDS == 4) ? ((la_rem_after + 16'd3) >> 2) :
-                               (BUS_WORDS == 2) ? ((la_rem_after + 16'd1) >> 1) :
-                                                  la_rem_after;
-    wire [16:0] la_tot_b     = non_contig_1d ? 17'd1 : (17'd1 + {1'b0, la_extra_b});
-    wire [12:0] la_b2_4k     = 13'h1000 - {1'b0, la_aligned_addr[11:0]};
-    wire [12:0] la_bt_4k     = (BUS_BYTES == 16) ? (la_b2_4k >> 4) :
-                               (BUS_BYTES == 8)  ? (la_b2_4k >> 3) :
-                                                   (la_b2_4k >> 2);
-    wire [16:0] la_clamp_4k  = (la_tot_b < {4'd0, la_bt_4k}) ? la_tot_b : {4'd0, la_bt_4k};
-    wire [4:0]  la_beats_c   = (la_clamp_4k > 17'd16) ? 5'd16 :
-                               (la_clamp_4k == 17'd0) ? 5'd1  : la_clamp_4k[4:0];
-    wire [4:0]  la_rem_b     = la_beats_c - 5'd1;
-    wire [7:0]  la_tail_cap  = (BUS_WORDS == 4) ? {1'b0, la_rem_b, 2'b00} :
-                               (BUS_WORDS == 2) ? {2'b00, la_rem_b, 1'b0} :
-                                                  {3'b000, la_rem_b};
-    wire [7:0]  la_cap_w     = non_contig_1d ? 8'd1 : ({5'd0, la_first_w} + la_tail_cap);
-    wire [7:0]  la_burst_w   = (la_rem_req[15:8] == 8'd0 && la_rem_req[7:0] < la_cap_w)
-                             ? la_rem_req[7:0] : la_cap_w;
-    wire        la_xfer_end  = (la_rem_tot_r[15:8] == 8'd0) && (la_rem_tot_r[7:0] <= la_burst_w);
-    wire        la_row_end   = mode_2d && (la_rem_row_r[15:8] == 8'd0) && (la_rem_row_r[7:0] <= la_burst_w);
+    wire [6:0]  la_tot_s     = (|la_rem_tot_r[15:7]) ? 7'd127 : la_rem_tot_r[6:0];
+    wire [6:0]  la_row_s     = (|la_rem_row_r[15:7]) ? 7'd127 : la_rem_row_r[6:0];
+    wire [6:0]  la_req_s     = (mode_2d && (la_row_s < la_tot_s)) ? la_row_s : la_tot_s;
+    wire [7:0]  la_b_raw     = (BUS_WORDS == 4) ? (({5'd0, la_loff} + {1'b0, la_req_s} + 8'd3) >> 2) :
+                               (BUS_WORDS == 2) ? (({5'd0, la_loff} + {1'b0, la_req_s} + 8'd1) >> 1) :
+                                                  {1'b0, la_req_s};
+    wire [4:0]  la_tot_b_s   = non_contig_1d      ? 5'd1  :
+                               (la_b_raw > 8'd16) ? 5'd16 : la_b_raw[4:0];
+    wire [4:0]  la_bt_4k_s   = (BUS_BYTES == 16)
+                               ? ((la_aligned_addr[11:8] != 4'hF) ? 5'd16 : (5'd16 - {1'b0, la_aligned_addr[7:4]}))
+                             : (BUS_BYTES == 8)
+                               ? ((la_aligned_addr[11:7] != 5'h1F) ? 5'd16 : (5'd16 - {1'b0, la_aligned_addr[6:3]}))
+                               : ((la_aligned_addr[11:6] != 6'h3F) ? 5'd16 : (5'd16 - {1'b0, la_aligned_addr[5:2]}));
+    wire [4:0]  la_clamp_4k  = (la_tot_b_s < la_bt_4k_s) ? la_tot_b_s : la_bt_4k_s;
+    wire [4:0]  la_beats_c   = (la_clamp_4k == 5'd0) ? 5'd1 : la_clamp_4k;
+    wire [6:0]  la_beats_w   = (BUS_WORDS == 4) ? {la_beats_c, 2'b00} :
+                               (BUS_WORDS == 2) ? {1'b0, la_beats_c, 1'b0} :
+                                                  {2'b00, la_beats_c};
+    wire [6:0]  la_cap_w     = non_contig_1d ? 7'd1 : (la_beats_w - {4'd0, la_loff});
+    wire [6:0]  la_burst_w7  = (la_req_s < la_cap_w) ? la_req_s : la_cap_w;
+    wire [7:0]  la_burst_w   = {1'b0, la_burst_w7};
+    wire        la_xfer_end  = (la_tot_s <= la_burst_w7);
+    wire        la_row_end   = mode_2d && (la_row_s <= la_burst_w7);
 
     assign la_valid_o = (state == S_LOAD) && wb_cyc_o && wb_stb_o && !abort
                       && la_active && (la_os_cnt < 3'd4);

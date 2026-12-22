@@ -19,7 +19,7 @@ DMA_BUS_PROTO ?= 0
 # CPU and DDR controller. 100 MHz -> DDR3-800 (400 MHz CK). The NPU clock
 # is separate; DDR3 will not lock if that CK is produced from a 50 MHz sys clock.
 SYS_CLK_FREQ  ?= 100e6
-NPU_CLK_FREQ  ?= 50e6
+NPU_CLK_FREQ  ?= 80e6
 # One Vivado process. Keep it off the full CPU quota.
 VIVADO_MAX_THREADS ?= 4
 GATEWARE      := build/xilinx_zc706/gateware
@@ -40,10 +40,13 @@ synth-xc7:
 	@grep -E "Found and reported|Estimated number of LCs" $(SYNTH_LOG) | tail -n 5
 	@echo "Full log saved to $(SYNTH_LOG)"
 
+# ZC706 FPGA DMA protocol (axi4 for full burst/outstanding DDR3 throughput, wb for legacy)
+ZC706_DMA_PROTO ?= axi4
+
 zc706-gen:
 	python3 zc706_npu.py --build --no-compile-gateware --no-compile-software \
 		--sys-clk-freq $(SYS_CLK_FREQ) --npu-clk-freq $(NPU_CLK_FREQ) \
-		--dma-bus-width 128 \
+		--dma-bus-width 128 --dma-bus-proto $(ZC706_DMA_PROTO) \
 		--vivado-max-threads $(VIVADO_MAX_THREADS)
 
 zc706-sim:
@@ -68,7 +71,7 @@ zc706-synth: zc706-gen
 
 zc706-build:
 	python3 zc706_npu.py --build --sys-clk-freq $(SYS_CLK_FREQ) --npu-clk-freq $(NPU_CLK_FREQ) \
-		--dma-bus-width 128 \
+		--dma-bus-width 128 --dma-bus-proto $(ZC706_DMA_PROTO) \
 		--vivado-max-threads $(VIVADO_MAX_THREADS)
 
 clean:

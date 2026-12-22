@@ -28,6 +28,7 @@ from litex.soc.cores.clock import S7MMCM, S7IDELAYCTRL
 
 from litedram.modules import MT8JTF12864
 from litedram.phy import s7ddrphy
+from litedram.frontend.axi import LiteDRAMAXI2Native
 from litedram.frontend.wishbone import LiteDRAMWishbone2Native
 
 from xilinx_zc706 import Platform
@@ -73,10 +74,12 @@ class CRG(Module):
 # SoC ----------------------------------------------------------------------------------------------
 
 class ZC706NPUSoC(SoCCore):
-    def __init__(self, platform, sys_clk_freq=100e6, npu_clk_freq=50e6,
-                 dma_bus_width=128, **kwargs):
+    def __init__(self, platform, sys_clk_freq=100e6, npu_clk_freq=80e6,
+                 dma_bus_width=128, dma_bus_proto="axi4", **kwargs):
         if dma_bus_width not in (32, 64, 128):
             raise ValueError(f"Unsupported dma_bus_width={dma_bus_width}; must be 32, 64, or 128")
+        if dma_bus_proto not in ("wb", "axi4"):
+            raise ValueError(f"Unsupported dma_bus_proto={dma_bus_proto}; must be 'wb' or 'axi4'")
 
         # JTAGBone is how the host writes the model blob into DDR.
         kwargs["with_jtagbone"] = True
@@ -118,13 +121,21 @@ class ZC706NPUSoC(SoCCore):
             l2_cache_size=0,
         )
 
+        verilog_defines = [
+            "TARGET_FPGA_XILINX=1",
+            f"DMA_BUS_WIDTH={dma_bus_width}",
+        ]
+        if dma_bus_proto == "axi4":
+            verilog_defines.extend(["DMA_AXI4=1", "DMA_BUS_PROTO=1"])
         if hasattr(platform.toolchain, "pre_synthesis_commands"):
+            defines_str = " ".join(verilog_defines)
             platform.toolchain.pre_synthesis_commands.append(
-                "set_property verilog_define {{TARGET_FPGA_XILINX=1}} [current_fileset]"
+                f"set_property verilog_define {{{{{defines_str}}}}} [current_fileset]"
             )
         self.submodules.npu = npu = NPUCore(
             platform,
             dma_bus_width=dma_bus_width,
+            dma_bus_proto=dma_bus_proto,
             sim_ddr_bridge=False,
             clk_domain="npu",
         )
@@ -143,13 +154,24 @@ class ZC706NPUSoC(SoCCore):
             data_width=dma_bus_width,
             clock_domain="npu",
         )
-        self.submodules.npu_dma = ClockDomainsRenamer("npu")(
-            LiteDRAMWishbone2Native(
-                wishbone=npu.wb_master,
-                port=dma_port,
-                base_address=self.bus.regions["main_ram"].origin,
+        if dma_bus_proto == "axi4":
+            self.submodules.npu_dma = ClockDomainsRenamer("npu")(
+                LiteDRAMAXI2Native(
+                    axi=npu.axi_master,
+                    port=dma_port,
+                    w_buffer_depth=16,
+                    r_buffer_depth=64,
+                    base_address=self.bus.regions["main_ram"].origin,
+                )
             )
-        )
+        else:
+            self.submodules.npu_dma = ClockDomainsRenamer("npu")(
+                LiteDRAMWishbone2Native(
+                    wishbone=npu.wb_master,
+                    port=dma_port,
+                    base_address=self.bus.regions["main_ram"].origin,
+                )
+            )
 
         self.irq.add("npu")
 
@@ -159,14 +181,16 @@ def main():
 
     parser = LiteXArgumentParser(
         platform=Platform,
-        description="Owlet NPU on Xilinx ZC706 (DDR3 + JTAGBone, NPU at 50 MHz)",
+        description="Owlet NPU on Xilinx ZC706 (DDR3 + JTAGBone, 128-bit AXI4 NPU at 80 MHz)",
     )
     parser.add_target_argument("--sys-clk-freq", default=100e6, type=float,
                                help="CPU / DDR controller clock (default: 100e6, DDR3-800)")
-    parser.add_target_argument("--npu-clk-freq", default=50e6, type=float,
-                               help="NPU clock (default: 50e6)")
+    parser.add_target_argument("--npu-clk-freq", default=80e6, type=float,
+                               help="NPU clock (default: 80e6)")
     parser.add_target_argument("--dma-bus-width", default=128, type=int, choices=[32, 64, 128],
-                               help="NPU DMA Wishbone data width in bits (default: 128)")
+                               help="NPU DMA data width in bits (default: 128)")
+    parser.add_target_argument("--dma-bus-proto", default="axi4", type=str, choices=["wb", "axi4"],
+                               help="NPU DMA master bus protocol (default: axi4)")
     args = parser.parse_args()
 
     platform = Platform()
@@ -175,6 +199,7 @@ def main():
         sys_clk_freq=args.sys_clk_freq,
         npu_clk_freq=args.npu_clk_freq,
         dma_bus_width=args.dma_bus_width,
+        dma_bus_proto=args.dma_bus_proto,
         **parser.soc_argdict,
     )
     builder = Builder(soc, **parser.builder_argdict)

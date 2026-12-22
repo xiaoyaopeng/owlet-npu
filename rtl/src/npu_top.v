@@ -1192,11 +1192,12 @@ module npu_top #(
     wire [`SRAM_B_WIDTH-1:0] wgt_b_rdata;
 
     npu_act_pool #(
-        .BANK_DEPTH (ACT_BANK_DEPTH),
-        .NUM_BANKS  (NUM_POOL_BANKS),
-        .ADDR_W     (ACT_ADDR_W),
-        .PORT_A_W   (DMA_DATA_W),
-        .RD_PIPE    (1)
+        .BANK_DEPTH  (ACT_BANK_DEPTH),
+        .NUM_BANKS   (NUM_POOL_BANKS),
+        .ADDR_W      (ACT_ADDR_W),
+        .PORT_A_W    (DMA_DATA_W),
+        .RD_PIPE     (1),
+        .SHARED_B_WR (1)
     ) u_act_pool (
         .clk            (clk),
         .rst_n          (rst_n),
