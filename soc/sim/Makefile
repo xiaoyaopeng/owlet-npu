@@ -57,6 +57,10 @@ VERILATOR_FLAGS += +define+WGT_KB=$(WGT_KB)
 VERILATOR_FLAGS += +define+PARAM_KB=$(PARAM_KB)
 VERILATOR_FLAGS += +define+DMA_BUS_WIDTH=$(DMA_BUS_WIDTH)
 VERILATOR_FLAGS += +define+DDR_TIMING_DEFAULT=1
+TARGET ?=
+ifneq ($(TARGET),)
+VERILATOR_FLAGS += +define+$(TARGET)
+endif
 
 # Debug defines (enabled when DEBUG=1)
 ifeq ($(DEBUG),1)

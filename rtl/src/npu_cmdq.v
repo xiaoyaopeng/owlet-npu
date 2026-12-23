@@ -106,8 +106,14 @@ module npu_cmdq #(
     reg        param_preloaded;
     reg [31:0] cur_pbc;
 
-    // 16-word circular command FIFO
-    reg [31:0] fifo_mem [0:FIFO_DEPTH-1];
+    // 16-word circular command FIFO organized as 4 banks x 4x32 (bank = idx[1:0],
+    // row = idx[3:2]). Each bank sees at most 1 write per cycle even on 128-bit
+    // 4-word/cycle bursts, replacing 4-write-port 16-entry FF muxes (~1,087 LUTs)
+    // with four tiny 4-entry non-reset banks (~250 LUTs).
+    reg [31:0] fifo_b0 [0:3];
+    reg [31:0] fifo_b1 [0:3];
+    reg [31:0] fifo_b2 [0:3];
+    reg [31:0] fifo_b3 [0:3];
     reg [3:0]  fifo_wptr;
     reg [3:0]  fifo_rptr;
     reg [4:0]  fifo_cnt;
@@ -125,10 +131,16 @@ module npu_cmdq #(
 
     wire ext_cancel = ctrl_abort || (ctrl_soft_rst && !soft_rst_hold);
 
-    // Next FIFO pop helpers
-    wire [3:0]  rptr_p1   = fifo_rptr + 4'd1;
-    wire [31:0] fifo_w0   = fifo_mem[fifo_rptr];
-    wire [31:0] fifo_w1   = fifo_mem[rptr_p1];
+    // Next FIFO pop helpers (bank = ptr[1:0], row = ptr[3:2])
+    wire [3:0]  rptr_p1 = fifo_rptr + 4'd1;
+    wire [31:0] fifo_w0 = (fifo_rptr[1:0] == 2'd0) ? fifo_b0[fifo_rptr[3:2]]
+                        : (fifo_rptr[1:0] == 2'd1) ? fifo_b1[fifo_rptr[3:2]]
+                        : (fifo_rptr[1:0] == 2'd2) ? fifo_b2[fifo_rptr[3:2]]
+                                                   : fifo_b3[fifo_rptr[3:2]];
+    wire [31:0] fifo_w1 = (rptr_p1[1:0] == 2'd0) ? fifo_b0[rptr_p1[3:2]]
+                        : (rptr_p1[1:0] == 2'd1) ? fifo_b1[rptr_p1[3:2]]
+                        : (rptr_p1[1:0] == 2'd2) ? fifo_b2[rptr_p1[3:2]]
+                                                 : fifo_b3[rptr_p1[3:2]];
 
     // Calculate safe burst length (up to 4 beats @ 128b / 8 beats @ 64b / 8 beats @ 32b,
     // never overflowing the 16-word FIFO and never crossing a 4KB AXI4 boundary).
@@ -182,6 +194,30 @@ module npu_cmdq #(
     wire [2:0] push_nwords = (BUS_WORDS[2:0] - first_lane);
     wire       hdr_pop_ok  = (fifo_cnt >= 5'd1)
                           && !(((fifo_w0 == 32'hFFFF_FFFF) || fifo_w0[16]) && wb_cyc_o);
+
+    // Per-bank 1-write-port decode for the 4-bank 4x32 FIFO (no async reset needed)
+    wire       fifo_wr_fire = wb_cyc_o && wb_ack_i && !ext_cancel;
+    wire [1:0] fbk_k0 = 2'd0 - fifo_wptr[1:0];
+    wire [1:0] fbk_k1 = 2'd1 - fifo_wptr[1:0];
+    wire [1:0] fbk_k2 = 2'd2 - fifo_wptr[1:0];
+    wire [1:0] fbk_k3 = 2'd3 - fifo_wptr[1:0];
+    wire [3:0] fbk_idx0 = fifo_wptr + {2'd0, fbk_k0};
+    wire [3:0] fbk_idx1 = fifo_wptr + {2'd0, fbk_k1};
+    wire [3:0] fbk_idx2 = fifo_wptr + {2'd0, fbk_k2};
+    wire [3:0] fbk_idx3 = fifo_wptr + {2'd0, fbk_k3};
+    wire [1:0] fbk_src0 = first_lane[1:0] + fbk_k0;
+    wire [1:0] fbk_src1 = first_lane[1:0] + fbk_k1;
+    wire [1:0] fbk_src2 = first_lane[1:0] + fbk_k2;
+    wire [1:0] fbk_src3 = first_lane[1:0] + fbk_k3;
+
+    always @(posedge clk) begin
+        if (fifo_wr_fire) begin
+            if ({1'b0, fbk_k0} < push_nwords) fifo_b0[fbk_idx0[3:2]] <= beat_word[fbk_src0];
+            if ({1'b0, fbk_k1} < push_nwords) fifo_b1[fbk_idx1[3:2]] <= beat_word[fbk_src1];
+            if ({1'b0, fbk_k2} < push_nwords) fifo_b2[fbk_idx2[3:2]] <= beat_word[fbk_src2];
+            if ({1'b0, fbk_k3} < push_nwords) fifo_b3[fbk_idx3[3:2]] <= beat_word[fbk_src3];
+        end
+    end
 
     integer fi;
     reg [2:0]  pop_nwords;
@@ -256,8 +292,6 @@ module npu_cmdq #(
             scan_word_r[1]   <= 32'd0;
             scan_word_r[2]   <= 32'd0;
             scan_word_r[3]   <= 32'd0;
-            for (fi = 0; fi < FIFO_DEPTH; fi = fi + 1)
-                fifo_mem[fi] <= 32'd0;
         end else begin
             // Single-cycle pulse defaults
             csr_we           <= 1'b0;
@@ -304,10 +338,7 @@ module npu_cmdq #(
                 // ─── Memory Burst Fetch Engine ───
                 if (wb_cyc_o) begin
                     if (wb_ack_i) begin
-                        for (fi = 0; fi < BUS_WORDS; fi = fi + 1) begin
-                            if (fi[2:0] >= first_lane)
-                                fifo_mem[fifo_wptr + (fi[3:0] - {1'b0, first_lane})] <= beat_word[fi];
-                        end
+                        // 4-bank FIFO write handled by dedicated always @(posedge clk) above
                         scan_vld_r     <= 1'b1;
                         scan_flane_r   <= first_lane;
                         scan_word_r[0] <= beat_word[0];

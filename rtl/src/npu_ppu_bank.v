@@ -51,6 +51,24 @@ module npu_ppu_bank #(
     assign out_s  = out_wide[DATA_W-1:0];
     assign vout_s = vout_wide[0];
 
+    // Single shared 4-stage layer-static control pipeline across all N lanes
+    // (saves 22b x 4 x (N-1) = 1,320 FFs / ~150 SRLs in 16-lane bank).
+    reg [1:0]             s1_mode, s2a_mode, s2_mode, s3_mode;
+    reg                   s1_relu_en, s2a_relu_en, s2_relu_en, s3_relu_en;
+    reg                   s1_relu6_en, s2a_relu6_en, s2_relu6_en, s3_relu6_en;
+    reg                   s1_zp_en, s2a_zp_en, s2_zp_en, s3_zp_en;
+    reg                   s1_int16, s2a_int16, s2_int16, s3_int16;
+    reg signed [ZP_W-1:0] s1_clamp_max, s2a_clamp_max, s2_clamp_max, s3_clamp_max;
+
+    always @(posedge clk) begin
+        s1_mode      <= mode;       s2a_mode      <= s1_mode;      s2_mode      <= s2a_mode;      s3_mode      <= s2_mode;
+        s1_relu_en   <= relu_en;    s2a_relu_en   <= s1_relu_en;   s2_relu_en   <= s2a_relu_en;   s3_relu_en   <= s2_relu_en;
+        s1_relu6_en  <= relu6_en;   s2a_relu6_en  <= s1_relu6_en;  s2_relu6_en  <= s2a_relu6_en;  s3_relu6_en  <= s2_relu6_en;
+        s1_zp_en     <= zp_en;      s2a_zp_en     <= s1_zp_en;     s2_zp_en     <= s2a_zp_en;     s3_zp_en     <= s2_zp_en;
+        s1_int16     <= int16_mode; s2a_int16     <= s1_int16;     s2_int16     <= s2a_int16;     s3_int16     <= s2_int16;
+        s1_clamp_max <= clamp_max;  s2a_clamp_max <= s1_clamp_max; s2_clamp_max <= s2a_clamp_max; s3_clamp_max <= s2_clamp_max;
+    end
+
     genvar gi;
     generate
         for (gi = 0; gi < N; gi = gi + 1) begin : lanes
@@ -77,14 +95,15 @@ module npu_ppu_bank #(
                 assign zp_i   = zp_wide[16*gi +: 16];
             end
 
-            npu_ppu #(
+            npu_ppu_lane #(
                 .ACC_W(ACC_W), .DATA_W(DATA_W), .BIAS_W(BIAS_W),
                 .MULT_W(MULT_W), .SHIFT_W(SHIFT_W), .ZP_W(ZP_W)
             ) u_ppu (
                 .clk(clk), .rst_n(rst_n),
-                .mode(mode), .relu_en(relu_en), .relu6_en(relu6_en),
-                .bias_en(bias_en), .zp_en(zp_en),
-                .int16_mode(int16_mode), .clamp_max(clamp_max),
+                .mode_s0(mode), .bias_en_s0(bias_en),
+                .mode_s2a(s2a_mode), .mode_s2(s2_mode), .mode_s3(s3_mode),
+                .relu_en_s3(s3_relu_en), .relu6_en_s3(s3_relu6_en),
+                .zp_en_s3(s3_zp_en), .int16_s3(s3_int16), .clamp_max_s3(s3_clamp_max),
                 .acc_in(acc_i), .in_valid(val_i),
                 .bias(bias_i), .mult_m(m_i), .shift_s(s_i), .zero_point(zp_i),
                 .out_data(out_wide[DATA_W*gi +: DATA_W]),

@@ -1240,7 +1240,8 @@ module npu_top #(
         .ADDR_W      (ACT_ADDR_W),
         .PORT_A_W    (DMA_DATA_W),
         .RD_PIPE     (1),
-        .SHARED_B_WR (1)
+        .SHARED_B_WR (1),
+        .SHARED_A_WR (1)
     ) u_act_pool (
         .clk            (clk),
         .rst_n          (rst_n_pool),

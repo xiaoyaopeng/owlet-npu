@@ -66,6 +66,20 @@ module npu_sram #(
                 end
             end
 
+            // Hoist Port-A word rotation ONCE outside the 16 sub-banks (1x 4:1 vs 16x 4:1)
+            wire [PORT_A_W-1:0] a_wd_rot;
+            if (PORT_A_WORDS == 4) begin : g_pa_rot4
+                wire [PORT_A_W-1:0] a_rs0 = a_rot[0]
+                    ? {a_wdata[3*DATA_W-1:0], a_wdata[4*DATA_W-1:3*DATA_W]} : a_wdata;
+                assign a_wd_rot = a_rot[1]
+                    ? {a_rs0[2*DATA_W-1:0], a_rs0[4*DATA_W-1:2*DATA_W]} : a_rs0;
+            end else if (PORT_A_WORDS == 2) begin : g_pa_rot2
+                assign a_wd_rot = a_rot[0]
+                    ? {a_wdata[DATA_W-1:0], a_wdata[2*DATA_W-1:DATA_W]} : a_wdata;
+            end else begin : g_pa_rot1
+                assign a_wd_rot = a_wdata;
+            end
+
             genvar sb;
             for (sb = 0; sb < 16; sb = sb + 1) begin : g_sb
                 wire [3:0]            a_k       = sb[3:0] - a_rot;
@@ -88,13 +102,13 @@ module npu_sram #(
 
                 if (PORT_A_WORDS == 1) begin : g_pa1
                     assign sb_a_we = (a_k == 4'd0) && a_we[0] && !sb_a_oob;
-                    assign sb_a_wd = a_wdata[DATA_W-1:0];
+                    assign sb_a_wd = a_wd_rot[DATA_W-1:0];
                 end else if (PORT_A_WORDS == 2) begin : g_pa2
                     assign sb_a_we = (a_k < 4'd2) && a_we[a_k[0]] && !sb_a_oob;
-                    assign sb_a_wd = a_wdata[DATA_W*a_k[0] +: DATA_W];
+                    assign sb_a_wd = a_wd_rot[DATA_W*sb[0] +: DATA_W];
                 end else begin : g_pa4
                     assign sb_a_we = (a_k < 4'd4) && a_we[a_k[1:0]] && !sb_a_oob;
-                    assign sb_a_wd = a_wdata[DATA_W*a_k[1:0] +: DATA_W];
+                    assign sb_a_wd = a_wd_rot[DATA_W*sb[1:0] +: DATA_W];
                 end
 
                 wire                  b_carry;

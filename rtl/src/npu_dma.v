@@ -148,21 +148,32 @@ module npu_dma #(
         end
     endfunction
 
-    function [DATA_W-1:0] pack_store_beat;
+    // Initial beat in S_STORE_REQ always starts at word 0 of sram_rdata_wide,
+    // so only a small 1..4-way lane shift on sram_rdata_wide[DATA_W-1:0] is needed.
+    wire [DATA_W-1:0] req_dat_comb;
+    generate
+        if (BUS_WORDS == 4) begin : g_req_sh4
+            assign req_dat_comb = (req_loff[1:0] == 2'd0) ? sram_rdata_wide[127:0]
+                                : (req_loff[1:0] == 2'd1) ? {sram_rdata_wide[95:0], 32'd0}
+                                : (req_loff[1:0] == 2'd2) ? {sram_rdata_wide[63:0], 64'd0}
+                                                          : {sram_rdata_wide[31:0], 96'd0};
+        end else if (BUS_WORDS == 2) begin : g_req_sh2
+            assign req_dat_comb = req_loff[0] ? {sram_rdata_wide[31:0], 32'd0}
+                                              : sram_rdata_wide[63:0];
+        end else begin : g_req_sh1
+            assign req_dat_comb = sram_rdata_wide[31:0];
+        end
+    endgenerate
+
+    // Burst continuation beats in S_STORE always have aligned ext_addr (nxt_loff == 0),
+    // reducing 19:1 + adder steering to a clean 16:1 per-lane word mux on base_idx[3:0].
+    function [DATA_W-1:0] extract_aligned_beat;
         input [`SRAM_B_WIDTH+96-1:0] wide_ext;
-        input [4:0]                  base_idx;
-        input [2:0]                  loff;
+        input [3:0]                  base_idx;
         integer bus_ln;
-        reg [4:0] word_idx;
         begin
-            pack_store_beat = {DATA_W{1'b0}};
-            for (bus_ln = 0; bus_ln < BUS_WORDS; bus_ln = bus_ln + 1) begin
-                if (bus_ln[2:0] >= loff) begin
-                    word_idx = base_idx + {2'd0, (bus_ln[2:0] - loff)};
-                    if (word_idx < 5'd19)
-                        pack_store_beat[32*bus_ln +: 32] = wide_ext[32*word_idx +: 32];
-                end
-            end
+            for (bus_ln = 0; bus_ln < BUS_WORDS; bus_ln = bus_ln + 1)
+                extract_aligned_beat[32*bus_ln +: 32] = wide_ext[32*({1'b0, base_idx} + bus_ln[4:0]) +: 32];
         end
     endfunction
 
@@ -329,7 +340,6 @@ module npu_dma #(
     wire        req_row_end  = mode_2d && (r_rem_row[15:3] == 13'd0) && (r_rem_row[2:0] <= req_nwords);
     wire        req_burst_end = req_xfer_end || req_row_end || non_contig_1d
                               || (addr_lane_off(req_next_ext[3:2]) != 3'd0);
-    wire [DATA_W-1:0] req_dat_comb = pack_store_beat({96'd0, sram_rdata_wide}, 5'd0, req_loff);
     wire [SEL_W-1:0]  req_sel_comb = make_write_sel(req_loff, req_nwords);
 
     // Next-beat setup in S_STORE when continuing burst (!r_st_burst_end)
@@ -364,7 +374,7 @@ module npu_dma #(
     wire [`SRAM_B_WIDTH+96-1:0] nxt_wide_concat = st_wide_wrap
         ? {96'd0, store_pf_buf}
         : cur_wide_concat;
-    wire [DATA_W-1:0] nxt_dat_comb = pack_store_beat(nxt_wide_concat, nxt_wide_idx, nxt_loff);
+    wire [DATA_W-1:0] nxt_dat_comb = extract_aligned_beat(nxt_wide_concat, nxt_wide_idx[3:0]);
     wire [SEL_W-1:0]  nxt_sel_comb = make_write_sel(nxt_loff, nxt_nwords);
 
     // Wishbone-B4 Rule 3.20: wb_cti_o is registered per beat via r_st_burst_end /

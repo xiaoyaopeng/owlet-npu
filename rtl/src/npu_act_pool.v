@@ -27,13 +27,14 @@
 `include "npu_defines.vh"
 
 module npu_act_pool #(
-    parameter BANK_DEPTH = 4096,
-    parameter NUM_BANKS  = 10,
-    parameter ADDR_W     = $clog2(NUM_BANKS * BANK_DEPTH),
-    parameter BEAT_W     = `SRAM_B_WIDTH,
-    parameter PORT_A_W   = 32,
-    parameter RD_PIPE    = 0,    // 1 = add 1-cycle registered Port B read output (2-cycle read latency for 200 MHz)
-    parameter SHARED_B_WR = 0    // 1 = p0_b_we and p1_b_we are mutually exclusive and share p0_b_wdata* (cuts 1x 512b rotator + 10x 512b mux)
+    parameter BANK_DEPTH  = 4096,
+    parameter NUM_BANKS   = 10,
+    parameter ADDR_W      = $clog2(NUM_BANKS * BANK_DEPTH),
+    parameter BEAT_W      = `SRAM_B_WIDTH,
+    parameter PORT_A_W    = 32,
+    parameter RD_PIPE     = 0,    // 1 = add 1-cycle registered Port B read output (2-cycle read latency for 200 MHz)
+    parameter SHARED_B_WR = 0,    // 1 = p0_b_we and p1_b_we are mutually exclusive and share p0_b_wdata* (cuts 1x 512b rotator + 10x 512b mux)
+    parameter SHARED_A_WR = 0     // 1 = p0/p1/p2 Port A writes are mutually exclusive and share p0_a_wdata (hoists 1x 128b rotator for all 160 sub-banks)
 )(
     input  wire                     clk,
     input  wire                     rst_n,
@@ -193,6 +194,29 @@ module npu_act_pool #(
     wire [2:0]            p2_a_head_n   = p2_a_rem[2:0];
     wire [(PORT_A_W/32)-1:0] p2_a_we_tail = p2_a_we >> p2_a_head_n;
     wire [PORT_A_W-1:0]      p2_a_wd_tail = p2_a_wdata >> {p2_a_head_n, 5'd0};
+
+    // Hoisted single Port-A word-rotator shared across all NUM_BANKS x 16 sub-banks.
+    // Because BANK_DEPTH is a multiple of PORT_A_WORDS, (sb - off) mod PORT_A_WORDS
+    // is identical for both the primary bank and the straddled secondary bank.
+    localparam USE_EXT_ROT_A = USE_EXT_ROT && (SHARED_A_WR != 0) && ((BANK_DEPTH % PORT_A_WORDS) == 0);
+    wire [PORT_A_W-1:0] shared_a_wd_rot;
+    generate
+        if (USE_EXT_ROT_A) begin : gen_ext_rot_a
+            wire [1:0] wr_a_rot = p0_a_en ? p0_a_off[1:0]
+                                : p1_a_en ? p1_a_off[1:0]
+                                          : p2_a_off[1:0];
+            if (PORT_A_WORDS == 4) begin : g_rota4
+                wire [127:0] ra_s0 = wr_a_rot[0] ? {p0_a_wdata[95:0], p0_a_wdata[127:96]} : p0_a_wdata;
+                assign shared_a_wd_rot = wr_a_rot[1] ? {ra_s0[63:0], ra_s0[127:64]} : ra_s0;
+            end else if (PORT_A_WORDS == 2) begin : g_rota2
+                assign shared_a_wd_rot = wr_a_rot[0] ? {p0_a_wdata[31:0], p0_a_wdata[63:32]} : p0_a_wdata;
+            end else begin : g_rota1
+                assign shared_a_wd_rot = p0_a_wdata;
+            end
+        end else begin : gen_no_ext_rot_a
+            assign shared_a_wd_rot = {PORT_A_W{1'b0}};
+        end
+    endgenerate
 
     localparam BANK_IS_POW2 = (BANK_DEPTH == (1 << BANK_OFF_W));
 
@@ -395,12 +419,17 @@ module npu_act_pool #(
                                                 : a_is_p1_pri ? p1_a_off
                                                 : a_is_p2_pri ? p2_a_off
                                                 : {BANK_OFF_W{1'b0}};
-            wire [PORT_A_W-1:0]      bk_a_wdata = a_is_p0_pri ? p0_a_wdata
-                                                : a_is_p0_sec ? p0_a_wd_tail
-                                                : a_is_p1_pri ? p1_a_wdata
-                                                : a_is_p1_sec ? p1_a_wd_tail
-                                                : a_is_p2_pri ? p2_a_wdata
-                                                : p2_a_wd_tail;
+            wire [PORT_A_W-1:0]      bk_a_wdata;
+            if (USE_EXT_ROT_A) begin : g_wda_ext_shared
+                assign bk_a_wdata = shared_a_wd_rot;
+            end else begin : g_wda_mux
+                assign bk_a_wdata = a_is_p0_pri ? p0_a_wdata
+                                  : a_is_p0_sec ? p0_a_wd_tail
+                                  : a_is_p1_pri ? p1_a_wdata
+                                  : a_is_p1_sec ? p1_a_wd_tail
+                                  : a_is_p2_pri ? p2_a_wdata
+                                  : p2_a_wd_tail;
+            end
 
             // Port B routing (strictly disjoint p0 / p1 / p2 ownership; p2 read-only).
             // Because bk_in_p* bounds BK_IDX within the partition and 5-bit phys5
@@ -464,10 +493,11 @@ module npu_act_pool #(
             end
 
             npu_sram_wide #(
-                .DEPTH        (BANK_DEPTH),
-                .BEAT_W       (BEAT_W),
-                .PORT_A_W     (PORT_A_W),
-                .EXTERNAL_ROT (USE_EXT_ROT)
+                .DEPTH          (BANK_DEPTH),
+                .BEAT_W         (BEAT_W),
+                .PORT_A_W       (PORT_A_W),
+                .EXTERNAL_ROT   (USE_EXT_ROT),
+                .EXTERNAL_ROT_A (USE_EXT_ROT_A)
             ) u_bank (
                 .clk          (clk),
                 .a_en         (bk_a_en),

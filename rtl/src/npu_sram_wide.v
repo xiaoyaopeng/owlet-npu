@@ -19,11 +19,12 @@
 `include "npu_defines.vh"
 
 module npu_sram_wide #(
-    parameter DEPTH        = 1024,
-    parameter ADDR_W       = $clog2(DEPTH),
-    parameter BEAT_W       = `SRAM_B_WIDTH,
-    parameter PORT_A_W     = 32,
-    parameter EXTERNAL_ROT = 0  // 1: caller pre-rotates b_wdata_wide/b_wmask and post-rotates b_rdata
+    parameter DEPTH          = 1024,
+    parameter ADDR_W         = $clog2(DEPTH),
+    parameter BEAT_W         = `SRAM_B_WIDTH,
+    parameter PORT_A_W       = 32,
+    parameter EXTERNAL_ROT   = 0,  // 1: caller pre-rotates b_wdata_wide/b_wmask and post-rotates b_rdata
+    parameter EXTERNAL_ROT_A = 0   // 1: caller pre-rotates a_wdata by a_addr[1:0] words (zero per-subbank mux)
 )(
     input  wire                     clk,
 
@@ -99,10 +100,12 @@ module npu_sram_wide #(
                     assign sb_a_wd = a_wdata[31:0];
                 end else if (PORT_A_WORDS == 2) begin : g_pa2
                     assign sb_a_we = (a_k < 4'd2) && a_we[a_k[0]] && !sb_a_oob;
-                    assign sb_a_wd = a_wdata[32*a_k[0] +: 32];
+                    assign sb_a_wd = EXTERNAL_ROT_A ? a_wdata[32*sb[0]   +: 32]
+                                                    : a_wdata[32*a_k[0]  +: 32];
                 end else begin : g_pa4
                     assign sb_a_we = (a_k < 4'd4) && a_we[a_k[1:0]] && !sb_a_oob;
-                    assign sb_a_wd = a_wdata[32*a_k[1:0] +: 32];
+                    assign sb_a_wd = EXTERNAL_ROT_A ? a_wdata[32*sb[1:0]  +: 32]
+                                                    : a_wdata[32*a_k[1:0] +: 32];
                 end
 
                 wire                  b_carry;
