@@ -15,7 +15,9 @@ module npu_sram #(
     parameter ADDR_W         = $clog2(DEPTH),
     parameter PORT_A_W       = DATA_W,
     parameter PORT_B_W       = DATA_W,
-    parameter EXTERNAL_ROT_A = 0
+    parameter EXTERNAL_ROT_A = 0,
+    parameter PORT_A_WR_ONLY = 0,
+    parameter PORT_B_RD_ONLY = 0
 )(
     input  wire                         clk,
 
@@ -132,10 +134,12 @@ module npu_sram #(
                 assign sb_b_oob_w[sb] = sb_b_oob;
 
                 npu_sram_dp_bank #(
-                    .DATA_W    (DATA_W),
-                    .DEPTH     (SUB_DEPTH),
-                    .ADDR_W    (SUB_ADDR_W),
-                    .BYTE_WE_B (0)
+                    .DATA_W         (DATA_W),
+                    .DEPTH          (SUB_DEPTH),
+                    .ADDR_W         (SUB_ADDR_W),
+                    .BYTE_WE_B      (0),
+                    .PORT_A_WR_ONLY (PORT_A_WR_ONLY),
+                    .PORT_B_RD_ONLY (PORT_B_RD_ONLY)
                 ) u_sub_bank (
                     .clk     (clk),
                     .a_en    (a_en && !sb_a_oob),
@@ -154,7 +158,7 @@ module npu_sram #(
             integer oi;
             reg [3:0] src_sb;
             always @(*) begin
-                a_rdata = sb_a_rdata[r_a_rot];
+                a_rdata = (PORT_A_WR_ONLY != 0) ? {DATA_W{1'b0}} : sb_a_rdata[r_a_rot];
                 for (oi = 0; oi < 16; oi = oi + 1) begin
                     src_sb = r_b_rot + oi[3:0];
                     b_rdata[DATA_W*oi +: DATA_W] = r_b_oob[src_sb] ? {DATA_W{1'b0}} : sb_b_rdata[src_sb];

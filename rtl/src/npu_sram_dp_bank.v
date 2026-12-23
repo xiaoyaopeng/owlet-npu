@@ -18,11 +18,13 @@
 `include "npu_defines.vh"
 
 module npu_sram_dp_bank #(
-    parameter DATA_W    = 32,
-    parameter DEPTH     = 256,
-    parameter ADDR_W    = $clog2(DEPTH),
-    parameter BYTE_WE_B = 1,
-    parameter BWE_W     = (BYTE_WE_B != 0) ? (DATA_W / 8) : 1
+    parameter DATA_W         = 32,
+    parameter DEPTH          = 256,
+    parameter ADDR_W         = $clog2(DEPTH),
+    parameter BYTE_WE_B      = 1,
+    parameter PORT_A_WR_ONLY = 0, // 1: Port A write-only (no a_rdata read path)
+    parameter PORT_B_RD_ONLY = 0, // 1: Port B read-only (with PORT_A_WR_ONLY=1 -> pure 1W1R SDP / 2P-RF)
+    parameter BWE_W          = (BYTE_WE_B != 0) ? (DATA_W / 8) : 1
 )(
     input  wire              clk,
 
@@ -69,7 +71,47 @@ module npu_sram_dp_bank #(
     // synopsys translate_on
 
     generate
-        if (BYTE_WE_B != 0) begin : g_byte_we_b
+        if ((PORT_A_WR_ONLY != 0) && (PORT_B_RD_ONLY != 0)) begin : g_sdp_1w1r
+            // Pure Simple Dual-Port (1W1R): Port A write-only, Port B read-only.
+            // Maps to Xilinx RAMB18E1 SDP (512x36) / ASIC 1R1W 2P-RF macro (~30% smaller than TDP).
+            wire _unused_sdp_b = &{1'b0, b_bwe, b_wdata};
+            always @(posedge clk) begin
+                if (a_en && a_we)
+                    sub_mem[a_addr] <= a_wdata;
+            end
+            always @(posedge clk) begin
+                if (b_en)
+                    r_qb <= sub_mem[b_addr];
+            end
+            assign a_rdata = {DATA_W{1'b0}};
+        end else if (PORT_A_WR_ONLY != 0) begin : g_pa_wo
+            // Port A write-only (DMA load), Port B synchronous read + write.
+            always @(posedge clk) begin
+                if (a_en && a_we)
+                    sub_mem[a_addr] <= a_wdata;
+            end
+            if (BYTE_WE_B != 0) begin : g_pb_bwe
+                integer bi;
+                always @(posedge clk) begin
+                    if (b_en) begin
+                        for (bi = 0; bi < BWE_W; bi = bi + 1) begin
+                            if (b_bwe[bi])
+                                sub_mem[b_addr][8*bi +: 8] <= b_wdata[8*bi +: 8];
+                        end
+                        r_qb <= sub_mem[b_addr];
+                    end
+                end
+            end else begin : g_pb_wwe
+                always @(posedge clk) begin
+                    if (b_en) begin
+                        if (b_bwe[0])
+                            sub_mem[b_addr] <= b_wdata;
+                        r_qb <= sub_mem[b_addr];
+                    end
+                end
+            end
+            assign a_rdata = {DATA_W{1'b0}};
+        end else if (BYTE_WE_B != 0) begin : g_byte_we_b
             // Two-process True Dual-Port READ_FIRST template with symmetric
             // byte-wide write enables (Vivado UG901 / Quartus / Yosys).
             wire [BWE_W-1:0] a_bwe = {BWE_W{a_we}};
@@ -94,6 +136,7 @@ module npu_sram_dp_bank #(
                     r_qb <= sub_mem[b_addr];
                 end
             end
+            assign a_rdata = r_qa;
         end else begin : g_word_we_b
             // Two-process True Dual-Port READ_FIRST template with word write enable.
             always @(posedge clk) begin
@@ -111,10 +154,10 @@ module npu_sram_dp_bank #(
                     r_qb <= sub_mem[b_addr];
                 end
             end
+            assign a_rdata = r_qa;
         end
     endgenerate
 
-    assign a_rdata = r_qa;
     assign b_rdata = r_qb;
 
 endmodule

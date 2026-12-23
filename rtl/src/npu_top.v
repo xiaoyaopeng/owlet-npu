@@ -327,7 +327,6 @@ module npu_top #(
     wire [DMA_WORDS-1:0]   dma_sram_we;
     wire [15:0]            dma_sram_addr_o;
     wire [DMA_DATA_W-1:0]  dma_sram_wdata;
-    wire [31:0]            dma_sram_rdata;
     wire                   dma_sram_wide_en;
     wire [15:0]            dma_sram_wide_addr;
     wire [`SRAM_B_WIDTH-1:0] dma_sram_rdata_wide;
@@ -965,7 +964,7 @@ module npu_top #(
         .sram_we        (dma_sram_we),
         .sram_addr_o    (dma_sram_addr_o),
         .sram_wdata     (dma_sram_wdata),
-        .sram_rdata     (dma_sram_rdata),
+        .sram_rdata     (32'd0),
         .sram_wide_en   (),
         .sram_wide_addr (),
         .sram_rdata_wide({`SRAM_B_WIDTH{1'b0}}),
@@ -1019,7 +1018,7 @@ module npu_top #(
         .sram_we        (),
         .sram_addr_o    (),
         .sram_wdata     (),
-        .sram_rdata     (dma_sram_rdata),
+        .sram_rdata     (32'd0),
         .sram_wide_en   (dma_sram_wide_en),
         .sram_wide_addr (dma_sram_wide_addr),
         .sram_rdata_wide(dma_sram_rdata_wide),
@@ -1200,12 +1199,10 @@ module npu_top #(
     wire [DMA_WORDS-1:0]    act_a_we;
     wire [ACT_ADDR_W-1:0]   act_a_addr;
     wire [DMA_DATA_W-1:0]   act_a_wdata;
-    wire [31:0]             act_a_rdata;
     wire                    ofm_a_en;
     wire [DMA_WORDS-1:0]    ofm_a_we;
     wire [ACT_ADDR_W-1:0]   ofm_a_addr;
     wire [DMA_DATA_W-1:0]   ofm_a_wdata;
-    wire [31:0]             ofm_a_rdata;
     wire                    act_b_en;
     wire [ACT_ADDR_W-1:0]   act_b_addr;
     wire [`SRAM_B_WIDTH-1:0] act_b_rdata;
@@ -1218,7 +1215,6 @@ module npu_top #(
     wire [DMA_WORDS-1:0]    wgt_a_we;
     wire [WGT_ADDR_W-1:0]   wgt_a_addr;
     wire [DMA_DATA_W-1:0]   wgt_a_wdata;
-    wire [31:0]             wgt_a_rdata;
     wire                    wgt_b_en;
     wire [WGT_ADDR_W-1:0]   wgt_b_addr;
     wire [`SRAM_B_WIDTH-1:0] wgt_b_rdata;
@@ -1232,7 +1228,8 @@ module npu_top #(
         .SHARED_B_WR    (1),
         .SHARED_A_WR    (1),
         .PRE_ROT_A      (DMA_PRE_ROT_A),
-        .NO_SCALAR_B_WR (1)
+        .NO_SCALAR_B_WR (1),
+        .PORT_A_WR_ONLY (1)
     ) u_act_pool (
         .clk            (clk),
         .rst_n          (rst_n_pool),
@@ -1243,7 +1240,7 @@ module npu_top #(
         .p0_a_we        (act_a_we),
         .p0_a_addr      (act_a_addr),
         .p0_a_wdata     (act_a_wdata),
-        .p0_a_rdata     (act_a_rdata),
+        .p0_a_rdata     (),
         .p0_b_en        (act_b_en),
         .p0_b_we        (act_phys0_b_we),
         .p0_b_addr      (act_b_addr),
@@ -1256,7 +1253,7 @@ module npu_top #(
         .p1_a_we        (ofm_a_we),
         .p1_a_addr      (ofm_a_addr),
         .p1_a_wdata     (ofm_a_wdata),
-        .p1_a_rdata     (ofm_a_rdata),
+        .p1_a_rdata     (),
         .p1_b_en        (ofm_b_en),
         .p1_b_we        (ofm_phys1_b_we),
         .p1_b_addr      (ofm_b_addr),
@@ -1269,20 +1266,17 @@ module npu_top #(
         .p2_a_we        (wgt_a_we),
         .p2_a_addr      (wgt_a_addr),
         .p2_a_wdata     (wgt_a_wdata),
-        .p2_a_rdata     (wgt_a_rdata),
+        .p2_a_rdata     (),
         .p2_b_en        (wgt_b_en),
         .p2_b_addr      (wgt_b_addr),
         .p2_b_rdata     (wgt_b_rdata)
     );
 
-    // --- Parameter SRAM ---
-    // Port A: DMA access (load per-channel params)
-    // Port B: PPU reads during post-processing
+    // --- Parameter SRAM (pure 1W1R SDP: Port A DMA write-only, Port B PPU read-only) ---
     wire                      param_a_en;
     wire [DMA_WORDS-1:0]      param_a_we;
     wire [PARAM_ADDR_W-1:0]   param_a_addr;
     wire [DMA_DATA_W-1:0]     param_a_wdata;
-    wire [31:0]               param_a_rdata;
     wire                        param_b_en;
     wire [PARAM_ADDR_W-1:0]     param_b_addr;
     wire [`SRAM_B_WIDTH-1:0]    param_b_rdata;
@@ -1292,14 +1286,16 @@ module npu_top #(
         .DEPTH          (PARAM_DEPTH),
         .PORT_A_W       (DMA_DATA_W),
         .PORT_B_W       (`SRAM_B_WIDTH),
-        .EXTERNAL_ROT_A (DMA_PRE_ROT_A)
+        .EXTERNAL_ROT_A (DMA_PRE_ROT_A),
+        .PORT_A_WR_ONLY (1),
+        .PORT_B_RD_ONLY (1)
     ) u_sram_param (
         .clk    (clk),
         .a_en   (param_a_en),
         .a_we   (param_a_we),
         .a_addr (param_a_addr),
         .a_wdata(param_a_wdata),
-        .a_rdata(param_a_rdata),
+        .a_rdata(),
         .b_en   (param_b_en),
         .b_we   (1'b0),
         .b_addr (param_b_addr),
@@ -1369,12 +1365,6 @@ module npu_top #(
     assign param_a_we    = dma_sram_we;
     assign param_a_addr  = dma_sram_addr_o[PARAM_ADDR_W-1:0];
     assign param_a_wdata = dma_sram_wdata;
-
-    // DMA read data mux (store reads OFM = sel 3)
-    wire [31:0] ofm_dma_rdata = act_role_swap ? act_a_rdata : ofm_a_rdata;
-    assign dma_sram_rdata = (dma_bank_sel == 2'd0) ? wgt_a_rdata :
-                            (dma_bank_sel == 2'd2) ? param_a_rdata :
-                                                     ofm_dma_rdata;
 
     // ════════════════════════════════════════════════════════════════════
     // PPU — Post-Processing Unit (8-lane time-multiplexed bank)

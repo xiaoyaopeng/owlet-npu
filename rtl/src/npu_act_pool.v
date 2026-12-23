@@ -38,7 +38,8 @@ module npu_act_pool #(
     parameter PRE_ROT_A      = 0, // 1 = p0_a_wdata is already pre-rotated by a_addr[1:0] at DMA FF output (0 LUTs before 160 BRAM DIBDI pins)
     parameter NO_SCALAR_B_WR = 0, // 1 = all Port B writes use non-zero b_wmask + b_wdata_wide (drops 512b wr_scalar mux)
     parameter WGT_ALIGN_64B  = `WGT_ALIGN_64B, // 1 = S1: p2 Port-B reads are 64B (16-word) aligned (drops p2 rotr512_w + p2 straddle)
-    parameter DMA_ALIGN_16B  = `DMA_ALIGN_16B  // 1 = S4: Port-A 128b accesses are 16B (4-word) aligned (drops Port-A straddle + sub-bank adders)
+    parameter DMA_ALIGN_16B  = `DMA_ALIGN_16B, // 1 = S4: Port-A 128b accesses are 16B (4-word) aligned (drops Port-A straddle + sub-bank adders)
+    parameter PORT_A_WR_ONLY = 0               // 1 = Port A write-only (drops p*_a_rdata muxes; top bank always WGT-only -> 1W1R SDP)
 )(
     input  wire                     clk,
     input  wire                     rst_n,
@@ -512,7 +513,9 @@ module npu_act_pool #(
                 .EXTERNAL_ROT   (USE_EXT_ROT),
                 .EXTERNAL_ROT_A (USE_EXT_ROT_A),
                 .NO_B_OOB_RD    (USE_EXT_ROT),
-                .ALIGN_A_4W     (USE_ALIGN_A4)
+                .ALIGN_A_4W     (USE_ALIGN_A4),
+                .PORT_A_WR_ONLY (PORT_A_WR_ONLY),
+                .PORT_B_RD_ONLY ((PORT_A_WR_ONLY != 0) && (bk == NUM_BANKS - 1) ? 1 : 0)
             ) u_bank (
                 .clk          (clk),
                 .a_en         (bk_a_en),
@@ -608,22 +611,27 @@ module npu_act_pool #(
         end
     end
 
-    // Port A read mux (balanced indexed lookup, padded to 16)
-    wire [31:0] a_bk_w [0:15];
-    genvar ak;
+    // Port A read mux (omitted when PORT_A_WR_ONLY=1; DMA Store reads OFM via Port B)
     generate
-        for (ak = 0; ak < 16; ak = ak + 1) begin : g_a_pad
-            if (ak < NUM_BANKS) begin : g_a_v
-                assign a_bk_w[ak] = bank_a_rdata[ak];
-            end else begin : g_a_z
-                assign a_bk_w[ak] = 32'd0;
+        if (PORT_A_WR_ONLY != 0) begin : g_pa_wo_rdata
+            assign p0_a_rdata = 32'd0;
+            assign p1_a_rdata = 32'd0;
+            assign p2_a_rdata = 32'd0;
+        end else begin : g_pa_rd_mux
+            wire [31:0] a_bk_w [0:15];
+            genvar ak;
+            for (ak = 0; ak < 16; ak = ak + 1) begin : g_a_pad
+                if (ak < NUM_BANKS) begin : g_a_v
+                    assign a_bk_w[ak] = bank_a_rdata[ak];
+                end else begin : g_a_z
+                    assign a_bk_w[ak] = 32'd0;
+                end
             end
+            assign p0_a_rdata = r_p0_a_valid ? a_bk_w[r_p0_a_phys] : 32'd0;
+            assign p1_a_rdata = r_p1_a_valid ? a_bk_w[r_p1_a_phys] : 32'd0;
+            assign p2_a_rdata = r_p2_a_valid ? a_bk_w[r_p2_a_phys] : 32'd0;
         end
     endgenerate
-
-    assign p0_a_rdata = r_p0_a_valid ? a_bk_w[r_p0_a_phys] : 32'd0;
-    assign p1_a_rdata = r_p1_a_valid ? a_bk_w[r_p1_a_phys] : 32'd0;
-    assign p2_a_rdata = r_p2_a_valid ? a_bk_w[r_p2_a_phys] : 32'd0;
 
     // Port B read mux & rotation
     wire [BEAT_W-1:0] p0_b_rdata_c, p1_b_rdata_c, p2_b_rdata_c;

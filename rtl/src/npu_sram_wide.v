@@ -26,7 +26,9 @@ module npu_sram_wide #(
     parameter EXTERNAL_ROT   = 0,  // 1: caller pre-rotates b_wdata_wide/b_wmask and post-rotates b_rdata
     parameter EXTERNAL_ROT_A = 0,  // 1: caller pre-rotates a_wdata by a_addr[1:0] words (zero per-subbank mux)
     parameter NO_B_OOB_RD    = 0,  // 1: caller masks out-of-range Port-B tail words (drops 512b r_b_oob gate per bank)
-    parameter ALIGN_A_4W     = 0   // 1: S4 — Port-A 128b accesses are 4-word (16B) aligned (no carry/oob/subtractor)
+    parameter ALIGN_A_4W     = 0,  // 1: S4 — Port-A 128b accesses are 4-word (16B) aligned (no carry/oob/subtractor)
+    parameter PORT_A_WR_ONLY = 0,  // 1: Port A write-only (drops a_rdata path)
+    parameter PORT_B_RD_ONLY = 0   // 1: Port B read-only (with PORT_A_WR_ONLY=1 -> pure 1W1R SDP)
 )(
     input  wire                     clk,
 
@@ -154,10 +156,12 @@ module npu_sram_wide #(
                 assign sb_b_oob_w[sb] = sb_b_oob;
 
                 npu_sram_dp_bank #(
-                    .DATA_W    (32),
-                    .DEPTH     (SUB_DEPTH),
-                    .ADDR_W    (SUB_ADDR_W),
-                    .BYTE_WE_B (1)
+                    .DATA_W         (32),
+                    .DEPTH          (SUB_DEPTH),
+                    .ADDR_W         (SUB_ADDR_W),
+                    .BYTE_WE_B      (1),
+                    .PORT_A_WR_ONLY (PORT_A_WR_ONLY),
+                    .PORT_B_RD_ONLY (PORT_B_RD_ONLY)
                 ) u_sub_bank (
                     .clk     (clk),
                     .a_en    (a_en && !sb_a_oob),
@@ -176,14 +180,14 @@ module npu_sram_wide #(
             if (EXTERNAL_ROT && (NO_B_OOB_RD != 0)) begin : g_rd_ext_no_oob
                 integer oi;
                 always @(*) begin
-                    a_rdata = sb_a_rdata[r_a_rot];
+                    a_rdata = (PORT_A_WR_ONLY != 0) ? 32'd0 : sb_a_rdata[r_a_rot];
                     for (oi = 0; oi < 16; oi = oi + 1)
                         b_rdata[32*oi +: 32] = sb_b_rdata[oi];
                 end
             end else if (EXTERNAL_ROT) begin : g_rd_ext_rot
                 integer oi;
                 always @(*) begin
-                    a_rdata = sb_a_rdata[r_a_rot];
+                    a_rdata = (PORT_A_WR_ONLY != 0) ? 32'd0 : sb_a_rdata[r_a_rot];
                     for (oi = 0; oi < 16; oi = oi + 1)
                         b_rdata[32*oi +: 32] = r_b_oob[oi] ? 32'd0 : sb_b_rdata[oi];
                 end
@@ -196,7 +200,7 @@ module npu_sram_wide #(
                 integer oi;
                 reg [3:0] src_sb;
                 always @(*) begin
-                    a_rdata = sb_a_rdata[r_a_rot];
+                    a_rdata = (PORT_A_WR_ONLY != 0) ? 32'd0 : sb_a_rdata[r_a_rot];
                     for (oi = 0; oi < 16; oi = oi + 1) begin
                         src_sb = r_b_rot + oi[3:0];
                         b_rdata[32*oi +: 32] = r_b_oob[src_sb] ? 32'd0 : sb_b_rdata[src_sb];
