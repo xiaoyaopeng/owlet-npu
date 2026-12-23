@@ -22,6 +22,7 @@ read_verilog -defer -sv -DSYNTHESIS -I../include \
     ../src/npu_wb_to_axi4.v \
     ../src/npu_ctrl.v \
     ../src/npu_param_cache.v \
+    ../src/npu_vec_alu.v \
     ../src/npu_compute.v \
     ../src/npu_top.v
 

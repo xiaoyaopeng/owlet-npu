@@ -382,33 +382,18 @@ module npu_top #(
                    || (compute_state == 7'd72)   // S_ROW_TAIL
                    || (compute_state == 7'd21)   // S_DW_DRAIN
                    || (compute_state == 7'd25)   // S_DW_PPU_WAIT
-                   || (compute_state == 7'd35)   // S_POOL_PPU
-                   || (compute_state == 7'd36)   // S_POOL_PPU_WAIT
-                   || (compute_state == 7'd37)   // S_POOL_WB
-                   || (compute_state == 7'd45)   // S_ADD_PPU
-                   || (compute_state == 7'd46)   // S_ADD_PPU_WAIT
-                   || (compute_state == 7'd47)   // S_ADD_WB
                    || (compute_state == 7'd57)   // S_RESIZE_PPU
                    || (compute_state == 7'd58)   // S_RESIZE_PPU_WAIT
                    || (compute_state == 7'd59)   // S_RESIZE_WB
                    || (compute_state == 7'd78)   // S_ADD_VEC_WAIT
                    || (compute_state == 7'd79)   // S_ADD_VEC_WB
                    || (compute_state == 7'd84)   // S_POOL_VEC_WAIT
-                   || (compute_state == 7'd85)   // S_POOL_VEC_WB
                    || (compute_state == 7'd91)   // S_RSZ_VEC_WAIT
                    || (compute_state == 7'd92);  // S_RSZ_VEC_WB
     wire st_is_pool = (compute_state == 7'd81)   // S_POOL_VEC_READ
-                   || (compute_state == 7'd82)   // S_POOL_VEC_ACC
-                   || (compute_state == 7'd87)   // S_POOL_VEC_DIV
-                   || (compute_state == 7'd32)   // S_POOL_READ
-                   || (compute_state == 7'd33)   // S_POOL_ACC
-                   || (compute_state == 7'd34);  // S_POOL_DIV
+                   || (compute_state == 7'd87);  // S_POOL_VEC_DIV
     wire st_is_add  = (compute_state == 7'd75)   // S_ADD_VEC_READ_A
-                   || (compute_state == 7'd76)   // S_ADD_VEC_READ_B
-                   || (compute_state == 7'd77)   // S_ADD_VEC_COMPUTE
-                   || (compute_state == 7'd42)   // S_ADD_READ_A
-                   || (compute_state == 7'd43)   // S_ADD_READ_B
-                   || (compute_state == 7'd44);  // S_ADD_COMPUTE
+                   || (compute_state == 7'd77);  // S_ADD_VEC_COMPUTE
     wire st_is_rsz  = (compute_state >= 7'd49 && compute_state <= 7'd61)
                    || (compute_state == 7'd64)
                    || (compute_state == 7'd65)
@@ -422,14 +407,11 @@ module npu_top #(
                    || (compute_state == 7'd19)   // S_DW_WGT_LOAD
                    || (compute_state == 7'd22)   // S_DW_PARAM
                    || (compute_state == 7'd30)   // S_POOL_SETUP
-                   || (compute_state == 7'd31)   // S_POOL_CH_SETUP
-                   || (compute_state == 7'd39)   // S_POOL_CH_NEXT
                    || (compute_state == 7'd40)   // S_ADD_SETUP
                    || (compute_state == 7'd41)   // S_ADD_PARAM
                    || (compute_state == 7'd48)   // S_ADD_NEXT
                    || (compute_state == 7'd73)   // S_ROW_GRP
                    || (compute_state == 7'd80)   // S_POOL_VEC_PARAM
-                   || (compute_state == 7'd86)   // S_POOL_VEC_NEXT
                    || (compute_state == 7'd88);  // S_RSZ_VEC_PARAM
     wire st_active  = compute_active;
     wire st_cls     = st_is_mac | st_is_wait | st_is_wb | st_is_pool
@@ -798,7 +780,7 @@ module npu_top #(
         .cfg_wgt_sram_base  (reg_wgt_sram_base),
         .cfg_param_sram_base(reg_param_sram_base),
         .cfg_dma_wgt_per_oc (reg_dma_wgt_per_oc),
-        .cfg_wgt_layout     (reg_wgt_layout[0]),
+        .cfg_wgt_layout     (1'b1),
         .cfg_dma_out_size   (reg_dma_out_size),
         .cfg_tile_in_size   (reg_dma_tile_in_size),
         .cfg_param_count    (reg_post_param_count[15:0]),
@@ -1586,7 +1568,7 @@ module npu_top #(
         .wgt_k_start        (wgt_k_start),
         .wgt_reload_done    (wgt_reload_done),
         .cfg_wgt_per_oc     (reg_dma_wgt_per_oc),
-        .cfg_wgt_layout     (reg_wgt_layout[0]),
+        .cfg_wgt_layout     (1'b1),
         .cfg_group_major    (group_major_en),
         .cfg_ks_pp_en       (ks_pp_en),
         .db_prefetch_done   (db_prefetch_done),

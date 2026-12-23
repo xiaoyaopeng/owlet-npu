@@ -964,14 +964,58 @@ def fuse_graph(nodes, weights):
 
     skip_outputs = set()  # outputs that are consumed by fused relu/clip
 
-    # Build passthrough map: shape-only ops redirect output → input
-    # (these ops don't change values, just tensor shape)
-    passthrough_map = {}  # output_name → input_name (the data source)
-    for node in nodes:
-        if node.op_type in ('Reshape', 'Flatten', 'Squeeze', 'Unsqueeze'):
-            passthrough_map[node.outputs[0]] = node.inputs[0]
+    # Build passthrough map: shape-only / identity / no-op ops redirect output -> input
+    # (zero-copy graph-level elimination — no NPU layer or DDR traffic emitted)
+    passthrough_map = {}  # output_name -> input_name (the data source)
+    eliminated_nodes = set()
 
-    # Resolve transitive passthrough (e.g. Reshape → Flatten chain)
+    # Count consumers per tensor to safely fold single-consumer zero-Pad into Conv/Pool
+    tensor_consumers = {}
+    for node in nodes:
+        for inp in node.inputs:
+            if inp and inp not in weights:
+                tensor_consumers.setdefault(inp, []).append(node)
+
+    for node in nodes:
+        if node.op_type in ('Reshape', 'Flatten', 'Squeeze', 'Unsqueeze',
+                            'Identity', 'Dropout'):
+            passthrough_map[node.outputs[0]] = node.inputs[0]
+            eliminated_nodes.add(id(node))
+        elif node.op_type == 'Pad':
+            # Fold constant-0 spatial Pad directly into a single Conv/Pool consumer
+            mode = node.attrs.get('mode', 'constant')
+            if isinstance(mode, bytes):
+                mode = mode.decode('utf-8', errors='ignore')
+            pad_vals = None
+            const_val = 0.0
+            if len(node.inputs) >= 2 and node.inputs[1] in weights:
+                pad_vals = [int(x) for x in weights[node.inputs[1]].flatten()]
+                if len(node.inputs) >= 3 and node.inputs[2] in weights:
+                    const_val = float(weights[node.inputs[2]].flatten()[0])
+            elif 'pads' in node.attrs:
+                pad_vals = [int(x) for x in node.attrs['pads']]
+                const_val = float(node.attrs.get('value', 0.0))
+            consumers = tensor_consumers.get(node.outputs[0], [])
+            if (mode == 'constant' and const_val == 0.0 and pad_vals is not None
+                    and len(pad_vals) == 8
+                    and pad_vals[0] == 0 and pad_vals[1] == 0
+                    and pad_vals[4] == 0 and pad_vals[5] == 0
+                    and len(consumers) == 1
+                    and consumers[0].op_type in ('Conv', 'MaxPool', 'AveragePool')):
+                cnode = consumers[0]
+                old_pads = list(cnode.attrs.get('pads', [0, 0, 0, 0]))
+                if len(old_pads) == 2:
+                    old_pads = [old_pads[0], old_pads[1], old_pads[0], old_pads[1]]
+                cnode.attrs['pads'] = [
+                    old_pads[0] + pad_vals[2],
+                    old_pads[1] + pad_vals[3],
+                    old_pads[2] + pad_vals[6],
+                    old_pads[3] + pad_vals[7],
+                ]
+                passthrough_map[node.outputs[0]] = node.inputs[0]
+                eliminated_nodes.add(id(node))
+
+    # Resolve transitive passthrough (e.g. Reshape -> Flatten chain)
     def resolve_passthrough(tensor_name):
         """Trace through passthrough ops to find the original data tensor."""
         visited = set()
@@ -981,8 +1025,8 @@ def fuse_graph(nodes, weights):
         return tensor_name
 
     # First pass: mark relu/clip nodes that can be fused
-    relu_inputs = {}   # input_tensor → output_tensor (for Relu)
-    relu6_inputs = {}  # input_tensor → output_tensor (for Clip(0,6) aka ReLU6)
+    relu_inputs = {}   # input_tensor -> output_tensor (for Relu)
+    relu6_inputs = {}  # input_tensor -> output_tensor (for Clip(0,6) aka ReLU6)
     for node in nodes:
         if node.op_type == 'Relu':
             relu_inputs[node.inputs[0]] = node.outputs[0]
@@ -1021,8 +1065,36 @@ def fuse_graph(nodes, weights):
                     "are supported"
                 )
 
+    # Zero-copy elimination for no-op 1x1 Pool, 1x1 Resize, and single-input Concat
+    for node in nodes:
+        if id(node) in eliminated_nodes or not node.outputs:
+            continue
+        out_t = node.outputs[0]
+        has_act = (out_t in relu_inputs) or (out_t in relu6_inputs)
+        if has_act:
+            continue
+        if node.op_type in ('MaxPool', 'AveragePool'):
+            ks = node.attrs.get('kernel_shape', [])
+            st = node.attrs.get('strides', [1, 1])
+            pd = node.attrs.get('pads', [0, 0, 0, 0])
+            if ks == [1, 1] and st == [1, 1] and all(p == 0 for p in pd):
+                passthrough_map[out_t] = node.inputs[0]
+                eliminated_nodes.add(id(node))
+        elif node.op_type in ('Resize', 'Upsample'):
+            if (node.input_shape and node.output_shape
+                    and list(node.input_shape) == list(node.output_shape)):
+                passthrough_map[out_t] = node.inputs[0]
+                eliminated_nodes.add(id(node))
+        elif node.op_type == 'Concat':
+            data_inps = [inp for inp in node.inputs if inp and inp not in weights]
+            if len(data_inps) == 1:
+                passthrough_map[out_t] = data_inps[0]
+                eliminated_nodes.add(id(node))
+
     # Second pass: build fused ops
     for node in nodes:
+        if id(node) in eliminated_nodes:
+            continue
         if node.op_type in ('Relu', 'Clip'):
             continue  # handled by fusion
         if node.op_type in ('Constant', 'Reshape', 'Flatten', 'Squeeze',

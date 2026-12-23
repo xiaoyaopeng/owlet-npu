@@ -13,6 +13,7 @@ Hardware architecture, microarchitecture datapath, offline `NPU1` binary format,
 | [mac_array_and_datapath.md](mac_array_and_datapath.md) | 64-lane K-major Row Engine, 192 independent 1D LUTRAM banks (`wrow/abuf/avec`), 64-lane DW sliding-window reuse, and activation feed datapath |
 | [interface-spec.md](interface-spec.md) | Authoritative offline `NPU1` binary format and descriptor layout specification (V1.4) |
 | [npu-register-spec.md](npu-register-spec.md) | Complete CSR register map (`0x000-0x4AF`), `CMDQ` & Super-Block registers, performance counters, and programming examples (V1.4) |
+| [hardware_contract.md](hardware_contract.md) | Authoritative hardware-software contract: max supported tensor/kernel/tiling dimensions, CSR bitwidth masks, S1/S2/S4 alignment, and SRAM limits |
 | [QUICK_START.md](QUICK_START.md) | End-to-end quick-start guide covering runnable `examples/`, ONNX PTQ, CSIM, RTL cocotb, SoC Verilator + Visual Profiler, and FPGA synthesis |
 
 ## Key Hardware Specifications

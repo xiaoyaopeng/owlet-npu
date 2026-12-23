@@ -767,20 +767,29 @@ module npu_csr #(
     assign reg_req_wgt_banks    = r_req_wgt_banks;
     assign reg_req_keeps_sram   = r_req_keeps_sram;
 
-    assign reg_layer_mode       = {r_eff_desc[0][31:4], r_eff_op_mode};
-    assign reg_in_dim_hw        = r_eff_desc[1];
-    assign reg_in_dim_c         = r_eff_desc[2];
-    assign reg_out_dim_hw       = r_eff_desc[3];
-    assign reg_out_dim_c        = r_eff_desc[4];
-    assign reg_kernel_size      = r_eff_desc[5];
-    assign reg_stride           = r_eff_desc[6];
-    assign reg_padding          = r_eff_desc[7];
-    assign reg_pool_cfg         = r_eff_desc[8];
-    assign reg_resize_cfg       = r_eff_desc[9];
-    assign reg_deconv_cfg       = r_eff_desc[10];
-    assign reg_concat_cfg       = r_eff_desc[11];
-    assign reg_tile_cfg         = r_eff_desc[12];
-    assign reg_tile_count       = r_eff_desc[13];
+    // ─── Hardware Max-Dimension Contract (zero ABI change, constant-0 upper bits) ───
+    // Supported hardware envelopes (with >=2x-10x headroom over target CNNs):
+    //   H, W <= 4095 (12b)  |  C <= 4095 (12b)  |  K <= 31 (5b), dil <= 15 (4b)
+    //   stride, pad <= 15 (4b)  |  tile_h/w <= 1023 (10b), tile_cnt <= 255 (8b)
+    //   k_depth <= 1M (20b)  |  hw_elems / tile_vol <= 4M (22b)
+    // Unobserved upper FFs in r_* / r_eff_desc are pruned in FPGA/ASIC synthesis
+    // while sim RW readback remains 100% intact.
+    assign reg_layer_mode       = {8'd0, r_eff_desc[0][23:8], 4'd0, r_eff_op_mode};
+    assign reg_in_dim_hw        = {4'd0, r_eff_desc[1][27:16], 4'd0, r_eff_desc[1][11:0]};
+    assign reg_in_dim_c         = {20'd0, r_eff_desc[2][11:0]};
+    assign reg_out_dim_hw       = {4'd0, r_eff_desc[3][27:16], 4'd0, r_eff_desc[3][11:0]};
+    assign reg_out_dim_c        = {20'd0, r_eff_desc[4][11:0]};
+    assign reg_kernel_size      = {4'd0, r_eff_desc[5][27:24], 4'd0, r_eff_desc[5][19:16],
+                                   3'd0, r_eff_desc[5][12:8],  3'd0, r_eff_desc[5][4:0]};
+    assign reg_stride           = {20'd0, r_eff_desc[6][11:8], 4'd0, r_eff_desc[6][3:0]};
+    assign reg_padding          = {4'd0, r_eff_desc[7][27:24], 4'd0, r_eff_desc[7][19:16],
+                                   4'd0, r_eff_desc[7][11:8],  4'd0, r_eff_desc[7][3:0]};
+    assign reg_pool_cfg         = {11'd0, r_eff_desc[8][20:0]};
+    assign reg_resize_cfg       = {8'd0, r_eff_desc[9][23:0]};
+    assign reg_deconv_cfg       = {16'd0, r_eff_desc[10][15:0]};
+    assign reg_concat_cfg       = {4'd0, r_eff_desc[11][27:16], 4'd0, r_eff_desc[11][11:0]};
+    assign reg_tile_cfg         = {6'd0, r_eff_desc[12][25:16], 6'd0, r_eff_desc[12][9:0]};
+    assign reg_tile_count       = {8'd0, r_eff_desc[13][23:16], 8'd0, r_eff_desc[13][7:0]};
     assign reg_sram_base        = r_eff_desc[14];
     assign reg_dma_in_addr      = r_eff_desc[15];
     assign reg_dma_out_addr     = r_eff_desc[16];
@@ -796,35 +805,35 @@ module npu_csr #(
     assign reg_dma_out_size     = r_eff_desc[26];
     assign reg_dma_tile_in_size = r_eff_desc[27];
     assign reg_dma_tile_out_size = r_eff_desc[28];
-    assign reg_dma_store_mode   = r_eff_desc[29];
+    assign reg_dma_store_mode   = {30'd0, r_eff_desc[29][1:0]};
     assign reg_dma_row_cfg      = r_eff_desc[30];
     assign reg_dma_wgt_per_oc   = r_eff_desc[31];
-    assign reg_wgt_layout       = r_eff_desc[32];
-    assign reg_tile_in_hw       = r_eff_desc[33];
+    assign reg_wgt_layout       = 32'd1;
+    assign reg_tile_in_hw       = {6'd0, r_eff_desc[33][25:16], 6'd0, r_eff_desc[33][9:0]};
     assign reg_next_param_addr  = r_eff_desc[34];
     assign reg_next_param_cfg   = r_eff_desc[35];
     assign reg_param_bank_ctrl  = r_eff_desc[36];
-    assign reg_post_ctrl        = {r_eff_desc[37][31:8], r_eff_int16, r_eff_desc[37][6:0]};
+    assign reg_post_ctrl        = {24'd0, r_eff_int16, r_eff_desc[37][6:0]};
     assign reg_post_param_addr  = r_eff_desc[18]; // dual-mapped
-    assign reg_post_param_count = r_eff_desc[38];
-    assign reg_post_clamp       = r_eff_desc[39];
-    assign reg_post_act_cfg     = r_eff_desc[40];
+    assign reg_post_param_count = {20'd0, r_eff_desc[38][11:0]};
+    assign reg_post_clamp       = {16'd0, r_eff_desc[39][15:0]};
+    assign reg_post_act_cfg     = 32'd0;
     assign reg_post_add_param_addr = r_eff_desc[23]; // dual-mapped
     assign reg_post_add_input_addr = r_eff_desc[22]; // dual-mapped
-    assign reg_post_add_stride  = r_eff_desc[41];
-    assign reg_wgt_sram_base    = r_eff_desc[42];
-    assign reg_param_sram_base  = r_eff_desc[43];
+    assign reg_post_add_stride  = 32'd0;
+    assign reg_wgt_sram_base    = {16'd0, r_eff_desc[42][15:0]};
+    assign reg_param_sram_base  = {16'd0, r_eff_desc[43][15:0]};
 
-    assign reg_kernel_eff     = r_eff_kernel_eff;
-    assign reg_kernel_vol     = r_eff_kernel_vol;
-    assign reg_k_depth        = r_eff_k_depth;
-    assign reg_in_hw_elems    = r_in_hw_elems;
-    assign reg_in_total_words = r_eff_in_total_words;
-    assign reg_tile_tail_hw   = r_tile_tail_hw;
-    assign reg_tile_vol_00    = r_eff_tile_vol_00;
-    assign reg_tile_vol_01    = r_eff_tile_vol_01;
-    assign reg_tile_vol_10    = r_eff_tile_vol_10;
-    assign reg_tile_vol_11    = r_eff_tile_vol_11;
+    assign reg_kernel_eff     = {10'd0, r_eff_kernel_eff[21:16], 10'd0, r_eff_kernel_eff[5:0]};
+    assign reg_kernel_vol     = {r_eff_kernel_vol[31:16], 6'd0, r_eff_kernel_vol[9:0]};
+    assign reg_k_depth        = {12'd0, r_eff_k_depth[19:0]};
+    assign reg_in_hw_elems    = {10'd0, r_in_hw_elems[21:0]};
+    assign reg_in_total_words = {10'd0, r_eff_in_total_words[21:0]};
+    assign reg_tile_tail_hw   = {6'd0, r_tile_tail_hw[25:16], 6'd0, r_tile_tail_hw[9:0]};
+    assign reg_tile_vol_00    = {10'd0, r_eff_tile_vol_00[21:0]};
+    assign reg_tile_vol_01    = {10'd0, r_eff_tile_vol_01[21:0]};
+    assign reg_tile_vol_10    = {10'd0, r_eff_tile_vol_10[21:0]};
+    assign reg_tile_vol_11    = {10'd0, r_eff_tile_vol_11[21:0]};
     assign reg_ctrl_load_cfg     = r_ctrl_load_cfg;
     assign reg_ctrl_2d_xfer_0    = r_ctrl_2d_xfer_0;
     assign reg_ctrl_2d_xfer_1    = r_ctrl_2d_xfer_1;
@@ -839,8 +848,8 @@ module npu_csr #(
     assign reg_ctrl_out_row_w    = r_ctrl_out_row_w;
     assign reg_ctrl_out_xfer_0   = r_ctrl_out_xfer_0;
     assign reg_ctrl_out_xfer_1   = r_ctrl_out_xfer_1;
-    assign reg_ctrl_last_wgt_w   = r_ctrl_last_wgt_w;
-    assign reg_ctrl_gm_xfer      = r_ctrl_gm_xfer;
+    assign reg_ctrl_last_wgt_w   = 32'd0;
+    assign reg_ctrl_gm_xfer      = 32'd0;
     assign reg_pool_recip        = r_pool_recip;
     assign reg_rsz_scale_h_lo    = r_rsz_scale_h_lo;
     assign reg_rsz_scale_h_hi    = r_rsz_scale_h_hi;

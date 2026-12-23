@@ -339,16 +339,6 @@ module npu_ctrl #(
     wire [31:0] wgt_group_stride = wgt_k_slice
                                  ? {1'b0, cfg_dma_wgt_per_oc[30:0]}
                                  : {2'b0, cfg_dma_wgt_per_oc[29:0]};
-    // Single-DSP48E1 24x7 unsigned multiplier (~2.5 ns vs ~7 ns LUT shift-add tree)
-    function [31:0] mul24x7;
-        input [23:0] a;
-        input [6:0]  b;
-        reg [30:0] p;
-        begin
-            p = {7'd0, a} * {24'd0, b};
-            mul24x7 = {1'b0, p};
-        end
-    endfunction
 
     wire [15:0] dw_k_elems16  = cfg_kernel_vol[15:0];
     wire [31:0] dw_k_elems    = {16'd0, dw_k_elems16};
@@ -538,26 +528,19 @@ module npu_ctrl #(
     wire [15:0] pf_wgt_nch = ks_has_more_in_grp   ? cur_wgt_nch
                            : grp_has_more_in_tile ? next_wgt_nch
                            : init_dense_nch;
-    // Single registered-input DSP48E1 multiplier shared across S_START_MUL,
-    // S_RELOAD_WGT_MUL, and S_WAIT_COMP prefetch step 1 (pure FF->DSP->FF ~3.1ns).
+    // Single registered-input shift unit shared across S_START_MUL,
+    // S_RELOAD_WGT_MUL, and S_WAIT_COMP prefetch step 1 (0 DSPs).
     // Under S1 (WGT_ALIGN_64B=1), each K-step uses a power-of-two byte slot
-    // (8/16/32/64B) and each group load is rounded up to a 64B (16-word) boundary.
-    wire [7:0]  r_mul_nch_b_w  = cfg_int16 ? {r_mul_nch, 1'b0} : {1'b0, r_mul_nch};
-    wire [7:0]  r_mul_slot_b_w = (r_mul_nch_b_w > 8'd64) ? 8'd128
-                               : (r_mul_nch_b_w > 8'd32) ? 8'd64
-                               : (r_mul_nch_b_w > 8'd16) ? 8'd32
-                               : (r_mul_nch_b_w > 8'd8)  ? 8'd16
-                                                         : 8'd8;
-    wire [6:0]  r_mul_eff_ch_w = (`WGT_ALIGN_64B != 0)
-                               ? (cfg_int16 ? r_mul_slot_b_w[7:1] : r_mul_slot_b_w[6:0])
-                               : r_mul_nch;
-    wire [31:0] shared_mul_wgt_bytes =
-        sh_esz32(mul24x7(r_mul_k, r_mul_eff_ch_w), cfg_int16);
-    wire [31:0] shared_mul_wgt_words = (`WGT_ALIGN_64B != 0)
-                                     ? (((shared_mul_wgt_bytes + 32'd63) >> 6) << 4)
-                                     : (shared_mul_wgt_bytes >> 2);
-    wire [31:0] shared_mul_ks_off_b =
-        sh_esz32(mul24x7({8'd0, r_mul_ks0}, r_mul_eff_ch_w), cfg_int16);
+    // (8/16/32/64/128B = 1<<3..7) and each group load is rounded up to 64B (16 words).
+    wire [7:0]  r_mul_nch_b_w   = cfg_int16 ? {r_mul_nch, 1'b0} : {1'b0, r_mul_nch};
+    wire [2:0]  r_mul_slot_sh_w = (r_mul_nch_b_w > 8'd64) ? 3'd7
+                                : (r_mul_nch_b_w > 8'd32) ? 3'd6
+                                : (r_mul_nch_b_w > 8'd16) ? 3'd5
+                                : (r_mul_nch_b_w > 8'd8)  ? 3'd4
+                                                          : 3'd3;
+    wire [31:0] shared_mul_wgt_bytes = {8'd0, r_mul_k} << r_mul_slot_sh_w;
+    wire [31:0] shared_mul_wgt_words = ((shared_mul_wgt_bytes + 32'd63) >> 6) << 4;
+    wire [31:0] shared_mul_ks_off_b  = {16'd0, r_mul_ks0} << r_mul_slot_sh_w;
     // ─── Fusion control bits & op-type decode ───
     wire fuse_start = cfg_dma_ctrl[1];
     wire fuse_mid   = cfg_dma_ctrl[2];
@@ -580,11 +563,7 @@ module npu_ctrl #(
     wire        pool_stream_c    = (cfg_layer_mode[3:0] == 4'd3) && cfg_pool_cfg[20]
                                 && (cfg_tile_h == 16'd0)
                                 && ((cfg_dma_in_size >> 2) > IFM_DEPTH);
-    wire        pool_vec_aligned = cfg_int16
-                                 ? ((cfg_out_c >= 16'd32) && (cfg_out_c[4:0] == 5'd0))
-                                 : ((cfg_out_c >= 16'd64) && (cfg_out_c[5:0] == 6'd0));
-    wire        pool_vec_stream_c= pool_stream_c && pool_vec_aligned
-                                 && (cfg_in_h <= 16'd16) && (cfg_in_w <= 16'd16);
+    wire        pool_vec_stream_c= pool_stream_c;
     wire        slice_stream_c   = dw_stream_c | pool_stream_c;
     wire        dw_stream        = r_dw_stream;
     wire        pool_stream      = r_pool_stream;
@@ -990,14 +969,14 @@ module npu_ctrl #(
     wire [31:0] store_group_off_bytes = sh_esz32({16'd0, store_group_base_ch}, cfg_int16);
     wire [15:0] cur_store_pw          = (tile_out_w_actual != 0) ? tile_out_w_actual
                                       : cur_is_last_x ? cfg_tile_tail_hw[31:16] : cfg_tile_w;
-    // 2-stage continuous pipeline for group-major transfer word count:
+    // 2-stage continuous pipeline for group-major transfer word count (0 DSPs):
     // cur_store_pw and store_group_nch are stable throughout tile compute
-    // (>= 9 cycles before tile_done/compute_done), eliminating the 4.5 ns
-    // combinational 24x7 multiplier across u_compute -> u_ctrl.
+    // (>= 9 cycles before tile_done/compute_done).
     reg  [15:0] r_gm_pw;
     reg  [6:0]  r_gm_nch;
     reg  [15:0] r_gm_xfer_words;
-    wire [31:0] gm_xfer_words32_r     = sh_esz32(mul24x7({8'd0, r_gm_pw}, r_gm_nch), cfg_int16) >> 2;
+    (* use_dsp = "no" *) wire [22:0] gm_prod_w = r_gm_pw * r_gm_nch;
+    wire [31:0] gm_xfer_words32_r = sh_esz32({9'd0, gm_prod_w}, cfg_int16) >> 2;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             r_gm_pw         <= 16'd0;

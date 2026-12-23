@@ -27,6 +27,7 @@ NPU_SRCS = $(NPU_RTL_DIR)/npu_ppu.v \
            $(NPU_RTL_DIR)/npu_wb_to_axi4.v \
            $(NPU_RTL_DIR)/npu_ctrl.v \
            $(NPU_RTL_DIR)/npu_param_cache.v \
+           $(NPU_RTL_DIR)/npu_vec_alu.v \
            $(NPU_RTL_DIR)/npu_compute.v \
            $(NPU_RTL_DIR)/npu_top.v \
            wb_ddr_timing_bridge.v

@@ -230,6 +230,7 @@ class NPUCore(Module):
             "npu_wb_to_axi4.v",
             "npu_ctrl.v",
             "npu_param_cache.v",
+            "npu_vec_alu.v",
             "npu_compute.v",
             "npu_top.v",
         ]

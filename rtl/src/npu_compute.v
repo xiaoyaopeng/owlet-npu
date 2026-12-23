@@ -199,28 +199,13 @@ module npu_compute #(
         S_DW_PARAM    = 7'd22,
         S_DW_ACT_STREAM = 7'd24,
         S_DW_PPU_WAIT   = 7'd25,
-        // Pooling states
+        // Pooling states (512-bit vector path only; S2 CH_ALIGN_4B=1 guarantees 4B-aligned C)
         S_POOL_SETUP    = 7'd30,
-        S_POOL_CH_SETUP = 7'd31,
-        S_POOL_READ     = 7'd32,
-        S_POOL_ACC      = 7'd33,
-        S_POOL_DIV      = 7'd34,
-        S_POOL_PPU      = 7'd35,
-        S_POOL_PPU_WAIT = 7'd36,
-        S_POOL_WB       = 7'd37,
-        S_POOL_PIX_NEXT = 7'd38,
-        S_POOL_CH_NEXT  = 7'd39,
-        // Eltwise Add states
+        // Eltwise Add / Mul / Concat states (512-bit vector path only)
         S_ADD_SETUP     = 7'd40,
         S_ADD_PARAM     = 7'd41,
-        S_ADD_READ_A    = 7'd42,
-        S_ADD_READ_B    = 7'd43,
-        S_ADD_COMPUTE   = 7'd44,
-        S_ADD_PPU       = 7'd45,
-        S_ADD_PPU_WAIT  = 7'd46,
-        S_ADD_WB        = 7'd47,
         S_ADD_NEXT      = 7'd48,
-        // Resize states
+        // Resize states (nearest vector + bilinear scalar)
         S_RESIZE_SETUP    = 7'd49,
         S_RESIZE_CH_SETUP = 7'd50,
         S_RESIZE_COORD    = 7'd51,
@@ -228,7 +213,6 @@ module npu_compute #(
         S_RESIZE_READ1    = 7'd53,
         S_RESIZE_READ2    = 7'd54,
         S_RESIZE_READ3    = 7'd55,
-        S_RESIZE_RECIP    = 7'd56, // 40-cycle restoring reciprocal precompute
         S_RESIZE_PPU      = 7'd57,
         S_RESIZE_PPU_WAIT = 7'd58,
         S_RESIZE_WB       = 7'd59,
@@ -245,21 +229,15 @@ module npu_compute #(
         S_ROW_TAIL        = 7'd72,
         S_ROW_GRP         = 7'd73,
         S_ROW_FILL        = 7'd74,
-        // Wide elementwise-Add states.  Concat keeps the scalar scatter path.
+        // Wide elementwise Add / Mul / Concat states
         S_ADD_VEC_READ_A  = 7'd75,
-        S_ADD_VEC_READ_B  = 7'd76,
         S_ADD_VEC_COMPUTE = 7'd77,
         S_ADD_VEC_WAIT    = 7'd78,
         S_ADD_VEC_WB      = 7'd79,
-        // Wide Pool states: one 64ch INT8 / 32ch INT16 pixel, or a batch of
-        // 4x16ch / 2x32ch INT8 MaxPool pixels per 64-lane operation.
+        // Wide Pool states (any S2-aligned C, plus 2x/4x multi-pixel MaxPool packing)
         S_POOL_VEC_PARAM  = 7'd80,
         S_POOL_VEC_READ   = 7'd81,
-        S_POOL_VEC_ACC    = 7'd82,
-        S_POOL_VEC_PPU    = 7'd83,
         S_POOL_VEC_WAIT   = 7'd84,
-        S_POOL_VEC_WB     = 7'd85,
-        S_POOL_VEC_NEXT   = 7'd86,
         S_POOL_VEC_DIV    = 7'd87,
         // Wide Nearest-Resize states (channel-group vectorized via 16-lane PPU)
         S_RSZ_VEC_PARAM   = 7'd88,
@@ -572,18 +550,15 @@ module npu_compute #(
     reg signed [16:0] add_op_b_r [0:PPU_N-1];
     reg signed [16:0] add_op_c_r [0:PPU_N-1];
     reg signed [16:0] add_op_d_r [0:PPU_N-1];
-    reg signed [33:0] sh_mul17_p0_r [0:PPU_N-1];
-    reg signed [33:0] sh_mul17_p1_r [0:PPU_N-1];
     reg        av_iss_done, av_s1_vld, av_s2_vld, av_s3_vld;
     reg        av_iss_hold_r, av_s2_b_r;
     reg        halo_output_pad_r;
     reg [2:0]  av_s1_sub, av_s2_sub, av_s3_sub;
-    reg signed [33:0] av_ra34_r [0:PPU_N-1];
-    reg signed [33:0] av_rb34_r [0:PPU_N-1];
+    wire signed [33:0] av_ra34_r [0:PPU_N-1];
+    wire signed [33:0] av_rb34_r [0:PPU_N-1];
     reg        av_pf_has_nx_r;
     reg [ACT_ADDR_W-1:0] av_pf_act_addr_r;
     reg [WGT_ADDR_W-1:0] av_pf_wgt_addr_r;
-    reg [2:0]  add_cmp_phase;
     reg [15:0] sh_ofm_oh_r, sh_ofm_ow_r;
     reg [31:0] sh_ofm_term_h_r, sh_ofm_term_w_r, sh_ofm_base_r;
     reg [31:0] pv_q_base [0:3];
@@ -642,9 +617,9 @@ module npu_compute #(
     reg signed [18:0] ga_cur_oh_inb_r, ga_cur_ow_inb_r, ga_cur_ow_inb_m8_r, ga_cur_ow_inb_m4_r;
     reg [23:0] sh_ifm_row_stride_r;
     reg [15:0] sh_ifm_pc_r;
-    reg        pv_vec_ok_r;
     reg        pv_fast_cache_hit_r;
     reg [2:0]  av_nbeats_m1_r;
+    reg [2:0]  av_pf_nb_m1_r;
     reg [1:0]  dw_mac_fw, dw_mac_fh;
     reg [15:0] dw_mac_seq;
     // The P packed pixels are consecutive in raster order, so their outputs
@@ -755,14 +730,17 @@ module npu_compute #(
         rdg_c_fit4  ? 3'd2 :
         rdg_c_fit2  ? 3'd1 : 3'd0;
     wire        is_deconv  = is_deconv_r;
-    wire        row_kslice_c = cfg_wgt_per_oc[31] && cfg_wgt_layout
+    // Hardwired K-major row-engine (legacy OC-major layout retired; only dw_stream
+    // uses the fallback DW engine for oversized global depthwise kernels).
+    wire        _unused_cfg_wgt_layout = cfg_wgt_layout;
+    wire        row_kslice_c = cfg_wgt_per_oc[31]
                              && (cfg_op_type == 8'd0 || cfg_op_type == 8'd2
                                  || cfg_op_type == 8'd6);
     wire [6:0]  row_group_ch_c = (cfg_op_type == 8'd1 || row_kslice_c)
                                ? ROW_N[6:0] : row_dense_grp_c;
     wire [2:0]  row_group_sh_c = (cfg_op_type == 8'd1 || row_kslice_c)
                                ? 3'd6 : row_dense_sh_c;
-    wire        use_row_c = cfg_wgt_layout && !dw_stream_c
+    wire        use_row_c = !dw_stream_c
                          && (cfg_op_type == 8'd0 || cfg_op_type == 8'd1
                              || cfg_op_type == 8'd2 || cfg_op_type == 8'd6)
                          && (row_k_need != 32'd0)
@@ -831,17 +809,13 @@ module npu_compute #(
     // 12288-word act SRAM; int8 6272 fits). Same 16-channel slice
     // streaming; Pool has no weights so the reload only refetches the
     // act slice.
+    // Global-pool streaming always uses the 512-bit vector pool path.
     wire        pool_stream_c      = (cfg_op_type == 8'd3) && global_pool
                                   && (cfg_tile_h == 16'd0)
                                   && (dws_total_words > `IFM_DEPTH);
-    wire        pool_vec_aligned_c = cfg_int16
-                                  ? ((cfg_out_c >= 16'd32) && (cfg_out_c[4:0] == 5'd0))
-                                  : ((cfg_out_c >= 16'd64) && (cfg_out_c[5:0] == 6'd0));
-    wire        pool_vec_stream_c  = pool_stream_c && pool_vec_aligned_c
-                                  && (cfg_in_h <= 16'd16) && (cfg_in_w <= 16'd16);
-    reg         pool_vec_aligned_r, pool_vec_stream_r;
+    wire        pool_vec_stream_c  = pool_stream_c;
+    reg         pool_vec_stream_r;
     wire        pool_stream      = pool_stream_r;
-    wire        pool_vec_aligned = pool_vec_aligned_r;
     wire        pool_vec_stream  = pool_vec_stream_r;
     wire        slice_stream     = dw_stream | pool_stream;
     wire        resize_mode   = cfg_resize_cfg[0];   // 0=nearest, 1=bilinear
@@ -849,35 +823,24 @@ module npu_compute #(
     wire [15:0] concat_offset  = cfg_concat_cfg[15:0];
     wire [15:0] concat_total_c = cfg_concat_cfg[31:16];
     wire        is_concat      = (cfg_op_type == 8'd7);
-    reg signed [ACC_W-1:0] pool_acc;     // Running sum or max
-    reg signed [ACC_W-1:0] pool_val;     // Current pool element value
     reg [15:0]             pool_count;   // Valid element count (AvgPool)
     reg [7:0]              pool_fh, pool_fw; // Window position (8-bit for global pool >16)
     reg [15:0]             pool_oh, pool_ow; // Output pixel coords
-    reg [15:0]             pool_ch;          // Current channel
     reg [7:0]              pool_kh, pool_kw; // Effective kernel size
     reg [7:0]              pool_sh, pool_sw; // Effective stride
-    reg [2:0]              pool_rd_phase;    // SRAM read phasing (a0 -> a1 -> issue -> wait -> cap)
-    reg [1:0]              pool_wb_phase;    // Writeback phasing
-    reg [ACT_ADDR_W-1:0]  pool_wb_addr;     // Writeback word address
-    reg [1:0]              pool_wb_bytesel;  // Writeback byte select
-    reg [15:0]             pool_wb_byte;     // PPU output to write
+    reg [2:0]              pool_rd_phase;    // SRAM read phasing
     reg [15:0]             pool_vec_ch_base;
     reg [6:0]              pool_vec_div_lane;
-    // 5-stage pipelined AvgPool reciprocal divider (breaks 14.4 ns racc->racc_sh path)
+    // 5-stage pipelined AvgPool reciprocal divider interface (S1..S4 inside u_vec_alu)
     reg                    pd_iss_done, pd_wb_done;
-    reg                    pd_s0_vld, pd_s1_vld, pd_s2_vld, pd_s3_vld, pd_s4_vld;
-    reg                    pd_s0_last, pd_s1_last, pd_s2_last, pd_s3_last, pd_s4_last;
-    reg [5:0]              pd_s0_lane, pd_s1_lane, pd_s2_lane, pd_s3_lane, pd_s4_lane;
+    reg                    pd_s0_vld;
+    reg                    pd_s0_last;
+    reg [5:0]              pd_s0_lane;
     reg signed [ACC_W-1:0] pd_s0_src;
-    reg                    pd_s1_neg, pd_s2_neg, pd_s3_neg;
-    reg                    pd_s1_is1, pd_s2_is1, pd_s3_is1;
-    reg signed [ACC_W-1:0] pd_s1_src, pd_s2_src, pd_s3_src;
-    reg [31:0]             pd_s1_rnd, pd_s2_rnd;
-    reg [31:0]             pd_s1_rcp;
-    reg [31:0]             pd_s2_p00, pd_s2_p01, pd_s2_p10, pd_s2_p11;
-    reg [31:0]             pd_s3_quot;
-    reg signed [ACC_W-1:0] pd_s4_res;
+    wire                   pd_s4_vld;
+    wire                   pd_s4_last;
+    wire [5:0]             pd_s4_lane;
+    wire signed [ACC_W-1:0] pd_s4_res;
     reg [2:0]              pool_vec_pix_idx;
     reg [2:0]              pool_vec_batch_n;
     // 5-stage 1-tap/cyc IFM read pipeline (A0->A1->SRAM->BRAM->RD_PIPE) + 4-entry PPU/WB queue
@@ -911,12 +874,11 @@ module npu_compute #(
     wire [2:0] pool_vec_pix_cap = pool_vec_pix_cap_r;
     wire       pool_vec_multi   = pool_vec_multi_r;
 
-    // ─── Eltwise Add / Mul / Concat state ───
+    // ─── Eltwise Add / Mul / Concat state (512-bit vector path only) ───
     reg [14:0] add_M_A, add_M_B;
     reg [5:0]  add_S_A, add_S_B;
     reg signed [15:0] mul_zp_a, mul_zp_b;
     reg               mul_bcast_c;
-    reg signed [ACC_W-1:0] add_val_a, add_val_b;
     reg [31:0] add_elem_cnt;      // Current element index (flat, 32-bit for >64K pools)
     reg [31:0] add_tile_elem_cnt; // Element index within current tile
     // Concat pixel/ch counters (avoids division in writeback)
@@ -926,29 +888,34 @@ module npu_compute #(
     reg [2:0]  add_rd_phase;      // SRAM read phasing (up to 0..4 for RD_PIPE=1)
     reg [1:0]  add_param_phase;   // Param read phasing
     reg [1:0]  add_param_idx;     // Which param word (0..3)
-    reg [1:0]  add_wb_phase;      // Writeback phasing
-    reg [ACT_ADDR_W-1:0]  add_wb_addr;     // Writeback word address
-    reg [1:0]             add_wb_bytesel;  // Writeback byte select
-    reg [15:0]            add_wb_byte;     // PPU output to write
-    reg                    add_vec_active;  // Current Add/Mul/Concat chunk uses the wide path
     reg [6:0]              add_vec_nch;     // Elements in current Add/Mul/Concat vector chunk (1..64)
     reg [2:0]              add_pf_phase;    // Overlapped next-chunk SRAM prefetch phase (0..4)
     reg                    add_pf_ready;    // Next vector chunk already prefetched into add_vec_a/b
-    reg [6:0]              add_pf_nch;      // Elements in prefetched Concat chunk
+    reg [6:0]              add_pf_nch;      // Elements in prefetched vector chunk (1..64)
     reg [`SRAM_B_WIDTH-1:0] add_vec_a;
     reg [`SRAM_B_WIDTH-1:0] add_vec_b;
     wire is_mul       = (cfg_op_type == 8'd8);
     wire is_mul_bcast = is_mul && mul_bcast_c;
-    wire concat_vec_ok = is_concat
-                       && (((cfg_in_c << (cfg_int16 ? 1 : 0)) & 16'd3) == 16'd0)
-                       && (((concat_total_c << (cfg_int16 ? 1 : 0)) & 16'd3) == 16'd0)
-                       && (((concat_offset << (cfg_int16 ? 1 : 0)) & 16'd3) == 16'd0)
-                       && (cfg_in_c >= 16'd4);
-    wire mul_bcast_ok  = is_mul_bcast
-                       && (((cfg_in_c << (cfg_int16 ? 1 : 0)) & 16'd3) == 16'd0)
-                       && (cfg_in_c >= 16'd4);
-    wire ch_step_mode  = is_concat || is_mul_bcast;
-    wire ch_vec_ok     = concat_vec_ok || mul_bcast_ok;
+    wire ch_step_mode = is_concat || is_mul_bcast;
+
+    function [2:0] av_beats_m1;
+        input [6:0] nch;
+        begin
+            if (PPU_N == 8) begin
+                av_beats_m1 = (nch > 7'd56) ? 3'd7 :
+                              (nch > 7'd48) ? 3'd6 :
+                              (nch > 7'd40) ? 3'd5 :
+                              (nch > 7'd32) ? 3'd4 :
+                              (nch > 7'd24) ? 3'd3 :
+                              (nch > 7'd16) ? 3'd2 :
+                              (nch > 7'd8)  ? 3'd1 : 3'd0;
+            end else begin
+                av_beats_m1 = (nch > 7'd48) ? 3'd3 :
+                              (nch > 7'd32) ? 3'd2 :
+                              (nch > 7'd16) ? 3'd1 : 3'd0;
+            end
+        end
+    endfunction
 
     // ─── Resize state ───
     reg [15:0]             rsz_oh, rsz_ow;
@@ -1067,8 +1034,8 @@ module npu_compute #(
     wire signed [18:0] tile_org_w_s19 = external_origin_active
                                       ? {{2{external_origin_w[16]}}, external_origin_w}
                                       : $signed({3'd0, tile_ow_origin});
-    wire signed [27:0] org_h_sh_p28 = tile_org_h_s19 * $signed({1'b0, cfg_stride_h});
-    wire signed [27:0] org_w_sw_p28 = tile_org_w_s19 * $signed({1'b0, cfg_stride_w});
+    (* use_dsp = "no" *) wire signed [27:0] org_h_sh_p28 = tile_org_h_s19 * $signed({1'b0, cfg_stride_h});
+    (* use_dsp = "no" *) wire signed [27:0] org_w_sw_p28 = tile_org_w_s19 * $signed({1'b0, cfg_stride_w});
     wire [15:0] giss_ch_bytes_w = (row_dw ? {9'd0, row_nch} : cfg_in_c) << (cfg_int16 ? 1 : 0);
     wire [4:0]  giss_max_1b_w   = (giss_ch_bytes_w <= 16'd7)  ? 5'd8
                                 : (giss_ch_bytes_w <= 16'd8)  ? 5'd7
@@ -1116,8 +1083,14 @@ module npu_compute #(
         end
     end
 
+    wire [6:0]  pv_max_ch_w     = cfg_int16 ? 7'd32 : 7'd64;
+    wire [15:0] pv_rem_ch_w     = cfg_out_c - pool_vec_ch_base;
+    wire [6:0]  pv_cur_nch_w    = (pv_rem_ch_w > {9'd0, pv_max_ch_w})
+                                ? pv_max_ch_w : pv_rem_ch_w[6:0];
+    wire [6:0]  pv_nch0_w       = (cfg_out_c > {9'd0, pv_max_ch_w})
+                                ? pv_max_ch_w : cfg_out_c[6:0];
     wire [6:0]  pv_nch_w        = pool_vec_multi ? cfg_out_c[6:0]
-                                : (cfg_int16 ? 7'd32 : 7'd64);
+                                : pv_cur_nch_w;
     wire [8:0]  pv_tgt_w        = ({2'd0, pv_nch_w} + 9'd3) >> 2;
     wire [8:0]  rv_tgt_w        = ({2'd0, rsz_vec_nch} + 9'd3) >> 2;
     wire [8:0]  dw_param_tgt_w  = ({4'd0, dw_nch} + 9'd3) >> 2;
@@ -1653,12 +1626,7 @@ module npu_compute #(
     wire signed [PV_W-1:0]   pv_div_lane_w    = pool_vec_div_lane[5]
         ? {{(PV_W-PV_HI_W){pv_div_hi_w[PV_HI_W-1]}}, pv_div_hi_w}
         : pv_acc_lo[pool_vec_div_lane[4:0]];
-    wire signed [ACC_W-1:0]  pool_div_src_w   = (state == S_POOL_VEC_DIV)
-                                              ? {{(ACC_W-PV_W){pv_div_lane_w[PV_W-1]}}, pv_div_lane_w}
-                                              : pool_acc;
-    wire                     pd_s0_neg_w      = pd_s0_src[ACC_W-1];
-    wire [ACC_W-1:0]         pd_s0_abs_w      = pd_s0_neg_w ? (-pd_s0_src) : pd_s0_src;
-    wire [31:0]              pd_s0_rnd_w      = pd_s0_abs_w[31:0] + {17'd0, pool_count[15:1]};
+    wire signed [ACC_W-1:0]  pool_div_src_w   = {{(ACC_W-PV_W){pv_div_lane_w[PV_W-1]}}, pv_div_lane_w};
     wire [31:0]              pool_div_rcp_u32 = (cfg_pool_recip != 32'd0) ? cfg_pool_recip
                                               : (pool_count == 16'd3)     ? 32'h5555_5556
                                               : (pool_count == 16'd6)     ? 32'h2AAA_AAAB
@@ -1669,22 +1637,10 @@ module npu_compute #(
 
     // ─── Shared 16-lane (32x 17x17) Multiplier Bank ───
     // Active in S_ADD_VEC_COMPUTE (Add & Mul); Lanes 0..7 are also shared by
-    // mutually-exclusive S_DW_ACT_STREAM, S_ADD_COMPUTE, S_RESIZE_INTERP1/2,
-    // S_POOL_VEC_DIV, and S_POOL_DIV (0 extra $mul cells for fallback DW, Mul,
-    // scalar Add, Bilinear Resize, and AvgPool!).
+    // mutually-exclusive S_DW_ACT_STREAM, S_RESIZE_INTERP1/2, and S_POOL_VEC_DIV.
     wire [SRAM_B_W-1:0] dw_fb_sh      = act_rd_data >> (dw_ret_bsel * 8);
     wire signed [15:0]  dw_fb_zp      = cfg_int16 ? cfg_in_zp
                                                   : {{8{cfg_in_zp[7]}}, cfg_in_zp[7:0]};
-    wire signed [17:0]  mul_sc_da18   = $signed({{2{add_val_a[15]}}, add_val_a[15:0]})
-                                      - $signed({{2{mul_zp_a[15]}}, mul_zp_a});
-    wire signed [17:0]  mul_sc_db18   = $signed({{2{add_val_b[15]}}, add_val_b[15:0]})
-                                      - $signed({{2{mul_zp_b[15]}}, mul_zp_b});
-    wire signed [16:0]  mul_sc_da17   = (mul_sc_da18 > 18'sd65535)  ? 17'sd65535
-                                      : (mul_sc_da18 < -18'sd65536) ? -17'sd65536
-                                                                    : mul_sc_da18[16:0];
-    wire signed [16:0]  mul_sc_db17   = (mul_sc_db18 > 18'sd65535)  ? 17'sd65535
-                                      : (mul_sc_db18 < -18'sd65536) ? -17'sd65536
-                                                                    : mul_sc_db18[16:0];
     // Shared PPU_N-lane sub-beat slices of add_vec_a / add_vec_b (reused by g_sh_mul17 and S_RSZ_VEC_PPU).
     // Explicit constant-slice muxes avoid per-lane 512-bit dynamic shifters ($shiftx).
     wire [8*PPU_N-1:0]  add_veca_sub8_w,  add_vecb_sub8_w;
@@ -1758,8 +1714,8 @@ module npu_compute #(
     wire signed [16:0] add_def_b_w [0:PPU_N-1];
     wire signed [16:0] add_def_c_w [0:PPU_N-1];
     wire signed [16:0] add_def_d_w [0:PPU_N-1];
-    wire signed [33:0] sh_mul17_p0 [0:PPU_N-1];
-    wire signed [33:0] sh_mul17_p1 [0:PPU_N-1];
+    wire [17*PPU_N-1:0] vec_op_a_flat, vec_op_b_flat, vec_op_c_flat, vec_op_d_flat;
+    wire [34*PPU_N-1:0] vec_ra34_flat, vec_rb34_flat;
     generate
         genvar ml;
         for (ml = 0; ml < PPU_N; ml = ml + 1) begin : g_sh_mul17
@@ -1781,37 +1737,56 @@ module npu_compute #(
             assign add_def_b_w[ml] = is_mul ? m_db17 : {2'b00, add_M_A};
             assign add_def_c_w[ml] = {m_vb16[15], m_vb16};
             assign add_def_d_w[ml] = {2'b00, add_M_B};
-            // Pure registered DSP48E1 inputs (Add/Mul/Resize all stage add_op_*_r
-            // and consume registered sh_mul17_p0_r/p1_r — zero combinational DSPs).
-            assign sh_mul17_p0[ml] = add_op_a_r[ml] * add_op_b_r[ml];
-            assign sh_mul17_p1[ml] = add_op_c_r[ml] * add_op_d_r[ml];
+            assign vec_op_a_flat[17*ml +: 17] = add_op_a_r[ml];
+            assign vec_op_b_flat[17*ml +: 17] = add_op_b_r[ml];
+            assign vec_op_c_flat[17*ml +: 17] = add_op_c_r[ml];
+            assign vec_op_d_flat[17*ml +: 17] = add_op_d_r[ml];
+            assign av_ra34_r[ml] = $signed(vec_ra34_flat[34*ml +: 34]);
+            assign av_rb34_r[ml] = $signed(vec_rb34_flat[34*ml +: 34]);
         end
     endgenerate
 
-    wire signed [25:0] rsz_ip_top_w   = sh_mul17_p0_r[0][25:0] + sh_mul17_p1_r[0][25:0];
-    wire signed [25:0] rsz_ip_bot_w   = sh_mul17_p0_r[1][25:0] + sh_mul17_p1_r[1][25:0];
-    wire signed [36:0] rsz_ip2_t_w    = ($signed({{3{sh_mul17_p0_r[0][33]}}, sh_mul17_p0_r[0]}) <<< 15)
-                                      + $signed({{3{sh_mul17_p1_r[0][33]}}, sh_mul17_p1_r[0]});
-    wire signed [36:0] rsz_ip2_b_w    = ($signed({{3{sh_mul17_p0_r[1][33]}}, sh_mul17_p0_r[1]}) <<< 15)
-                                      + $signed({{3{sh_mul17_p1_r[1][33]}}, sh_mul17_p1_r[1]});
-    wire signed [36:0] rsz_ip_rnd_w   = (rsz_ip2_t_w + rsz_ip2_b_w + 37'sd32768) >>> 16;
+    wire signed [25:0] rsz_ip_top_w;
+    wire signed [25:0] rsz_ip_bot_w;
+    wire signed [36:0] rsz_ip_rnd_w;
+    wire               av_need_b_w = !(is_mul || is_concat);
 
-    // Stage 3 & 4 combinational legs of the 5-stage AvgPool reciprocal divider.
-    // All 4 16x16 multiplies are registered in pd_s2_p* (standalone DSP48E1s).
-    wire [63:0] pd_s2_prod64_w = ({32'd0, pd_s2_p00} << 32)
-                               + (({31'd0, pd_s2_p01} + {31'd0, pd_s2_p10}) << 16)
-                               + {32'd0, pd_s2_p11};
-    wire [31:0] pd_s2_quot_w =
-        (pool_count == 16'd2)  ? (pd_s2_rnd >> 1) :
-        (pool_count == 16'd4)  ? (pd_s2_rnd >> 2) :
-        (pool_count == 16'd8)  ? (pd_s2_rnd >> 3) :
-        (pool_count == 16'd16) ? (pd_s2_rnd >> 4) :
-        (pool_count == 16'd32) ? (pd_s2_rnd >> 5) :
-        (pool_count == 16'd64) ? (pd_s2_rnd >> 6) :
-                                 pd_s2_prod64_w[63:32];
-    wire signed [ACC_W-1:0] pd_s3_quot_s = $signed({{(ACC_W-32){1'b0}}, pd_s3_quot});
-    wire signed [ACC_W-1:0] pd_s3_res_w  = pd_s3_is1 ? pd_s3_src
-                                         : (pd_s3_neg ? (-pd_s3_quot_s) : pd_s3_quot_s);
+    npu_vec_alu #(
+        .PPU_N (PPU_N),
+        .ACC_W (ACC_W)
+    ) u_vec_alu (
+        .clk              (clk),
+        .rst_n            (rst_n),
+        .op_a_flat        (vec_op_a_flat),
+        .op_b_flat        (vec_op_b_flat),
+        .op_c_flat        (vec_op_c_flat),
+        .op_d_flat        (vec_op_d_flat),
+        .sh_active        (state == S_ADD_VEC_COMPUTE),
+        .sh_s2_vld        (av_s2_vld),
+        .sh_sel_b         (av_s2_b_r),
+        .sh_need_b        (av_need_b_w),
+        .is_mul           (is_mul),
+        .add_S_A          (add_S_A),
+        .add_S_B          (add_S_B),
+        .add_rnd_a        (add_rnd_a_r),
+        .add_rnd_b        (add_rnd_b_r),
+        .av_ra34_flat     (vec_ra34_flat),
+        .av_rb34_flat     (vec_rb34_flat),
+        .rsz_ip_top       (rsz_ip_top_w),
+        .rsz_ip_bot       (rsz_ip_bot_w),
+        .rsz_ip_rnd       (rsz_ip_rnd_w),
+        .pd_active        (state == S_POOL_VEC_DIV),
+        .pd_s0_vld        (pd_s0_vld),
+        .pd_s0_last       (pd_s0_last),
+        .pd_s0_lane       (pd_s0_lane),
+        .pd_s0_src        (pd_s0_src),
+        .pool_count       (pool_count),
+        .pool_div_rcp_u32 (pool_div_rcp_u32),
+        .pd_s4_vld        (pd_s4_vld),
+        .pd_s4_last       (pd_s4_last),
+        .pd_s4_lane       (pd_s4_lane),
+        .pd_s4_res        (pd_s4_res)
+    );
 
     // Shared IFM (row * pitch_w + col) * pitch_c 2-stage pipelined address unit
     // across Row/DW/Pool/Resize (ifm_a0_r/c -> 2 parallel single-DSP multiplies -> ifm_a1_term_r/c).
@@ -1824,7 +1799,6 @@ module npu_compute #(
                                : ((state == S_RESIZE_READ1) || (state == S_RESIZE_READ3))
                                  ? rsz_iw1 : rsz_iw0;
     wire        sh_ifm_stream_w = (!use_row) && (((state == S_DW_ACT_STREAM) && dw_stream)
-                                              || ((state == S_POOL_READ) && pool_stream)
                                               || (((state == S_POOL_VEC_READ) || (state == S_POOL_VEC_WAIT)) && pool_vec_stream));
     wire        sh_ifm_abs_w    = (cfg_tile_h == 16'd0) || sh_ifm_stream_w;
     wire        dw_ifm_abs_w    = (cfg_tile_h == 16'd0) || dw_stream;
@@ -1839,21 +1813,22 @@ module npu_compute #(
     wire [15:0] sh_ifm_pc_w = sh_ifm_stream_w
                             ? (pool_vec_stream ? (cfg_int16 ? 16'd32 : 16'd64) : ARRAY_SIZE_16)
                             : cfg_in_c;
-    // Precomputed tile-constant row element strides (always settled >=1 cycle
-    // before any IFM read or OFM writeback) turn serial (row*W + col)*C
-    // 3-DSP cascades into parallel single-DSP products: row*(W*C) + col*C.
-    reg [31:0] ifm_row_elems_abs_r;
-    reg [31:0] ifm_row_elems_tile_r;
-    reg [31:0] out_tile_row_c;
+    // Precomputed tile-constant row element strides (captured during S_TILE_SETUP
+    // by time-sharing the idle ifm_m_term_c_w and sh_ofm_term_w_w DSPs — 0 extra DSPs,
+    // 0 extra cycles). When cfg_tile_h==0, tile_in_w==cfg_in_w so abs and tile match.
+    wire        tile_setup_mul_w = (state == S_TILE_SETUP);
+    wire [15:0] tile_in_w_next_w = (cfg_tile_h == 17'd0) ? cfg_in_w
+                                 : (single_tile_active && external_tile_in_w != 16'd0) ? external_tile_in_w
+                                 : cfg_tile_in_hw[15:0];
+    reg [23:0] ifm_row_elems_tile_r;
+    reg [23:0] out_tile_row_c;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            ifm_row_elems_abs_r  <= 32'd0;
-            ifm_row_elems_tile_r <= 32'd0;
-            out_tile_row_c       <= 32'd0;
-        end else begin
-            ifm_row_elems_abs_r  <= cfg_in_w   * cfg_in_c;
-            ifm_row_elems_tile_r <= tile_in_w  * cfg_in_c;
-            out_tile_row_c       <= out_tile_w * cfg_out_c;
+            ifm_row_elems_tile_r <= 24'd0;
+            out_tile_row_c       <= 24'd0;
+        end else if (tile_setup_mul_w) begin
+            ifm_row_elems_tile_r <= ifm_m_term_c_w[23:0];
+            out_tile_row_c       <= sh_ofm_term_w_w[23:0];
         end
     end
 
@@ -1862,8 +1837,7 @@ module npu_compute #(
                                     : {5'd0, sh_ifm_pw_w, 3'd0}; // ARRAY_SIZE == 8
     wire [23:0] sh_ifm_row_stride_w = sh_ifm_stream_w
                                     ? sh_ifm_stream_row_w
-                                    : (sh_ifm_abs_w ? ifm_row_elems_abs_r[23:0]
-                                                    : ifm_row_elems_tile_r[23:0]);
+                                    : ifm_row_elems_tile_r;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             sh_ifm_row_stride_r <= 24'd0;
@@ -1880,16 +1854,18 @@ module npu_compute #(
     wire [15:0] sh_ifm_a0_ch_w = ga_a0_vld              ? ga_a0_ch
                                : pv_a0_vld              ? (pool_vec_stream ? 16'd0 : pool_vec_ch_base)
                                : (state == S_DW_COMPUTE) ? dw_ch_eff_r
-                               : (state == S_POOL_READ) ? (pool_stream ? {{(16-COL_W){1'b0}}, pool_ch[COL_W-1:0]} : pool_ch)
                                                         : rsz_ch;
     wire [39:0] ifm_base_40_w  = {{(40-ACT_ADDR_W-2){1'b0}}, act_base_elem_r};
     wire [31:0] ifm_ch_32_w    = {16'd0, sh_ifm_a0_ch_w};
+    wire [15:0] ifm_c_op_a_w   = tile_setup_mul_w ? tile_in_w_next_w : ifm_a0_c;
+    wire [15:0] ifm_c_op_b_w   = tile_setup_mul_w ? cfg_in_c         : sh_ifm_pc_r;
+    wire [31:0] ifm_c_add_w    = tile_setup_mul_w ? 32'd0            : ifm_ch_32_w;
 `ifdef TARGET_FPGA_XILINX
     (* use_dsp = "yes" *) wire [39:0] ifm_m_term_r_w = ifm_a0_r * sh_ifm_row_stride_r + ifm_base_40_w;
-    (* use_dsp = "yes" *) wire [31:0] ifm_m_term_c_w = ifm_a0_c * sh_ifm_pc_r + ifm_ch_32_w;
+    (* use_dsp = "yes" *) wire [31:0] ifm_m_term_c_w = ifm_c_op_a_w * ifm_c_op_b_w + ifm_c_add_w;
 `else
     wire [39:0] ifm_m_term_r_w = ifm_a0_r * sh_ifm_row_stride_r + ifm_base_40_w;
-    wire [31:0] ifm_m_term_c_w = ifm_a0_c * sh_ifm_pc_r + ifm_ch_32_w;
+    wire [31:0] ifm_m_term_c_w = ifm_c_op_a_w * ifm_c_op_b_w + ifm_c_add_w;
 `endif
     always @(posedge clk) begin
         ifm_a1_term_r <= ifm_m_term_r_w[ACT_ADDR_W+1:0];
@@ -1905,11 +1881,9 @@ module npu_compute #(
     // (sh_ofm_oh_r/ow_r -> parallel single-DSP sh_ofm_term_h_r/w_r -> sh_ofm_base_r)
     wire [15:0] sh_ofm_oh_w = use_row ? ppu_oh
                             : (state == S_DW_PPU_WAIT) ? dw_oh
-                            : (state == S_POOL_PPU_WAIT) ? pool_oh
                             : rsz_oh;
     wire [15:0] sh_ofm_ow_w = use_row ? ppu_ow
                             : (state == S_DW_PPU_WAIT) ? dw_ow
-                            : (state == S_POOL_PPU_WAIT) ? pool_ow
                             : rsz_ow;
 
     // ─── Vector Pool 1-tap/cyc Pipeline & Background Drain Control Wires ───
@@ -1925,7 +1899,7 @@ module npu_compute #(
     wire        pv_smp_act_w  = ((state == S_POOL_VEC_READ) || (state == S_POOL_VEC_WAIT)) && pv_f_vld[4];
     wire        pv_smp_div_w  = pv_smp_act_w && pv_f_bend[4] && pool_need_div && (pool_cnt_nz_r || !pv_f_oob[4]);
     wire        pv_smp_snap_w = pv_smp_act_w && pv_f_bend[4] && !pv_smp_div_w;
-    wire        pv_div_last_w = (pool_vec_div_lane + 7'd1 >= (cfg_int16 ? 7'd32 : 7'd64));
+    wire        pv_div_last_w = (pool_vec_div_lane + 7'd1 >= pv_cur_nch_w);
     wire        pv_div_snap_w = (state == S_POOL_VEC_DIV) && pd_wb_done && !bg_push_on;
     wire        pv_q_push_w   = pv_smp_snap_w || pv_div_snap_w;
     wire        pv_q_pop_w    = (!use_row) && (pv_q_cnt != 3'd0) && ppu_vout_w[0]
@@ -1936,7 +1910,8 @@ module npu_compute #(
     wire [15:0] pv_snap_mch_w = (pv_snap_bn_w[0] ? cfg_out_c : 16'd0)
                               + (pv_snap_bn_w[1] ? (cfg_out_c << 1) : 16'd0)
                               + (pv_snap_bn_w[2] ? (cfg_out_c << 2) : 16'd0);
-    wire [8:0]  pv_snap_tot_w = pool_vec_multi ? pv_snap_mch_w[8:0] : (cfg_int16 ? 9'd32 : 9'd64);
+    wire [8:0]  pv_snap_tot_w = pool_vec_multi ? pv_snap_mch_w[8:0] : {2'd0, pv_cur_nch_w};
+    wire [8:0]  pv_snap_bytes_w = cfg_int16 ? {pv_snap_tot_w[7:0], 1'b0} : pv_snap_tot_w;
     wire [8:0]  pv_snap_nb9_w = (PPU_N == 8) ? ((pv_snap_tot_w + 9'd7) >> 3)
                                              : ((pv_snap_tot_w + 9'd15) >> 4);
     wire [3:0]  pv_snap_nb_w  = (pv_snap_nb9_w == 9'd0) ? 4'd1 : pv_snap_nb9_w[3:0];
@@ -1991,8 +1966,9 @@ module npu_compute #(
             end
         end
     endgenerate
-    wire [39:0] sh_ofm_term_h_w = sh_ofm_oh_r * out_tile_row_c[23:0];
-    wire [32:0] sh_ofm_term_w_w = sh_ofm_ow_r * cfg_out_c;
+    wire [39:0] sh_ofm_term_h_w = sh_ofm_oh_r * out_tile_row_c;
+    wire [15:0] ofm_w_op_a_w    = tile_setup_mul_w ? cur_tile_w_w : sh_ofm_ow_r;
+    wire [32:0] sh_ofm_term_w_w = ofm_w_op_a_w * cfg_out_c;
     wire [31:0] shared_ofm_base_w = sh_ofm_base_r;
     wire [1:0]  sh_ofm_base_lo2   = sh_ofm_base_r[1:0];
 
@@ -2022,17 +1998,7 @@ module npu_compute #(
     wire        dw_mac_fire_w   = (state == S_DW_ACT_STREAM) && dw_mac_vld;
     wire        dw_clr_w        = dw_mac_clr;
 
-    wire        pv_vec_ok_w     = pool_vec_stream
-        || (!pool_stream
-            && (pool_vec_aligned
-                || (!pool_mode
-                    && ((!cfg_int16 && ((cfg_out_c == 16'd16 && out_tile_w[1:0] == 2'd0)
-                                        || (cfg_out_c == 16'd32 && out_tile_w[0] == 1'b0)))
-                        || (cfg_int16 && cfg_out_c == 16'd16 && out_tile_w[0] == 1'b0))
-                    && pool_cfg_h == 4'd2 && pool_cfg_w == 4'd2
-                    && pool_cfg_sh == 4'd2 && pool_cfg_sw == 4'd2
-                    && cfg_pad_top == 8'd0 && cfg_pad_left == 8'd0)));
-    wire        pv_fast_path_w  = (state == S_POOL_SETUP) && pv_vec_ok_r && pv_fast_cache_hit_r;
+    wire        pv_fast_path_w  = (state == S_POOL_SETUP) && pv_fast_cache_hit_r;
     reg         pv_cap_last_r;
     wire        pv_param_done_w = (state == S_POOL_VEC_PARAM) && pc_rd_pipe[1] && pv_cap_last_r;
     wire        pv_racc_acc_w   = pv_smp_act_w && (!pv_f_bend[4] || pv_smp_div_w);
@@ -2426,44 +2392,7 @@ module npu_compute #(
                                 ? shr1024to512_w(obuf, obuf_rsh_w[6:2])
                                 : shr1024to512_b(obuf, obuf_rsh_w);
 
-    // ─── Shared 16-Lane 33-bit 5-Stage Rounding Right-Shifter (Add/Mul/Concat) ───
-    // Replaces 34 parallel 6-stage shifters (16xA + 16xB vector + 1xA + 1xB scalar)
-    // with 16 time-shared 5-stage shifters. Eltwise Add runs phase A then phase B
-    // (2 cycles/beat); Mul/Concat run 1 cycle/beat (zero phase-B work).
-    // av_ra34_r / av_rb34_r live in a dedicated non-reset block (1,088 fewer rst_n loads).
-    wire       av_need_b_w   = !(is_mul || is_concat);
-    wire       av_sh_sel_b_w = (state == S_ADD_VEC_COMPUTE) ? av_s2_b_r
-                                                            : (add_cmp_phase == 3'd3);
-    wire [5:0] av_sh_amt_w   = av_sh_sel_b_w ? add_S_B     : add_S_A;
-    wire signed [32:0] av_sh_rnd33_w = av_sh_sel_b_w ? add_rnd_b_r : add_rnd_a_r;
-
-    genvar gp_sh;
-    generate
-        for (gp_sh = 0; gp_sh < PPU_N; gp_sh = gp_sh + 1) begin : g_add_shifter
-            wire [31:0]        sh_p32_w  = av_sh_sel_b_w ? sh_mul17_p1_r[gp_sh][31:0]
-                                                         : sh_mul17_p0_r[gp_sh][31:0];
-            wire signed [32:0] sh_p33_w  = $signed({sh_p32_w[31], sh_p32_w});
-            wire signed [32:0] sh_sum33_w = sh_p33_w + av_sh_rnd33_w;
-            wire signed [32:0] sh_s5_w   = sh_sum33_w >>> av_sh_amt_w[4:0];
-            wire signed [32:0] sh_res33_w = (av_sh_amt_w == 6'd0) ? sh_p33_w
-                                          : av_sh_amt_w[5] ? ((av_sh_amt_w == 6'd32) ? 33'sd0 : {33{sh_p33_w[32]}})
-                                                           : sh_s5_w;
-            wire sh_ra_en_l = ((state == S_ADD_VEC_COMPUTE) && av_s2_vld && !av_s2_b_r)
-                           || ((gp_sh == 0) && (state == S_ADD_COMPUTE) && (add_cmp_phase == 3'd2));
-            wire sh_rb_en_l = ((state == S_ADD_VEC_COMPUTE) && av_s2_vld && av_s2_b_r)
-                           || ((gp_sh == 0) && (state == S_ADD_COMPUTE) && (add_cmp_phase == 3'd3));
-            wire sh_rb_clr_l = sh_ra_en_l && !av_need_b_w;
-
-            always @(posedge clk) begin
-                if (sh_ra_en_l)
-                    av_ra34_r[gp_sh] <= is_mul ? sh_mul17_p0_r[gp_sh] : {sh_res33_w[32], sh_res33_w};
-                if (sh_rb_clr_l)
-                    av_rb34_r[gp_sh] <= 34'sd0;
-                else if (sh_rb_en_l)
-                    av_rb34_r[gp_sh] <= {sh_res33_w[32], sh_res33_w};
-            end
-        end
-    endgenerate
+    // (Shared 16-lane 33-bit rounding right-shifter lives in u_vec_alu above)
 
     // ─── Unified Packed obuf Capture & Dedicated 512-bit act_wr_wide Feeder ───
     // All 4 wide-PPU capture paths (row_cap, pv_cap, S_ADD_VEC, S_RSZ_VEC) store packed
@@ -2604,16 +2533,10 @@ module npu_compute #(
     wire [31:0] pk_pnword_w = pk_pwrote_w ? 32'd0 : pk_pmword_w;
     wire [1:0]  pk_pnpos_w  = pk_pwrote_w ? 2'd0  : (pk_pos + pk_ptake_w[1:0]);
 
-    wire wb_sc_pool_w = (state == S_POOL_WB)   && (pool_wb_phase == 2'd3);
-    wire wb_sc_add_w  = (state == S_ADD_WB)    && (add_wb_phase  == 2'd3);
     wire wb_sc_rsz_w  = (state == S_RESIZE_WB) && (rsz_wb_phase  == 2'd3);
-    wire wb_from_sc_w = wb_sc_pool_w || wb_sc_add_w || wb_sc_rsz_w;
-    wire [1:0]  wb_sc_bsel_w = wb_sc_pool_w ? pool_wb_bytesel
-                             : wb_sc_add_w  ? add_wb_bytesel
-                                            : rsz_wb_bytesel;
-    wire [15:0] wb_sc_byte_w = wb_sc_pool_w ? pool_wb_byte
-                             : wb_sc_add_w  ? add_wb_byte
-                                            : rsz_wb_byte;
+    wire wb_from_sc_w = wb_sc_rsz_w;
+    wire [1:0]  wb_sc_bsel_w = rsz_wb_bytesel;
+    wire [15:0] wb_sc_byte_w = rsz_wb_byte;
     wire [31:0] wb_sc_merged_w = cfg_int16
         ? (wb_sc_bsel_w[1] ? {wb_sc_byte_w, act_rd_data[15:0]}
                            : {act_rd_data[31:16], wb_sc_byte_w})
@@ -3045,7 +2968,6 @@ module npu_compute #(
             tile_y <= 0; tile_x <= 0; oc_group <= 0;
             pool_stream_r <= 1'b0;
             dw_stream_r <= 1'b0;
-            pool_vec_aligned_r <= 1'b0;
             pool_vec_stream_r <= 1'b0;
             pool_vec_pix_cap_r <= 3'd1;
             pool_vec_multi_r <= 1'b0;
@@ -3122,7 +3044,6 @@ module npu_compute #(
             av_pf_has_nx_r <= 1'b0;
             av_pf_act_addr_r <= {ACT_ADDR_W{1'b0}};
             av_pf_wgt_addr_r <= {WGT_ADDR_W{1'b0}};
-            add_cmp_phase <= 3'd0;
             sh_ofm_oh_r <= 16'd0; sh_ofm_ow_r <= 16'd0;
             sh_ofm_term_h_r <= 32'd0; sh_ofm_term_w_r <= 32'd0; sh_ofm_base_r <= 32'd0;
             pv_ofm_p0_vld <= 1'b0; pv_ofm_p1_vld <= 1'b0; pv_ofm_p2_vld <= 1'b0;
@@ -3294,7 +3215,6 @@ module npu_compute #(
             ga_next_fw0_dil_r <= 16'd0;
             ks0_fh_dil_r <= 16'd0;
             ks0_fw_dil_r <= 16'd0;
-            pv_vec_ok_r <= 1'b0;
             pv_fast_cache_hit_r <= 1'b0;
             av_nbeats_m1_r <= 3'd0;
             ga_p_rem_r <= 5'd1;
@@ -3312,22 +3232,14 @@ module npu_compute #(
             giss_le64_rc_lut_r  <= 16'hFFFF;
             sp_oh <= 0; sp_ow <= 0; tile_oh_origin <= 0; tile_ow_origin <= 0;
             // Pooling resets
-            pool_acc <= 0; pool_count <= 0; pool_cnt_nz_r <= 1'b0;
+            pool_count <= 0; pool_cnt_nz_r <= 1'b0;
             pool_fh <= 0; pool_fw <= 0; pool_oh <= 0; pool_ow <= 0;
-            pool_ch <= 0; pool_kh <= 0; pool_kw <= 0; pool_sh <= 0; pool_sw <= 0;
-            pool_rd_phase <= 0; pool_wb_phase <= 0;
-            pool_wb_addr <= 0; pool_wb_bytesel <= 0; pool_wb_byte <= 0;
+            pool_kh <= 0; pool_kw <= 0; pool_sh <= 0; pool_sw <= 0;
+            pool_rd_phase <= 0;
             pool_vec_ch_base <= 0; pool_vec_div_lane <= 0;
             pd_iss_done <= 1'b0; pd_wb_done <= 1'b0;
-            pd_s0_vld <= 1'b0; pd_s1_vld <= 1'b0; pd_s2_vld <= 1'b0; pd_s3_vld <= 1'b0; pd_s4_vld <= 1'b0;
-            pd_s0_last <= 1'b0; pd_s1_last <= 1'b0; pd_s2_last <= 1'b0; pd_s3_last <= 1'b0; pd_s4_last <= 1'b0;
-            pd_s0_lane <= 6'd0; pd_s1_lane <= 6'd0; pd_s2_lane <= 6'd0; pd_s3_lane <= 6'd0; pd_s4_lane <= 6'd0;
-            pd_s0_src <= {ACC_W{1'b0}}; pd_s1_src <= {ACC_W{1'b0}}; pd_s2_src <= {ACC_W{1'b0}}; pd_s3_src <= {ACC_W{1'b0}};
-            pd_s1_neg <= 1'b0; pd_s2_neg <= 1'b0; pd_s3_neg <= 1'b0;
-            pd_s1_is1 <= 1'b0; pd_s2_is1 <= 1'b0; pd_s3_is1 <= 1'b0;
-            pd_s1_rnd <= 32'd0; pd_s2_rnd <= 32'd0; pd_s1_rcp <= 32'd0;
-            pd_s2_p00 <= 32'd0; pd_s2_p01 <= 32'd0; pd_s2_p10 <= 32'd0; pd_s2_p11 <= 32'd0;
-            pd_s3_quot <= 32'd0; pd_s4_res <= {ACC_W{1'b0}};
+            pd_s0_vld <= 1'b0; pd_s0_last <= 1'b0;
+            pd_s0_lane <= 6'd0; pd_s0_src <= {ACC_W{1'b0}};
             pool_vec_pix_idx <= 0; pool_vec_batch_n <= 1;
             pv_f_vld <= 5'd0; pv_f_oob <= 5'd0;
             pv_f_pend <= 5'd0; pv_f_bend <= 5'd0;
@@ -3351,11 +3263,9 @@ module npu_compute #(
             // Add / Mul resets
             add_M_A <= 0; add_M_B <= 0; add_S_A <= 0; add_S_B <= 0;
             mul_zp_a <= 16'sd0; mul_zp_b <= 16'sd0; mul_bcast_c <= 1'b0;
-            add_val_a <= 0; add_val_b <= 0;
             add_elem_cnt <= 0; add_total_elems <= 0; add_tile_elem_cnt <= 0;
             add_rd_phase <= 0; add_param_phase <= 0; add_param_idx <= 0;
-            add_wb_phase <= 0; add_wb_addr <= 0; add_wb_bytesel <= 0; add_wb_byte <= 0;
-            add_vec_active <= 1'b0; add_vec_nch <= 7'd0;
+            add_vec_nch <= 7'd0; av_pf_nb_m1_r <= 3'd0;
             add_pf_phase <= 3'd0; add_pf_ready <= 1'b0; add_pf_nch <= 7'd0;
             add_vec_a <= 0; add_vec_b <= 0;
             // Resize resets
@@ -3658,11 +3568,6 @@ module npu_compute #(
                 mac1d_lanes <= popcnt64(row_nz_bmp_r);
             end
 
-            // ─── Shared 17x17 DSP Output Pipeline (Vivado packs into DSP48E1 PREG) ───
-            for (i = 0; i < PPU_N; i = i + 1) begin
-                sh_mul17_p0_r[i] <= sh_mul17_p0[i];
-                sh_mul17_p1_r[i] <= sh_mul17_p1[i];
-            end
             halo_output_pad_r <= halo_output_pad;
             if (state != S_ADD_VEC_COMPUTE) begin
                 av_iss_done   <= 1'b0;
@@ -3672,8 +3577,6 @@ module npu_compute #(
                 av_s2_b_r     <= 1'b0;
                 av_s3_vld     <= 1'b0;
             end
-            if (state != S_ADD_COMPUTE)
-                add_cmp_phase <= 3'd0;
             dw_oldest_col_r <= dw_oldest_col_w;
 
             // Row Gather G1a -> G1b & Vector Pool A0 -> A1 pipeline shift
@@ -3715,23 +3618,14 @@ module npu_compute #(
 
             // Pre-register (add_vec_nch -> beat count - 1), 5-bit (dw_col_smp - dw_col_mac),
             // DW channel offset, concat next-channel sum, and hoisted ga_k_base update.
-            av_nbeats_m1_r <= (PPU_N == 8)
-                            ? ((add_vec_nch > 7'd56) ? 3'd7
-                             : (add_vec_nch > 7'd48) ? 3'd6
-                             : (add_vec_nch > 7'd40) ? 3'd5
-                             : (add_vec_nch > 7'd32) ? 3'd4
-                             : (add_vec_nch > 7'd24) ? 3'd3
-                             : (add_vec_nch > 7'd16) ? 3'd2
-                             : (add_vec_nch > 7'd8)  ? 3'd1 : 3'd0)
-                            : ((add_vec_nch > 7'd48) ? 3'd3
-                             : (add_vec_nch > 7'd32) ? 3'd2
-                             : (add_vec_nch > 7'd16) ? 3'd1 : 3'd0);
+            if (state == S_ADD_VEC_READ_A)
+                av_nbeats_m1_r <= av_beats_m1(add_vec_nch);
             dw_col_diff_r  <= ga_launch_dw_w ? 5'd0
                             : (dw_col_diff_r + {4'd0, dw_col_smp_inc_w} - dw_col_mac_sub_w);
             dw_ch_eff_r    <= dw_stream ? (dw_ch_base - dw_grp_base) : dw_ch_base;
-            concat_nx_ch_r <= concat_ch_cnt + (add_vec_active ? {9'd0, add_vec_nch} : 16'd1);
-            add_nx_el_r    <= add_elem_cnt      + (add_vec_active ? {25'd0, add_vec_nch} : 32'd1);
-            add_nx_tl_r    <= add_tile_elem_cnt + (add_vec_active ? {25'd0, add_vec_nch} : 32'd1);
+            concat_nx_ch_r <= concat_ch_cnt + {9'd0, add_vec_nch};
+            add_nx_el_r    <= add_elem_cnt      + {25'd0, add_vec_nch};
+            add_nx_tl_r    <= add_tile_elem_cnt + {25'd0, add_vec_nch};
             pv_tgt_r       <= pv_tgt_w[4:0];
             if (ga_k_base_en_w)
                 ga_k_base <= ch_is_more_w ? (ga_k_base + ga_tv_inc_w) : 16'd0;
@@ -4091,58 +3985,11 @@ module npu_compute #(
                 end
             end
 
-            // ─── 5-Stage Pipelined AvgPool Reciprocal Divider (S0..S4) ───
-            if ((state == S_POOL_VEC_DIV) || (state == S_POOL_DIV)) begin
-                // Stage 1: abs + rounding add + reciprocal LUT
-                pd_s1_vld <= pd_s0_vld;
-                if (pd_s0_vld) begin
-                    pd_s1_last <= pd_s0_last;
-                    pd_s1_lane <= pd_s0_lane;
-                    pd_s1_neg  <= pd_s0_neg_w;
-                    pd_s1_is1  <= (pool_count == 16'd1);
-                    pd_s1_src  <= pd_s0_src;
-                    pd_s1_rnd  <= pd_s0_rnd_w;
-                    pd_s1_rcp  <= pool_div_rcp_u32;
-                end
-                // Stage 2: 4 parallel standalone 16x16 DSP48E1 partial multiplies
-                pd_s2_vld <= pd_s1_vld;
-                if (pd_s1_vld) begin
-                    pd_s2_last <= pd_s1_last;
-                    pd_s2_lane <= pd_s1_lane;
-                    pd_s2_neg  <= pd_s1_neg;
-                    pd_s2_is1  <= pd_s1_is1;
-                    pd_s2_src  <= pd_s1_src;
-                    pd_s2_rnd  <= pd_s1_rnd;
-                    pd_s2_p00  <= pd_s1_rnd[31:16] * pd_s1_rcp[31:16];
-                    pd_s2_p01  <= pd_s1_rnd[31:16] * pd_s1_rcp[15:0];
-                    pd_s2_p10  <= pd_s1_rnd[15:0]  * pd_s1_rcp[31:16];
-                    pd_s2_p11  <= pd_s1_rnd[15:0]  * pd_s1_rcp[15:0];
-                end
-                // Stage 3: 64-bit recombine + pow2 shift mux
-                pd_s3_vld <= pd_s2_vld;
-                if (pd_s2_vld) begin
-                    pd_s3_last <= pd_s2_last;
-                    pd_s3_lane <= pd_s2_lane;
-                    pd_s3_neg  <= pd_s2_neg;
-                    pd_s3_is1  <= pd_s2_is1;
-                    pd_s3_src  <= pd_s2_src;
-                    pd_s3_quot <= pd_s2_quot_w;
-                end
-                // Stage 4: sign restore / count==1 bypass
-                pd_s4_vld <= pd_s3_vld;
-                if (pd_s3_vld) begin
-                    pd_s4_last <= pd_s3_last;
-                    pd_s4_lane <= pd_s3_lane;
-                    pd_s4_res  <= pd_s3_res_w;
-                end
-            end else begin
+            // 5-stage AvgPool reciprocal divider S1..S4 lives in u_vec_alu; clear S0 outside DIV.
+            if (state != S_POOL_VEC_DIV) begin
                 pd_iss_done <= 1'b0;
                 pd_wb_done  <= 1'b0;
                 pd_s0_vld   <= 1'b0;
-                pd_s1_vld   <= 1'b0;
-                pd_s2_vld   <= 1'b0;
-                pd_s3_vld   <= 1'b0;
-                pd_s4_vld   <= 1'b0;
             end
 
             (* parallel_case, full_case *)
@@ -4185,10 +4032,7 @@ module npu_compute #(
                     tile_x <= cfg_single_tile_en ? cfg_external_tile_x : 16'd0;
                     dw_stream_r        <= dw_stream_c;
                     pool_stream_r      <= pool_stream_c;
-                    pool_vec_aligned_r <= pool_vec_aligned_c;
                     pool_vec_stream_r  <= pool_vec_stream_c;
-                    pool_vec_pix_cap_r <= pool_vec_pix_cap_c;
-                    pool_vec_multi_r   <= (pool_vec_pix_cap_c != 3'd1);
                     pool_need_div_r    <= pool_need_div_c;
                     mac_s1_vld         <= 1'b0;
                     mac_s2_vld         <= 1'b0;
@@ -4290,21 +4134,23 @@ module npu_compute #(
                 end
                 row_ks0 <= 16'd0;
                 row_ks_reload <= 1'b0;
-                // Pre-register Pool vector eligibility & param cache hit 1 cycle before S_POOL_SETUP
-                // (decouples cfg_out_c from pv_fast_path_w -> 64x DSP48E1 racc CEC pins!).
-                pv_vec_ok_r <= pool_vec_stream
-                    || (!pool_stream
-                        && (pool_vec_aligned
-                            || (!pool_mode
-                                && ((!cfg_int16 && ((cfg_out_c == 16'd16 && cur_tile_w_w[1:0] == 2'd0)
-                                                    || (cfg_out_c == 16'd32 && cur_tile_w_w[0] == 1'b0)))
-                                    || (cfg_int16 && cfg_out_c == 16'd16 && cur_tile_w_w[0] == 1'b0))
-                                && pool_cfg_h == 4'd2 && pool_cfg_w == 4'd2
-                                && pool_cfg_sh == 4'd2 && pool_cfg_sw == 4'd2
-                                && cfg_pad_top == 8'd0 && cfg_pad_left == 8'd0)));
+                // Pre-register multi-pixel MaxPool eligibility & param cache hit 1 cycle
+                // before S_POOL_SETUP (all Pool layers run on S_POOL_VEC_* under S2 CH_ALIGN_4B).
+                begin : pv_multi_elig_blk
+                    reg multi_ok;
+                    multi_ok = !pool_stream && !pool_mode
+                        && ((!cfg_int16 && ((cfg_out_c == 16'd16 && cur_tile_w_w[1:0] == 2'd0)
+                                            || (cfg_out_c == 16'd32 && cur_tile_w_w[0] == 1'b0)))
+                            || (cfg_int16 && cfg_out_c == 16'd16 && cur_tile_w_w[0] == 1'b0))
+                        && (pool_cfg_h == 4'd2) && (pool_cfg_w == 4'd2)
+                        && (pool_cfg_sh == 4'd2) && (pool_cfg_sw == 4'd2)
+                        && (cfg_pad_top == 8'd0) && (cfg_pad_left == 8'd0);
+                    pool_vec_multi_r   <= multi_ok;
+                    pool_vec_pix_cap_r <= multi_ok ? pool_vec_pix_cap_c : 3'd1;
+                end
                 pv_fast_cache_hit_r <= !pool_vec_stream && cached_param_vld
                     && (cached_param_base == cfg_param_base)
-                    && (cached_param_nch >= pv_nch_w);
+                    && (cached_param_nch >= pv_nch0_w);
 
                 if (cfg_op_type == 8'd1 && dw_stream) begin
                     dw_cnt <= 0;
@@ -4436,8 +4282,7 @@ module npu_compute #(
                 in_c_is0_r     <= (cfg_in_c == 16'd0);
                 is_deconv_r    <= (cfg_op_type == 8'd6);
                 tile_h_is0_r   <= (cfg_tile_h == 16'd0);
-                giss_rs_lo2_r  <= (cfg_tile_h == 16'd0)
-                                ? ifm_row_elems_abs_r[1:0] : ifm_row_elems_tile_r[1:0];
+                giss_rs_lo2_r  <= ifm_row_elems_tile_r[1:0];
                 dec_sh_h_r     <= dec_sh_h;
                 dec_sh_w_r     <= dec_sh_w;
                 dec_hole_mask_h_r <= (dec_ins_h == 8'd1) ? 3'b001
@@ -4983,10 +4828,6 @@ module npu_compute #(
                         cache_issue <= 9'd0;
                         cache_cap   <= 9'd0;
                         state       <= S_POOL_VEC_PARAM;
-                    end else if (pool_stream) begin
-                        param_word_idx <= 0;
-                        param_read_issued <= 1'b0;
-                        state <= S_POOL_CH_SETUP;
                     end else if (group_major_active) begin
                         // Weight, params, and tile(0,0) activation are all
                         // resident when the controller acknowledges a
@@ -5043,26 +4884,18 @@ module npu_compute #(
                                 out_tile_h <= cur_tile_h_w;
                                 out_tile_w <= cur_tile_w_w;
                             end
-                            add_elem_cnt <= add_elem_cnt
-                                            + (add_vec_active ? {25'd0, add_vec_nch} : 32'd1);
+                            add_elem_cnt <= add_elem_cnt + {25'd0, add_vec_nch};
                             add_rd_phase <= 0;
                             add_pf_phase <= 3'd0;
                             add_pf_ready <= 1'b0;
-                            if (ch_vec_ok) begin
-                                add_vec_active <= 1'b1;
-                                add_vec_nch    <= (cfg_in_c > (cfg_int16 ? 16'd32 : 16'd64))
-                                                ? (cfg_int16 ? 7'd32 : 7'd64) : cfg_in_c[6:0];
-                                state <= S_ADD_VEC_READ_A;
-                            end else if (!ch_step_mode
-                                && add_ept_w >= (cfg_int16 ? 32'd32 : 32'd64)) begin
-                                add_vec_active <= 1'b1;
-                                add_vec_nch    <= cfg_int16 ? 7'd32 : 7'd64;
-                                state <= S_ADD_VEC_READ_A;
+                            if (ch_step_mode) begin
+                                add_vec_nch <= (cfg_in_c > (cfg_int16 ? 16'd32 : 16'd64))
+                                             ? (cfg_int16 ? 7'd32 : 7'd64) : cfg_in_c[6:0];
                             end else begin
-                                add_vec_active <= 1'b0;
-                                add_vec_nch    <= 7'd1;
-                                state <= S_ADD_READ_A;
+                                add_vec_nch <= (add_ept_w > (cfg_int16 ? 32'd32 : 32'd64))
+                                             ? (cfg_int16 ? 7'd32 : 7'd64) : add_ept_w[6:0];
                             end
+                            state <= S_ADD_VEC_READ_A;
                         end else begin
                             state <= S_TILE_SETUP;
                         end
@@ -5419,52 +5252,45 @@ module npu_compute #(
                 end else begin
                     out_base <= cfg_ofm_base;
                 end
-                pool_ch <= 0;
-                param_word_idx <= 0;
-                param_read_issued <= 1'b0;
-                // A complete aligned channel beat can use the wide SRAM and
-                // PPU ports. Packed stream slices retain the scalar path.
-                // AvgPool shares the vector accumulator and serializes only
-                // its final reciprocal multiply to avoid 64 divider units.
-                if (pv_vec_ok_r) begin
-                    pool_vec_ch_base <= 0;
-                    pool_vec_pix_idx <= 0;
-                    pool_vec_batch_n <=
-                        (out_tile_w < {13'd0, pool_vec_pix_cap})
-                            ? out_tile_w[2:0] : pool_vec_pix_cap;
-                    pc_rd_pipe <= 2'b00;
-                    if (pv_fast_cache_hit_r) begin
-                        pool_oh          <= 0;
-                        pool_ow          <= 0;
-                        pool_oh_abs_r    <= p_org_h_c;
-                        pool_pix_abs_w_r <= p_org_w_c;
-                        pool_oh_rel_r    <= 16'd0;
-                        pool_pix_rel_w_r <= 16'd0;
-                        pool_fh       <= 0;
-                        pool_fw       <= 0;
-                        pool_rd_phase <= 0;
-                        pool_count    <= 0;
-                        pool_cnt_nz_r <= 1'b0;
-                        vec_cap_sub   <= 3'd0;
-                        pv_b_cd       <= 3'd0;
-                        pv_chgrp_done <= 1'b0;
-                        pv_q_wptr     <= 2'd0;
-                        pv_q_rptr     <= 2'd0;
-                        state <= S_POOL_VEC_READ;
-                    end else begin
-                        cached_param_vld <= 1'b0;
-                        cache_issue      <= 9'd0;
-                        cache_cap        <= 9'd0;
-                        pv_cap_last_r    <= (pv_tgt_w[4:0] == 5'd1);
-                        state            <= S_POOL_VEC_PARAM;
-                    end
+                // S2 (CH_ALIGN_4B=1) guarantees 4B-aligned channels; all Pool layers
+                // execute on the 512-bit vector engine (AvgPool serializes only the
+                // final reciprocal multiply to avoid 64 divider units).
+                pool_vec_ch_base <= 0;
+                pool_vec_pix_idx <= 0;
+                pool_vec_batch_n <=
+                    (out_tile_w < {13'd0, pool_vec_pix_cap})
+                        ? out_tile_w[2:0] : pool_vec_pix_cap;
+                pc_rd_pipe <= 2'b00;
+                if (pv_fast_cache_hit_r) begin
+                    pool_oh          <= 0;
+                    pool_ow          <= 0;
+                    pool_oh_abs_r    <= p_org_h_c;
+                    pool_pix_abs_w_r <= p_org_w_c;
+                    pool_oh_rel_r    <= 16'd0;
+                    pool_pix_rel_w_r <= 16'd0;
+                    pool_fh       <= 0;
+                    pool_fw       <= 0;
+                    pool_rd_phase <= 0;
+                    pool_count    <= 0;
+                    pool_cnt_nz_r <= 1'b0;
+                    vec_cap_sub   <= 3'd0;
+                    pv_b_cd       <= 3'd0;
+                    pv_chgrp_done <= 1'b0;
+                    pv_q_wptr     <= 2'd0;
+                    pv_q_rptr     <= 2'd0;
+                    state <= S_POOL_VEC_READ;
                 end else begin
-                    state <= S_POOL_CH_SETUP;
+                    cached_param_vld <= 1'b0;
+                    cache_issue      <= 9'd0;
+                    cache_cap        <= 9'd0;
+                    state            <= S_POOL_VEC_PARAM;
                 end
             end
 
             // Fill one channel group's PPU parameters into the shared cache (4 ch/cyc).
             S_POOL_VEC_PARAM: begin : pool_vec_param_blk
+                if (cache_issue == 9'd0)
+                    pv_cap_last_r <= (pv_tgt_w[4:0] <= 5'd1);
                 if (cache_issue < pv_tgt_w) begin
                     param_rd_en   <= 1'b1;
                     param_rd_addr <= pv_param_base_w
@@ -5662,265 +5488,6 @@ module npu_compute #(
                 end
             end
 
-            S_POOL_CH_SETUP: begin
-                // Load 4 PPU param words for current channel (same as DW_PARAM)
-                if (!param_read_issued) begin
-                    param_rd_en   <= 1'b1;
-                    param_rd_addr <= cfg_param_base
-                                   + (((pool_stream
-                                        && (({17'd0, cfg_out_c} * 16'd4) > `PARAM_DEPTH_W))
-                                       ? {{(16-COL_W){1'b0}}, pool_ch[COL_W-1:0]} : pool_ch) * 4)
-                                   + param_word_idx;
-                    param_read_issued <= 1'b1;
-                    act_read_issued <= 1'b0;
-                end else if (!act_read_issued) begin
-                    act_read_issued <= 1'b1;
-                end else begin
-                    param_buf[param_word_idx] <= param_rd_data[31:0];
-                    if (param_word_idx == 3'd3) begin
-                        ppu_mult_m     <= param_buf[0][14:0];
-                        ppu_shift_s    <= param_buf[0][21:16];
-                        ppu_zero_point <= $signed(param_buf[1][15:0]);
-                        // Use param_rd_data for word 3 (param_buf[3] not yet updated this cycle)
-                        ppu_bias       <= $signed({param_rd_data[15:0], param_buf[2],
-                                                   param_buf[1][31:16]});
-                        // Start spatial loop for this channel
-                        pool_oh          <= 0;
-                        pool_ow          <= 0;
-                        pool_oh_abs_r    <= pool_org_h_sh_r;
-                        pool_pix_abs_w_r <= pool_org_w_sw_r;
-                        pool_oh_rel_r    <= 16'd0;
-                        pool_pix_rel_w_r <= 16'd0;
-                        pool_fh <= 0;
-                        pool_fw <= 0;
-                        pool_rd_phase <= 0;
-                        // Initialize accumulator
-                        if (pool_mode) begin
-                            pool_acc <= 0;  // AvgPool: sum=0
-                        end else begin
-                            pool_acc <= $signed({1'b1, {(ACC_W-1){1'b0}}});
-                        end
-                        pool_count <= 0;
-                        state <= S_POOL_READ;
-                    end else begin
-                        param_word_idx <= param_word_idx + 1;
-                        param_read_issued <= 1'b0;
-                    end
-                end
-            end
-
-            S_POOL_READ: begin
-                // Compute input coords, bounds-check, issue SRAM read
-                begin : pool_read_blk
-                    reg signed [15:0] ih_s, iw_s;
-                    reg               is_oob;
-                    ih_s = pool_ih_s_w;
-                    iw_s = pool_iw_s_w;
-                    is_oob = (ih_s < 0) || (ih_s >= $signed({1'b0, cfg_in_h}))
-                          || (iw_s < 0) || (iw_s >= $signed({1'b0, cfg_in_w}));
-                    `ifdef NPU_SIM_DEBUG
-                    if (pool_ch == 9 && pool_oh == 0 && pool_ow == 2 && tile_y == 0 && tile_x == 5)
-                        $display("[POOL_DBG] t=%0t ch=%0d oh=%0d ow=%0d fh=%0d fw=%0d ih=%0d iw=%0d oob=%0d tile_in_w=%0d",
-                                 $time, pool_ch, pool_oh, pool_ow, pool_fh, pool_fw,
-                                 ih_s, iw_s, is_oob, tile_in_w);
-                    `endif
-                    if (is_oob) begin
-                        // Out-of-bounds: skip, advance window position
-                        if ({1'b0, pool_fw} + 9'd1 >= {1'b0, pool_kw}) begin
-                            pool_fw <= 8'd0;
-                            if ({1'b0, pool_fh} + 9'd1 >= {1'b0, pool_kh}) begin
-                                // Window complete
-                                state <= S_POOL_DIV;
-                            end else begin
-                                pool_fh <= pool_fh + 8'd1;
-                            end
-                        end else begin
-                            pool_fw <= pool_fw + 8'd1;
-                        end
-                    end else if (pool_rd_phase == 3'd0) begin
-                        // Stage A0: capture coordinates into shared IFM address pipeline
-                        ifm_a0_r      <= pool_r_w;
-                        ifm_a0_c      <= pool_c_w;
-                        pool_rd_phase <= 3'd1;
-                    end else if (pool_rd_phase == 3'd1) begin
-                        // Stage A1: wait 1 cycle for shared DSP multiply -> ifm_a1_term_r/c
-                        pool_rd_phase <= 3'd2;
-                    end else if (pool_rd_phase == 3'd2) begin
-                        // Issue SRAM read from registered DSP products
-                        act_rd_en    <= 1'b1;
-                        act_rd_addr  <= ifm_a1_waddr_w;
-                        act_byte_sel <= ifm_a1_bsel_w;
-                        pool_rd_phase <= 3'd3;
-                    end else if (pool_rd_phase == 3'd3) begin
-                        // Wait for SRAM BRAM latency
-                        pool_rd_phase <= 3'd4;
-                    end else begin
-                        // Data available after RD_PIPE=1 — go to ACC
-                        pool_rd_phase <= 3'd0;
-                        state <= S_POOL_ACC;
-                    end
-                end
-            end
-
-            S_POOL_ACC: begin
-                // Extract element and accumulate (module-level pool_val for Verilator compat)
-                if (cfg_int16) begin
-                    case (act_byte_sel[1])
-                        1'b0: pool_val = $signed(act_rd_data[15:0]);
-                        1'b1: pool_val = $signed(act_rd_data[31:16]);
-                    endcase
-                end else begin
-                    case (act_byte_sel)
-                        2'd0: pool_val = {{(ACC_W-8){act_rd_data[7]}},  act_rd_data[7:0]};
-                        2'd1: pool_val = {{(ACC_W-8){act_rd_data[15]}}, act_rd_data[15:8]};
-                        2'd2: pool_val = {{(ACC_W-8){act_rd_data[23]}}, act_rd_data[23:16]};
-                        2'd3: pool_val = {{(ACC_W-8){act_rd_data[31]}}, act_rd_data[31:24]};
-                    endcase
-                end
-
-                if (pool_mode) begin
-                    pool_acc <= pool_acc + pool_val;
-                end else begin
-                    if ($signed(pool_val) > $signed(pool_acc))
-                        pool_acc <= pool_val;
-                end
-                pool_count <= pool_count + 1;
-                // Advance window position
-                if ({1'b0, pool_fw} + 9'd1 >= {1'b0, pool_kw}) begin
-                    pool_fw <= 8'd0;
-                    if ({1'b0, pool_fh} + 9'd1 >= {1'b0, pool_kh}) begin
-                        // Window complete (SumPool bypasses S_POOL_DIV directly to S_POOL_PPU)
-                        state <= pool_need_div ? S_POOL_DIV : S_POOL_PPU;
-                    end else begin
-                        pool_fh <= pool_fh + 8'd1;
-                        state <= S_POOL_READ;
-                    end
-                end else begin
-                    pool_fw <= pool_fw + 8'd1;
-                    state <= S_POOL_READ;
-                end
-            end
-
-            S_POOL_DIV: begin
-                if (!pool_need_div || (pool_count == 16'd0)) begin
-                    state <= S_POOL_PPU;
-                end else begin
-                    if (!pd_iss_done) begin
-                        pd_s0_vld   <= 1'b1;
-                        pd_s0_lane  <= 6'd0;
-                        pd_s0_last  <= 1'b1;
-                        pd_s0_src   <= pool_acc;
-                        pd_iss_done <= 1'b1;
-                    end else begin
-                        pd_s0_vld <= 1'b0;
-                    end
-                    if (pd_s4_vld) begin
-                        pool_acc    <= pd_s4_res;
-                        pd_iss_done <= 1'b0;
-                        state       <= S_POOL_PPU;
-                    end
-                end
-            end
-
-            S_POOL_PPU: begin
-                // Feed pool_acc to PPU (CONV_REQ mode)
-                ppu_acc_in   <= pool_acc;
-                ppu_in_valid <= 1'b1;
-                state <= S_POOL_PPU_WAIT;
-            end
-
-            S_POOL_PPU_WAIT: begin
-                if (ppu_out_valid) begin
-                    // Compute writeback address
-                    begin : pool_wb_addr_calc
-                        reg [31:0] elem_off;
-                        reg [31:0] byte_off;
-                        elem_off = shared_ofm_base_w + {16'd0, pool_ch};
-                        byte_off = cfg_int16 ? (elem_off << 1) : elem_off;
-                        pool_wb_addr    <= out_base + byte_off[ACT_ADDR_W+1:2];
-                        pool_wb_bytesel <= byte_off[1:0];
-                    end
-                    pool_wb_byte <= ppu_out_data;
-                    pool_wb_phase <= 2'd0;
-                    state <= S_POOL_WB;
-                end
-            end
-
-            S_POOL_WB: begin
-                // Read-modify-write for the destination word (2-cycle RD_PIPE=1 latency).
-                act_rd_ofm <= 1'b1;
-                case (pool_wb_phase)
-                2'd0: begin
-                    act_rd_en   <= 1'b1;
-                    act_rd_addr <= pool_wb_addr;
-                    pool_wb_phase <= 2'd1;
-                end
-                2'd1: begin
-                    pool_wb_phase <= 2'd2;
-                end
-                2'd2: begin
-                    pool_wb_phase <= 2'd3;
-                end
-                2'd3: begin
-                    act_wr_en   <= 1'b1;
-                    act_wr_addr <= pool_wb_addr;
-                    act_wr_data <= wb_sc_merged_w;
-                    act_wr_mask <= 64'hF;
-                    state <= S_POOL_PIX_NEXT;
-                end
-                default: pool_wb_phase <= 2'd0;
-                endcase
-            end
-
-            S_POOL_PIX_NEXT: begin
-                // Advance output pixel, reset window for next pixel
-                pool_fh <= 0;
-                pool_fw <= 0;
-                pool_rd_phase <= 0;
-                if (pool_mode) begin
-                    pool_acc <= 0;
-                end else begin
-                    pool_acc <= $signed({1'b1, {(ACC_W-1){1'b0}}});
-                end
-                pool_count <= 0;
-
-                if (pool_ow + 1 >= out_tile_w) begin
-                    pool_ow          <= 0;
-                    pool_pix_abs_w_r <= pool_org_w_sw_r;
-                    pool_pix_rel_w_r <= 16'd0;
-                    if (pool_oh + 1 >= out_tile_h) begin
-                        state <= S_POOL_CH_NEXT;
-                    end else begin
-                        pool_oh       <= pool_oh + 1;
-                        pool_oh_abs_r <= pool_oh_abs_r + {8'd0, pool_sh};
-                        pool_oh_rel_r <= pool_oh_rel_r + {8'd0, pool_sh};
-                        state <= S_POOL_READ;
-                    end
-                end else begin
-                    pool_ow          <= pool_ow + 1;
-                    pool_pix_abs_w_r <= pool_pix_abs_w_r + {8'd0, pool_sw};
-                    pool_pix_rel_w_r <= pool_pix_rel_w_r + {8'd0, pool_sw};
-                    state <= S_POOL_READ;
-                end
-            end
-
-            S_POOL_CH_NEXT: begin
-                if (pool_ch + 1 >= cfg_out_c) begin
-                    state <= S_TILE_NEXT;
-                end else if (pool_stream && (pool_ch[COL_W-1:0] == {COL_W{1'b1}})) begin
-                    // Stream group boundary: request next act slice reload
-                    pool_ch <= pool_ch + 1;
-                    pool_grp_base <= pool_grp_base + ARRAY_SIZE;
-                    oc_group_done <= 1'b1;
-                    state <= S_WAIT_WGT_RELOAD;
-                end else begin
-                    pool_ch <= pool_ch + 1;
-                    param_word_idx <= 0;
-                    param_read_issued <= 1'b0;
-                    state <= S_POOL_CH_SETUP;
-                end
-            end
-
             // ══════════════════════════════════════════════════════════════
             // Eltwise Add Path (op_type=4)
             // Flow: SETUP → PARAM → [READ_A → READ_B → COMPUTE → PPU → PPU_WAIT → WB → NEXT]*
@@ -5937,7 +5504,6 @@ module npu_compute #(
                 concat_ch_cnt <= 0;
                 add_param_idx <= 0;
                 add_param_phase <= 0;
-                add_vec_active <= 1'b0;
                 add_vec_nch <= 7'd1;
                 add_pf_phase <= 3'd0;
                 add_pf_ready <= 1'b0;
@@ -5951,6 +5517,8 @@ module npu_compute #(
             end
 
             S_ADD_PARAM: begin : add_param_blk
+                reg [6:0]  vmax_p;
+                reg [31:0] bnd_p;
                 // Read 1 word (Concat), 2 words (Add), or 4 words (Mul) from Param SRAM
                 if (add_param_phase == 0) begin
                     param_rd_en   <= 1'b1;
@@ -5961,6 +5529,9 @@ module npu_compute #(
                     add_param_phase <= 2;
                 end else begin
                     // Capture
+                    vmax_p = cfg_int16 ? 7'd32 : 7'd64;
+                    bnd_p  = (cfg_tile_h == 17'd0 && !single_tile_active)
+                           ? add_total_elems : add_ept_w;
                     if (add_param_idx == 2'd0) begin
                         if (is_mul) begin
                             mul_zp_a    <= $signed(param_rd_data[15:0]);
@@ -5978,15 +5549,11 @@ module npu_compute #(
                                 add_rd_phase <= 0;
                                 add_pf_phase <= 3'd0;
                                 add_pf_ready <= 1'b0;
-                                if (concat_vec_ok && add_total_elems != 32'd0) begin
-                                    add_vec_active <= 1'b1;
-                                    add_vec_nch    <= (cfg_in_c > (cfg_int16 ? 16'd32 : 16'd64))
-                                                    ? (cfg_int16 ? 7'd32 : 7'd64) : cfg_in_c[6:0];
-                                    state <= S_ADD_VEC_READ_A;
+                                if (add_total_elems == 32'd0) begin
+                                    state <= S_DONE;
                                 end else begin
-                                    add_vec_active <= 1'b0;
-                                    add_vec_nch    <= 7'd1;
-                                    state <= S_ADD_READ_A;
+                                    add_vec_nch <= (cfg_in_c > {9'd0, vmax_p}) ? vmax_p : cfg_in_c[6:0];
+                                    state       <= S_ADD_VEC_READ_A;
                                 end
                             end else begin
                                 add_param_idx <= 2'd1;
@@ -6016,25 +5583,14 @@ module npu_compute #(
                         add_rd_phase <= 0;
                         add_pf_phase <= 3'd0;
                         add_pf_ready <= 1'b0;
-                        if (ch_vec_ok && add_total_elems != 32'd0) begin
-                            add_vec_active <= 1'b1;
-                            add_vec_nch    <= (cfg_in_c > (cfg_int16 ? 16'd32 : 16'd64))
-                                            ? (cfg_int16 ? 7'd32 : 7'd64) : cfg_in_c[6:0];
-                            state <= S_ADD_VEC_READ_A;
-                        end else if (!ch_step_mode
-                            && ((cfg_tile_h == 17'd0 && !single_tile_active
-                                 && add_total_elems
-                                    >= (cfg_int16 ? 32'd32 : 32'd64))
-                                || ((cfg_tile_h != 17'd0 || single_tile_active)
-                                    && add_ept_w
-                                       >= (cfg_int16 ? 32'd32 : 32'd64)))) begin
-                            add_vec_active <= 1'b1;
-                            add_vec_nch    <= cfg_int16 ? 7'd32 : 7'd64;
-                            state <= S_ADD_VEC_READ_A;
+                        if (bnd_p == 32'd0) begin
+                            state <= S_DONE;
+                        end else if (ch_step_mode) begin
+                            add_vec_nch <= (cfg_in_c > {9'd0, vmax_p}) ? vmax_p : cfg_in_c[6:0];
+                            state       <= S_ADD_VEC_READ_A;
                         end else begin
-                            add_vec_active <= 1'b0;
-                            add_vec_nch    <= 7'd1;
-                            state <= S_ADD_READ_A;
+                            add_vec_nch <= (bnd_p > {25'd0, vmax_p}) ? vmax_p : bnd_p[6:0];
+                            state       <= S_ADD_VEC_READ_A;
                         end
                     end
                 end
@@ -6098,16 +5654,11 @@ module npu_compute #(
                 end
             end
 
-            S_ADD_VEC_READ_B: begin
-                // Kept for FSM completeness; S_ADD_VEC_READ_A pipelines both reads directly.
-                state <= S_ADD_VEC_COMPUTE;
-            end
-
             S_ADD_VEC_COMPUTE: begin : add_vec_compute_blk
                 integer l;
-                reg [31:0]             ept_c, nx_el_c, nx_tl_c, nx_boff_c, nx_bcast_c, bnd_c, cur_c;
-                reg [15:0]             nx_ch_pf;
-                reg [6:0]              vmax_c;
+                reg [31:0]             ept_c, nx_el_c, nx_tl_c, nx_boff_c, nx_bcast_c, bnd_c, cur_c, rem_el_c;
+                reg [15:0]             nx_ch_pf, rem_ch_pf;
+                reg [6:0]              vmax_c, nch_pf_c;
                 reg                    has_nx_c;
                 // Stage 0: latch DSP operands for vec_ppu_sub into add_op_*_r.
                 // Eltwise Add holds 1 cycle between beats so sh_mul17_p0_r/p1_r stays
@@ -6144,15 +5695,21 @@ module npu_compute #(
                             ? add_total_elems : ept_c;
                     cur_c   = ((cfg_tile_h == 17'd0 && !single_tile_active) || ept_c == 32'd0)
                             ? nx_el_c : nx_tl_c;
-                    has_nx_c = ch_step_mode ? (ch_vec_ok && (cur_c < bnd_c))
-                                            : ((cur_c + {25'd0, vmax_c}) <= bnd_c);
+                    has_nx_c = (cur_c < bnd_c);
                     nx_boff_c  = cfg_int16 ? (nx_tl_c << 1) : nx_tl_c;
                     nx_ch_pf   = (concat_ch_cnt + {9'd0, add_vec_nch} >= cfg_in_c)
                                ? 16'd0 : (concat_ch_cnt + {9'd0, add_vec_nch});
                     nx_bcast_c = cfg_int16 ? {15'd0, nx_ch_pf, 1'b0} : {16'd0, nx_ch_pf};
+                    rem_ch_pf  = cfg_in_c - nx_ch_pf;
+                    rem_el_c   = bnd_c - cur_c;
+                    nch_pf_c   = ch_step_mode
+                               ? ((rem_ch_pf > {9'd0, vmax_c}) ? vmax_c : rem_ch_pf[6:0])
+                               : ((rem_el_c  > {25'd0, vmax_c}) ? vmax_c : rem_el_c[6:0]);
                     av_pf_has_nx_r   <= has_nx_c;
                     av_pf_act_addr_r <= act_base + nx_boff_c[ACT_ADDR_W+1:2];
                     av_pf_wgt_addr_r <= wgt_base + nx_bcast_c[WGT_ADDR_W+1:2];
+                    add_pf_nch       <= nch_pf_c;
+                    av_pf_nb_m1_r    <= av_beats_m1(nch_pf_c);
                 end
                 // Stage 1 -> Stage 2 -> Stage 3 control shift (av_ra34_r/av_rb34_r driven by g_add_shifter)
                 if (av_s2_vld && !av_s2_b_r && av_need_b_w) begin
@@ -6236,8 +5793,6 @@ module npu_compute #(
             S_ADD_VEC_WB: begin : add_vec_wb_blk
                 reg [31:0]  byte_off;
                 reg [7:0]   wb_nbytes;
-                reg [15:0]  nx_ch_wb, rem_ch_wb;
-                reg [6:0]   vmax_wb;
                 if (is_concat) begin
                     byte_off = concat_wb_boff_w;
                 end else begin
@@ -6257,17 +5812,15 @@ module npu_compute #(
                     add_pf_ready      <= 1'b0;
                     add_elem_cnt      <= add_elem_cnt + {25'd0, add_vec_nch};
                     add_tile_elem_cnt <= add_tile_elem_cnt + {25'd0, add_vec_nch};
+                    add_vec_nch       <= add_pf_nch;
+                    av_nbeats_m1_r    <= av_pf_nb_m1_r;
                     if (ch_step_mode) begin
-                        vmax_wb = cfg_int16 ? 7'd32 : 7'd64;
                         if (concat_nx_ch_r >= cfg_in_c) begin
                             concat_ch_cnt      <= 16'd0;
                             concat_pixel_cnt   <= concat_pixel_cnt + 16'd1;
                             concat_pix_off_acc <= concat_pix_off_acc + {16'd0, concat_total_c};
-                            add_vec_nch        <= (cfg_in_c > {9'd0, vmax_wb}) ? vmax_wb : cfg_in_c[6:0];
                         end else begin
-                            rem_ch_wb     = cfg_in_c - concat_nx_ch_r;
                             concat_ch_cnt <= concat_nx_ch_r;
-                            add_vec_nch   <= (rem_ch_wb > {9'd0, vmax_wb}) ? vmax_wb : rem_ch_wb[6:0];
                         end
                     end
                     vec_ppu_sub <= 3'd0;
@@ -6278,182 +5831,13 @@ module npu_compute #(
                 end
             end
 
-            S_ADD_READ_A: begin
-                // Read element from Branch A (act_base region, RD_PIPE=1)
-                if (add_rd_phase == 3'd0) begin
-                    begin : add_a_addr_calc
-                        reg [31:0] byte_off;
-                        byte_off = cfg_int16 ? (add_tile_elem_cnt << 1) : add_tile_elem_cnt;
-                        act_rd_en   <= 1'b1;
-                        act_rd_addr <= act_base + byte_off[ACT_ADDR_W+1:2];
-                        act_byte_sel <= byte_off[1:0];
-                    end
-                    add_rd_phase <= 3'd1;
-                end else if (add_rd_phase == 3'd1) begin
-                    add_rd_phase <= 3'd2;
-                end else if (add_rd_phase == 3'd2) begin
-                    add_rd_phase <= 3'd3;
-                end else begin
-                    // Extract element
-                    if (cfg_int16) begin
-                        case (act_byte_sel[1])
-                            1'b0: add_val_a <= $signed(act_rd_data[15:0]);
-                            1'b1: add_val_a <= $signed(act_rd_data[31:16]);
-                        endcase
-                    end else begin
-                        case (act_byte_sel)
-                            2'd0: add_val_a <= {{(ACC_W-8){act_rd_data[7]}},  act_rd_data[7:0]};
-                            2'd1: add_val_a <= {{(ACC_W-8){act_rd_data[15]}}, act_rd_data[15:8]};
-                            2'd2: add_val_a <= {{(ACC_W-8){act_rd_data[23]}}, act_rd_data[23:16]};
-                            2'd3: add_val_a <= {{(ACC_W-8){act_rd_data[31]}}, act_rd_data[31:24]};
-                        endcase
-                    end
-                    add_rd_phase <= 3'd0;
-                    state <= is_concat ? S_ADD_COMPUTE : S_ADD_READ_B;
-                end
-            end
-
-            S_ADD_READ_B: begin
-                // Read element from Branch B (out_base region, or WGT SRAM when mul_bcast_c)
-                if (add_rd_phase == 3'd0) begin
-                    begin : add_b_addr_calc
-                        reg [31:0] byte_off;
-                        if (is_mul_bcast) begin
-                            byte_off     = cfg_int16 ? {15'd0, concat_ch_cnt, 1'b0}
-                                                     : {16'd0, concat_ch_cnt};
-                            wgt_rd_en    <= 1'b1;
-                            wgt_rd_addr  <= wgt_base + byte_off[WGT_ADDR_W+1:2];
-                        end else begin
-                            byte_off     = cfg_int16 ? (add_tile_elem_cnt << 1) : add_tile_elem_cnt;
-                            act_rd_en    <= 1'b1;
-                            act_rd_addr  <= act_base + cfg_out_base + byte_off[ACT_ADDR_W+1:2];
-                        end
-                        act_byte_sel <= byte_off[1:0];
-                    end
-                    add_rd_phase <= 3'd1;
-                end else if (add_rd_phase == 3'd1) begin
-                    add_rd_phase <= 3'd2;
-                end else if (add_rd_phase == 3'd2) begin
-                    add_rd_phase <= 3'd3;
-                end else begin
-                    begin : add_b_ext_blk
-                        reg [31:0] b_word;
-                        b_word = is_mul_bcast ? wgt_rd_word_w : act_rd_data[31:0];
-                        if (cfg_int16) begin
-                            case (act_byte_sel[1])
-                                1'b0: add_val_b <= $signed(b_word[15:0]);
-                                1'b1: add_val_b <= $signed(b_word[31:16]);
-                            endcase
-                        end else begin
-                            case (act_byte_sel)
-                                2'd0: add_val_b <= {{(ACC_W-8){b_word[7]}},  b_word[7:0]};
-                                2'd1: add_val_b <= {{(ACC_W-8){b_word[15]}}, b_word[15:8]};
-                                2'd2: add_val_b <= {{(ACC_W-8){b_word[23]}}, b_word[23:16]};
-                                2'd3: add_val_b <= {{(ACC_W-8){b_word[31]}}, b_word[31:24]};
-                            endcase
-                        end
-                    end
-                    add_rd_phase <= 3'd0;
-                    state <= S_ADD_COMPUTE;
-                end
-            end
-
-            S_ADD_COMPUTE: begin
-                // Time-shared lane-0 rescale via g_add_shifter:
-                // phase 0: load DSP -> 1: wait DSP PREG -> 2: shift A (+clr B if Mul/Concat)
-                // -> 3: shift B (Add only) -> 4: sum -> ppu_acc_in.
-                if (add_cmp_phase == 3'd0) begin
-                    add_op_a_r[0] <= is_mul ? mul_sc_da17 : {add_val_a[15], add_val_a[15:0]};
-                    add_op_b_r[0] <= is_mul ? mul_sc_db17 : {2'b00, add_M_A};
-                    add_op_c_r[0] <= {add_val_b[15], add_val_b[15:0]};
-                    add_op_d_r[0] <= {2'b00, add_M_B};
-                    add_cmp_phase <= 3'd1;
-                end else if (add_cmp_phase == 3'd1) begin
-                    add_cmp_phase <= 3'd2;
-                end else if (add_cmp_phase == 3'd2) begin
-                    add_cmp_phase <= av_need_b_w ? 3'd3 : 3'd4;
-                end else if (add_cmp_phase == 3'd3) begin
-                    add_cmp_phase <= 3'd4;
-                end else begin : add_compute_s4
-                    reg signed [33:0] sum_ab34;
-                    sum_ab34      = av_ra34_r[0] + av_rb34_r[0];
-                    ppu_acc_in    <= {{(ACC_W-34){sum_ab34[33]}}, sum_ab34};
-                    add_cmp_phase <= 3'd0;
-                    state         <= S_ADD_PPU;
-                end
-            end
-
-            S_ADD_PPU: begin
-                ppu_in_valid <= 1'b1;
-                state <= S_ADD_PPU_WAIT;
-            end
-
-            S_ADD_PPU_WAIT: begin
-                if (ppu_out_valid) begin
-                    // Compute writeback address
-                    begin : add_wb_addr_calc
-                        reg [31:0] byte_off;
-                        if (is_concat) begin
-                            byte_off = concat_wb_boff_w;
-                        end else begin
-                            // Add/Mul: flat overwrite at output region (tile-local)
-                            byte_off = cfg_int16 ? (add_tile_elem_cnt << 1) : add_tile_elem_cnt;
-                        end
-                        // Concat and Mul-broadcast write to out_base;
-                        // dual-input Add/Mul write to OFM bank half (out_base - cfg_out_base)
-                        if (ch_step_mode)
-                            add_wb_addr    <= out_base + byte_off[ACT_ADDR_W+1:2];
-                        else
-                            add_wb_addr    <= (out_base - cfg_out_base) + byte_off[ACT_ADDR_W+1:2];
-                        add_wb_bytesel <= byte_off[1:0];
-                    end
-                    add_wb_byte <= ppu_out_data;
-                    add_wb_phase <= 2'd0;
-                    state <= S_ADD_WB;
-                end
-            end
-
-            S_ADD_WB: begin
-                // Read-modify-write (partial word lives in OFM, RD_PIPE=1)
-                act_rd_ofm <= 1'b1;
-                case (add_wb_phase)
-                2'd0: begin
-                    act_rd_en   <= 1'b1;
-                    act_rd_addr <= add_wb_addr;
-                    add_wb_phase <= 2'd1;
-                end
-                2'd1: begin
-                    add_wb_phase <= 2'd2;
-                end
-                2'd2: begin
-                    add_wb_phase <= 2'd3;
-                end
-                2'd3: begin
-                    act_wr_en   <= 1'b1;
-                    act_wr_addr <= add_wb_addr;
-                    act_wr_data <= wb_sc_merged_w;
-                    act_wr_mask <= 64'hF;
-                    `ifdef NPU_SIM_DEBUG
-                    if (tile_x == 0 && tile_y == 0 && add_tile_elem_cnt >= 384 && add_tile_elem_cnt <= 390)
-                        $display("[ADD_WB] t=%0t elem=%0d tile_elem=%0d wb_addr=%0d rd=0x%08x merged=0x%08x byte=0x%04x bytesel=%0d",
-                                 $time, add_elem_cnt, add_tile_elem_cnt, add_wb_addr,
-                                 act_rd_data, wb_sc_merged_w, add_wb_byte, add_wb_bytesel);
-                    `endif
-                    state <= S_ADD_NEXT;
-                end
-                default: add_wb_phase <= 2'd0;
-                endcase
-            end
-
             S_ADD_NEXT: begin : add_next_blk
-                reg [31:0] elems_per_tile;
-                reg [31:0] step;
+                reg [31:0] elems_per_tile, rem_el_n;
                 reg [15:0] nx_ch_n, rem_ch_n;
                 reg [6:0]  vmax_n;
                 act_wr_en <= 1'b0;  // Clear write enable
                 ppu_in_valid <= 1'b0;  // Clear PPU input valid
                 vmax_n = cfg_int16 ? 7'd32 : 7'd64;
-                step   = add_vec_active ? {25'd0, add_vec_nch} : 32'd1;
                 // Use padded tile size for SRAM layout (DMA skips padding via src_row_len)
                 // Concat iterates input elements (in_c per pixel), not out_c.
                 elems_per_tile = add_ept_w;
@@ -6475,25 +5859,16 @@ module npu_compute #(
                             end else begin
                                 concat_ch_cnt <= nx_ch_n;
                             end
+                            rem_ch_n    = cfg_in_c - nx_ch_n;
+                            add_vec_nch <= (rem_ch_n > {9'd0, vmax_n}) ? vmax_n : rem_ch_n[6:0];
+                        end else begin
+                            rem_el_n    = add_total_elems - add_nx_el_r;
+                            add_vec_nch <= (rem_el_n > {25'd0, vmax_n}) ? vmax_n : rem_el_n[6:0];
                         end
                         add_rd_phase <= 0;
                         add_pf_phase <= 3'd0;
                         add_pf_ready <= 1'b0;
-                        if (ch_vec_ok) begin
-                            rem_ch_n       = cfg_in_c - nx_ch_n;
-                            add_vec_active <= 1'b1;
-                            add_vec_nch    <= (rem_ch_n > {9'd0, vmax_n}) ? vmax_n : rem_ch_n[6:0];
-                            state          <= S_ADD_VEC_READ_A;
-                        end else if (!ch_step_mode
-                            && (add_nx_el_r + {25'd0, vmax_n} <= add_total_elems)) begin
-                            add_vec_active <= 1'b1;
-                            add_vec_nch    <= vmax_n;
-                            state          <= S_ADD_VEC_READ_A;
-                        end else begin
-                            add_vec_active <= 1'b0;
-                            add_vec_nch    <= 7'd1;
-                            state          <= S_ADD_READ_A;
-                        end
+                        state        <= S_ADD_VEC_READ_A;
                     end
                 end else if (add_nx_tl_r >= elems_per_tile) begin
                     // Current tile done — use tile-local counter for boundary check
@@ -6525,7 +5900,7 @@ module npu_compute #(
                         state <= S_TILE_WAIT_DB;
                     end
                 end else begin
-                    // Same tile, next element / chunk
+                    // Same tile, next chunk
                     add_elem_cnt      <= add_nx_el_r;
                     add_tile_elem_cnt <= add_nx_tl_r;
                     nx_ch_n           = concat_nx_ch_r;
@@ -6538,25 +5913,16 @@ module npu_compute #(
                         end else begin
                             concat_ch_cnt <= nx_ch_n;
                         end
+                        rem_ch_n    = cfg_in_c - nx_ch_n;
+                        add_vec_nch <= (rem_ch_n > {9'd0, vmax_n}) ? vmax_n : rem_ch_n[6:0];
+                    end else begin
+                        rem_el_n    = elems_per_tile - add_nx_tl_r;
+                        add_vec_nch <= (rem_el_n > {25'd0, vmax_n}) ? vmax_n : rem_el_n[6:0];
                     end
                     add_rd_phase <= 0;
                     add_pf_phase <= 3'd0;
                     add_pf_ready <= 1'b0;
-                    if (ch_vec_ok) begin
-                        rem_ch_n       = cfg_in_c - nx_ch_n;
-                        add_vec_active <= 1'b1;
-                        add_vec_nch    <= (rem_ch_n > {9'd0, vmax_n}) ? vmax_n : rem_ch_n[6:0];
-                        state          <= S_ADD_VEC_READ_A;
-                    end else if (!ch_step_mode
-                        && (add_nx_tl_r + {25'd0, vmax_n} <= elems_per_tile)) begin
-                        add_vec_active <= 1'b1;
-                        add_vec_nch    <= vmax_n;
-                        state          <= S_ADD_VEC_READ_A;
-                    end else begin
-                        add_vec_active <= 1'b0;
-                        add_vec_nch    <= 7'd1;
-                        state          <= S_ADD_READ_A;
-                    end
+                    state        <= S_ADD_VEC_READ_A;
                 end
             end
 
@@ -7188,9 +6554,8 @@ module npu_compute #(
             if (pv_q_push_w) begin
                 pv_q_oh[pv_q_wptr]  <= pv_snap_oh_w;
                 pv_q_ow[pv_q_wptr]  <= pv_snap_ow_w;
-                pv_q_bch[pv_q_wptr] <= ((cfg_int16 ? (pv_snap_mch_w << 1) : pv_snap_mch_w) >= 16'd64)
-                                     ? 7'd64
-                                     : (cfg_int16 ? {pv_snap_mch_w[5:0], 1'b0} : pv_snap_mch_w[6:0]);
+                pv_q_bch[pv_q_wptr] <= (pv_snap_bytes_w >= 9'd64)
+                                     ? 7'd64 : pv_snap_bytes_w[6:0];
                 pv_q_nb[pv_q_wptr]  <= pv_snap_nb_w;
                 pv_q_wptr           <= pv_q_wptr + 2'd1;
                 ppu_nlane           <= pv_snap_tot_w;
@@ -7231,7 +6596,7 @@ module npu_compute #(
                     act_wr_en   <= 1'b1;
                     act_wr_addr <= out_base + byte_off[ACT_ADDR_W+1:2];
                     act_wr_data <= obuf_merged_lo_w[31:0];
-                    if (pool_vec_multi && !q_bch[6])
+                    if (!q_bch[6])
                         act_wr_mask <= mask64_lt(q_bch);
                     else
                         act_wr_mask <= 64'hFFFF_FFFF_FFFF_FFFF;

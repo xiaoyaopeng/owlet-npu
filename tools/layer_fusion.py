@@ -976,28 +976,68 @@ def apply_untiled_sram_fusion(layers, profile: HWConfig = None,
                     return (cand_b, cand_wb)
         return None
 
-    chains = []
+    # Global optimal DP over all valid contiguous SRAM-resident chains [s..e]:
+    # maximizes total eliminated DDR traffic (2 * out_bytes per fused edge),
+    # breaking ties in favor of more fused edges. Avoids forward-greedy traps
+    # where locking a small early edge blocks a much larger downstream chain.
     n = len(layers)
-    i = 0
-    while i + 1 < n:
-        if not _pair_topo_ok(i):
-            i += 1
+    topo_ok = [_pair_topo_ok(k) for k in range(max(0, n - 1))]
+    edge_bytes = []
+    for k in range(n):
+        lyr = layers[k]
+        eb = 2 if int(_lf_get(lyr, 'data_type', 0)) else 1
+        edge_bytes.append(
+            int(_lf_get(lyr, 'out_h')) * int(_lf_get(lyr, 'out_w'))
+            * int(_lf_get(lyr, 'out_c')) * eb
+        )
+
+    # Enumerate every feasible chain [s..e] (monotonic: stop extending e once infeasible)
+    valid_by_end = [[] for _ in range(n)]
+    for s in range(n - 1):
+        if not topo_ok[s]:
             continue
-        chain_split = _pick_chain_split(i, i + 1)
-        if chain_split is None:
-            i += 1
-            continue
-        end = i + 1
-        while end + 1 < n and _pair_topo_ok(end):
-            nxt_split = _pick_chain_split(i, end + 1)
-            if nxt_split is None:
+        gain = 0
+        for e in range(s + 1, n):
+            if not topo_ok[e - 1]:
                 break
-            chain_split = nxt_split
-            end += 1
-        chain_b, chain_wb = chain_split
-        for k in range(i, end + 1):
+            split = _pick_chain_split(s, e)
+            if split is None:
+                break
+            gain += 2 * edge_bytes[e - 1]
+            valid_by_end[e].append((s, split, gain))
+
+    # dp[i] = (max_ddr_bytes_saved, max_fused_edges) for layers[0:i]
+    dp = [(0, 0)] * (n + 1)
+    choice = [None] * (n + 1)  # None = leave layer i-1 unfused, else (s, split)
+    for i in range(1, n + 1):
+        best = dp[i - 1]
+        best_c = None
+        e = i - 1
+        for s, split, gain in valid_by_end[e]:
+            cand = (dp[s][0] + gain, dp[s][1] + (e - s))
+            if cand > best:
+                best = cand
+                best_c = (s, split)
+        dp[i] = best
+        choice[i] = best_c
+
+    selected = []
+    idx = n
+    while idx > 0:
+        c = choice[idx]
+        if c is None:
+            idx -= 1
+        else:
+            s, split = c
+            selected.append((s, idx - 1, split))
+            idx = s
+    selected.reverse()
+
+    chains = []
+    for s, end, (chain_b, chain_wb) in selected:
+        for k in range(s, end + 1):
             sched = int(_lf_get(layers[k], 'sched_ctrl', 0)) & ~(_FUSE_START | _FUSE_MID | _FUSE_END)
-            if k == i:
+            if k == s:
                 sched |= _FUSE_START
             elif k == end:
                 sched |= _FUSE_END
@@ -1006,8 +1046,7 @@ def apply_untiled_sram_fusion(layers, profile: HWConfig = None,
             _lf_set(layers[k], 'sched_ctrl', sched)
             _lf_set_ifm_banks(layers[k], chain_b)
             _lf_set_wgt_banks(layers[k], chain_wb)
-        chains.append(tuple(range(i, end + 1)))
-        i = end + 1
+        chains.append(tuple(range(s, end + 1)))
 
     return chains
 

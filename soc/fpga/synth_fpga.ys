@@ -28,6 +28,7 @@ read_verilog -sv -DSYNTHESIS -DTARGET_FPGA_XILINX -I../../rtl/include \
     ../../rtl/src/npu_wb_to_axi4.v \
     ../../rtl/src/npu_ctrl.v \
     ../../rtl/src/npu_param_cache.v \
+    ../../rtl/src/npu_vec_alu.v \
     ../../rtl/src/npu_compute.v \
     ../../rtl/src/npu_top.v
 

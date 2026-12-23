@@ -13,6 +13,7 @@
 | [mac_array_and_datapath.md](mac_array_and_datapath.md) | 64-lane K-major 行引擎、192 个独立 1D LUTRAM 分库（`wrow/abuf/avec`）、64-lane DW 滑窗复用与激活喂入数据通路 |
 | [interface-spec.md](interface-spec.md) | 离线 `NPU1` 模型二进制与层描述符权威定义（V1.4） |
 | [npu-register-spec.md](npu-register-spec.md) | 完整 CSR 寄存器手册（`0x000-0x4AF`）、`CMDQ` 与 Super-Block 寄存器、性能直方图与编程示例（V1.4） |
+| [hardware_contract.md](hardware_contract.md) | 软硬件契约与最大支持尺寸规格：H/W/C/K/Tile 上限、CSR 位宽掩码、S1/S2/S4 对齐契约与片上 SRAM 容量限制 |
 | [QUICK_START.md](QUICK_START.md) | 端到端快速上手指南：一键 `examples/` Demo、ONNX PTQ、CSIM、RTL cocotb、SoC Verilator + Visual Profiler 与 FPGA 综合 |
 
 ## 核心硬件指标
