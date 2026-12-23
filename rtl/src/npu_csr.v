@@ -557,11 +557,15 @@ module npu_csr #(
     // Pre-decode elastic SRAM pool partition split in parallel with r_eff_desc
     // registration. In super-block mode, slot 0's dma_ctrl shadow provides
     // immediate bank counts on cycle 0 of START.
-    localparam CSR_ACT_BANK_DEPTH = (((IFM_DEPTH_P % 4096) == 0)
-                                  && ((OFM_DEPTH_P % 4096) == 0)
-                                  && ((WGT_DEPTH_P % 4096) == 0))
-                                  ? 4096
-                                  : ((IFM_DEPTH_P < OFM_DEPTH_P) ? IFM_DEPTH_P : OFM_DEPTH_P);
+    localparam CSR_ACT_BANK_DEPTH = (((IFM_DEPTH_P % `POOL_BANK_DEPTH) == 0)
+                                  && ((OFM_DEPTH_P % `POOL_BANK_DEPTH) == 0)
+                                  && ((WGT_DEPTH_P % `POOL_BANK_DEPTH) == 0))
+                                  ? `POOL_BANK_DEPTH
+                                  : ((((IFM_DEPTH_P % 4096) == 0)
+                                   && ((OFM_DEPTH_P % 4096) == 0)
+                                   && ((WGT_DEPTH_P % 4096) == 0))
+                                   ? 4096
+                                   : ((IFM_DEPTH_P < OFM_DEPTH_P) ? IFM_DEPTH_P : OFM_DEPTH_P));
     localparam CSR_NUM_POOL_BANKS = (IFM_DEPTH_P + OFM_DEPTH_P + WGT_DEPTH_P) / CSR_ACT_BANK_DEPTH;
     localparam CSR_DEF_P0_BANKS   = IFM_DEPTH_P / CSR_ACT_BANK_DEPTH;
     localparam CSR_DEF_WGT_BANKS  = WGT_DEPTH_P / CSR_ACT_BANK_DEPTH;

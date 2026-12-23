@@ -216,14 +216,20 @@ static void npu_ctrl_start(void) {
 #ifndef NPU_WGT_KB_OVERRIDE
 #define NPU_WGT_KB_OVERRIDE 0
 #endif
+#ifndef NPU_POOL_BANK_KB_OVERRIDE
+#define NPU_POOL_BANK_KB_OVERRIDE 0
+#endif
 #define HW_CFG_ARRAY_SIZE(v) ((v) & 0xFFu)
 #define HW_CFG_SPAD_KB(v)    (((v) >> 16) & 0xFFu)
 #define HW_CFG_DMA_WIDTH(v)  (32u << (((v) >> 27) & 0x3u))
 #define HW_CFG_DMA_AXI4(v)   (((v) >> 29) & 0x1u)
 #define NPU_SPAD_KB_DEFAULT  172u
 #define NPU_IFM_KB           32u
-#define NPU_OFM_KB           48u
-#define NPU_WGT_KB           80u
+#define NPU_OFM_KB           64u
+#define NPU_WGT_KB           64u
+#define NPU_POOL_BANK_KB     32u
+#define NPU_POOL_BANK_WORDS  ((NPU_POOL_BANK_KB_OVERRIDE ? (uint32_t)NPU_POOL_BANK_KB_OVERRIDE : (uint32_t)NPU_POOL_BANK_KB) * 256u)
+#define NPU_POOL_BANK_BYTES  (NPU_POOL_BANK_WORDS * 4u)
 
 static uint32_t g_spad_kb;
 static uint32_t g_act_words;
@@ -368,20 +374,21 @@ static uint32_t layer_out_words(const uint32_t *e) {
     return e[17] / 4u;
 }
 
-/* 10 x 16KB unified pool. e[21][11:8] is Partition 0 (IFM) banks and
- * e[21][15:12] is Partition 2 (WGT) banks. 0 keeps the probed default.
- * Partition 1 (OFM) owns whatever activation banks remain. */
+/* 5 x 32KB unified pool (parameterized via NPU_POOL_BANK_WORDS).
+ * e[21][11:8] is Partition 0 (IFM) banks and e[21][15:12] is Partition 2 (WGT)
+ * banks. 0 keeps the probed default. Partition 1 (OFM) owns the remainder. */
 static void layer_pool_words(const uint32_t *e, uint32_t *p0, uint32_t *p1) {
     uint32_t tot = g_act_words + g_ofm_words + g_wgt_words;
+    uint32_t bw = NPU_POOL_BANK_WORDS;
     uint32_t n, def_w, def_i, wb, b, eff_wb, act_avail, def_i_clip, eff_ib;
-    if (g_wgt_words == 0u || (tot % 4096u) != 0u || tot < 3u * 4096u) {
+    if (g_wgt_words == 0u || (tot % bw) != 0u || tot < 3u * bw) {
         *p0 = g_act_words;
         *p1 = g_ofm_words;
         return;
     }
-    n = tot / 4096u;
-    def_w = g_wgt_words / 4096u;
-    def_i = g_act_words / 4096u;
+    n = tot / bw;
+    def_w = g_wgt_words / bw;
+    def_i = g_act_words / bw;
     wb = (e[21] >> 12) & 0xFu;
     b = (e[21] >> 8) & 0xFu;
     eff_wb = (wb >= 1u && wb + 2u <= n) ? wb : def_w;
@@ -395,8 +402,8 @@ static void layer_pool_words(const uint32_t *e, uint32_t *p0, uint32_t *p1) {
     if (def_i_clip == 0u)
         def_i_clip = 1u;
     eff_ib = (b >= 1u && b < act_avail) ? b : def_i_clip;
-    *p0 = eff_ib * 4096u;
-    *p1 = (act_avail - eff_ib) * 4096u;
+    *p0 = eff_ib * bw;
+    *p1 = (act_avail - eff_ib) * bw;
 }
 
 static uint32_t layer_p0_words(const uint32_t *e) {
@@ -1430,9 +1437,10 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
     kh_eff = (kh - 1u) * dh + 1u;
 
     {
-        uint32_t n_banks = tot_bytes / 16384u;
-        uint32_t def_w = (g_wgt_words * 4u) / 16384u;
-        uint32_t def_i = (g_act_words * 4u) / 16384u;
+        uint32_t bb = NPU_POOL_BANK_BYTES;
+        uint32_t n_banks = tot_bytes / bb;
+        uint32_t def_w = (g_wgt_words * 4u) / bb;
+        uint32_t def_i = (g_act_words * 4u) / bb;
         uint32_t wb = (e[21] >> 12) & 0xFu;
         uint32_t eff_wb = (g_wgt_words != 0u && wb >= 1u && wb + 2u <= n_banks)
                         ? wb : def_w;
@@ -1443,10 +1451,10 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
         for (uint32_t pass = 0u; pass < act_avail; pass++) {
             uint32_t b = (pass == 0u) ? def_b : pass;
             uint32_t code = (b == def_b) ? 0u : b;
-            uint32_t ib = (act_avail >= 2u && (tot_bytes % 16384u) == 0u)
-                        ? (b * 16384u) : (g_act_words * 4u);
-            uint32_t ob = (act_avail >= 2u && (tot_bytes % 16384u) == 0u)
-                        ? ((act_avail - b) * 16384u) : (g_ofm_words * 4u);
+            uint32_t ib = (act_avail >= 2u && (tot_bytes % bb) == 0u)
+                        ? (b * bb) : (g_act_words * 4u);
+            uint32_t ob = (act_avail >= 2u && (tot_bytes % bb) == 0u)
+                        ? ((act_avail - b) * bb) : (g_ofm_words * 4u);
             uint32_t sh_cand = 0u;
             if (b == 0u || b >= act_avail)
                 continue;

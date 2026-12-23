@@ -244,7 +244,7 @@ def parse_npu1_binary(path: str) -> List[LayerDesc]:
         raw_57 = b[57]
         has_lut = bool(raw_57 & 0x1)
         wgt_code = (raw_57 >> 1) & 0x7
-        wgt_banks = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 6, 6: 7, 7: 8}[wgt_code]
+        wgt_banks = wgt_code
         ifm_banks = (raw_57 >> 4) & 0xF
         has_add = bool(b[58])
         residual_src = struct.unpack_from("<b", b, 59)[0]
@@ -1112,8 +1112,11 @@ def print_report(
     print(f"  OPEN-NPU NSIGHT-STYLE PROFILER  |  Model: {model_label}  |  Mode: {mode_str}")
     print("=" * 94)
     is_unified = bool(getattr(hw, "elastic_wgt_pool", False) and getattr(hw, "elastic_act_pool", False))
+    pool_g = getattr(hw, "pool_bank_size", 32768)
+    pool_tot = hw.act_bank_size + hw.ofm_bank_size + hw.weight_buf_size
+    pool_n = pool_tot // pool_g if pool_g > 0 else 5
     sram_hdr = (
-        f"{hw.spad_total_kb} KB SRAM ({(hw.act_bank_size + hw.ofm_bank_size + hw.weight_buf_size) // 1024} KB Unified 10x{getattr(hw, 'pool_bank_size', 16384) // 1024}K IFM/OFM/WGT Pool + {hw.param_sram_size // 1024}K PRM)"
+        f"{hw.spad_total_kb} KB SRAM ({pool_tot // 1024} KB Unified {pool_n}x{pool_g // 1024}K IFM/OFM/WGT Pool + {hw.param_sram_size // 1024}K PRM)"
         if is_unified
         else f"{hw.spad_total_kb} KB 4-Bank SRAM (IFM {hw.act_bank_size // 1024}K / OFM {hw.ofm_bank_size // 1024}K / WGT {hw.weight_buf_size // 1024}K / PRM {hw.param_sram_size // 1024}K)"
     )
@@ -1178,7 +1181,7 @@ def print_report(
 
     # ── Section 3: Unified Elastic Pool + PRM SRAM ("Cache") & Traffic Audit ──
     pool_total_b = hw.act_bank_size + hw.ofm_bank_size + hw.weight_buf_size
-    bank_g_kb = getattr(hw, "pool_bank_size", 16384) // 1024
+    bank_g_kb = getattr(hw, "pool_bank_size", 32768) // 1024
     pool_tag = (
         f"{pool_total_b // (bank_g_kb * 1024)}x{bank_g_kb}KB UNIFIED POOL + PRM"
         if is_unified
@@ -1400,10 +1403,13 @@ def render_png_dashboard(
     drw.rectangle([24, 20, 34, 132], fill=NV_GREEN)
     mode_tag = "RTL/SoC Hardware PMU + Roofline" if has_hw else "Offline Analytical + Roofline"
     drw.text((52, 34), f"OPEN-NPU NSIGHT PROFILER  —  {model_label}", font=fnt["h1"], fill=TXT)
+    pool_g = getattr(hw, "pool_bank_size", 32768)
+    pool_tot = hw.act_bank_size + hw.ofm_bank_size + hw.weight_buf_size
+    pool_n = pool_tot // pool_g if pool_g > 0 else 5
     sram_sub = (
-        f"160KB Unified 10x16K Pool + {hw.param_sram_size // 1024}KB PRM"
+        f"{pool_tot // 1024}KB Unified {pool_n}x{pool_g // 1024}K Pool + {hw.param_sram_size // 1024}KB PRM"
         if (getattr(hw, "elastic_wgt_pool", False) and getattr(hw, "elastic_act_pool", False))
-        else ("80KB Elastic IFM/OFM + 80/12 KB" if getattr(hw, "elastic_act_pool", False) else "32/48/80/12 KB")
+        else ("96KB Elastic IFM/OFM + 64/12 KB" if getattr(hw, "elastic_act_pool", False) else "32/64/64/12 KB")
     )
     drw.text(
         (52, 76),
@@ -1606,12 +1612,12 @@ def render_png_dashboard(
 
     # ── Panel 3: On-Chip Elastic Activation Pool + WGT/PRM SRAM & Traffic Waterfall ──
     p3 = (24, 610, 1088, 1030)
-    card(*p3, "3. ON-CHIP SRAM (160KB UNIFIED 10x16K IFM/OFM/WGT POOL + PRM) & DDR TRAFFIC")
+    card(*p3, f"3. ON-CHIP SRAM ({pool_tot // 1024}KB UNIFIED {pool_n}x{pool_g // 1024}K IFM/OFM/WGT POOL + PRM) & DDR TRAFFIC")
     sy = p3[1] + 62
     banks = [
-        ("IFM Part (16-128K)", hw.act_bank_size, lambda p: p.ifm_used_bytes, lambda p: p.ifm_occ_pct, CYAN),
-        ("OFM Part (16-128K)", hw.ofm_bank_size, lambda p: p.ofm_used_bytes, lambda p: p.ofm_occ_pct, NV_GREEN),
-        ("WGT Part (16-128K)", hw.weight_buf_size, lambda p: p.wgt_used_bytes, lambda p: p.wgt_occ_pct, AMBER),
+        ("IFM Part (32-96K)", hw.act_bank_size, lambda p: p.ifm_used_bytes, lambda p: p.ifm_occ_pct, CYAN),
+        ("OFM Part (32-96K)", hw.ofm_bank_size, lambda p: p.ofm_used_bytes, lambda p: p.ofm_occ_pct, NV_GREEN),
+        ("WGT Part (32-96K)", hw.weight_buf_size, lambda p: p.wgt_used_bytes, lambda p: p.wgt_occ_pct, AMBER),
         ("PRM Bank (12 KB)", hw.param_sram_size, lambda p: p.prm_used_bytes, lambda p: p.prm_occ_pct, VIOLET),
     ]
     for bname, _bcap, ufn, ofn, bcol in banks:
@@ -1855,7 +1861,7 @@ def render_html_dashboard(
   #tip {{ position:fixed; display:none; background:#1f2937; border:1px solid #76b900; padding:8px 10px; border-radius:6px; font-size:12px; pointer-events:none; z-index:99; }}
 </style></head><body>
 <h1>Open-NPU Nsight-Style Interactive Profiler — {_html.escape(model_label)}</h1>
-<div class="sub">HW: {hw.mac_lanes} Dense MACs | {hw.dw_parallel_ch} DW | {PPU_LANES} PPU | {hw.spad_total_kb} KB SRAM (160 KB Unified 10x16K IFM/OFM/WGT Pool + 12 KB PRM) | {hw.dma_bus_width}-bit {hw.dma_bus_proto.upper()} @ {freq_mhz:.0f} MHz | Mode: {'RTL HW PMU' if has_hw else 'Analytical Roofline'}</div>
+<div class="sub">HW: {hw.mac_lanes} Dense MACs | {hw.dw_parallel_ch} DW | {PPU_LANES} PPU | {hw.spad_total_kb} KB SRAM (160 KB Unified 5x32K IFM/OFM/WGT Pool + 12 KB PRM) | {hw.dma_bus_width}-bit {hw.dma_bus_proto.upper()} @ {freq_mhz:.0f} MHz | Mode: {'RTL HW PMU' if has_hw else 'Analytical Roofline'}</div>
 <div class="kpis">
   <div class="kpi"><div class="k">Active Cycles</div><div class="v">{total_cycles:,}</div></div>
   <div class="kpi"><div class="k">Latency / FPS</div><div class="v" style="color:#76b900">{lat_ms:.2f} ms ({1000.0 / max(1e-6, lat_ms):.1f} FPS)</div></div>

@@ -27,10 +27,11 @@ CH_ALIGN_4B    ?= 1
 DMA_ALIGN_16B  ?= 1
 
 # ─── 2. On-Chip Scratchpad Memory (KiB) ───
-# IFM + OFM + WGT share the 160 KiB unified 10x16 KiB elastic pool; PARAM is dedicated.
+# IFM + OFM + WGT share the 160 KiB unified 5x32 KiB elastic pool; PARAM is dedicated.
 IFM_KB         ?= 32
-OFM_KB         ?= 48
-WGT_KB         ?= 80
+OFM_KB         ?= 64
+WGT_KB         ?= 64
+POOL_BANK_KB   ?= 32
 PARAM_KB       ?= 12
 SPAD_KB        ?= 172
 

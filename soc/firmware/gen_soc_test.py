@@ -48,10 +48,11 @@ MAGIC = 0x4E505532  # "NPU2"
 LAYER_ENTRY_HDR_WORDS = 37
 LAYER_ENTRY_HDR_SIZE = LAYER_ENTRY_HDR_WORDS * 4  # 148 bytes
 
-# Default geometry is the 10 x 16KB unified pool: 32KB IFM + 48KB OFM + 80KB WGT.
+# Default geometry is the 5 x 32KB unified pool: 32KB IFM + 64KB OFM + 64KB WGT.
 IFM_KB = int(os.environ.get('NPU_IFM_KB', '32'))
-OFM_KB = int(os.environ.get('NPU_OFM_KB', '48'))
-WGT_KB = int(os.environ.get('NPU_WGT_KB', '80'))
+OFM_KB = int(os.environ.get('NPU_OFM_KB', '64'))
+WGT_KB = int(os.environ.get('NPU_WGT_KB', '64'))
+POOL_BANK_KB = int(os.environ.get('NPU_POOL_BANK_KB', '32'))
 PARAM_KB = int(os.environ.get('NPU_PARAM_KB', '12'))
 WGT_SRAM_BYTES = WGT_KB * 1024
 ROW_LANES = 64
@@ -105,6 +106,7 @@ def _profile():
             act_bank_size=IFM_KB * 1024,
             ofm_bank_size=OFM_KB * 1024,
             weight_buf_size=WGT_KB * 1024,
+            pool_bank_size=POOL_BANK_KB * 1024,
             param_sram_size=PARAM_KB * 1024,
             param_sram_max_ch=(PARAM_KB * 1024) // 16,
             ext_bw_bytes=max(4, bus_bits // 8),
@@ -892,6 +894,7 @@ def apply_general_fusions(meta, data, model_name):
         act_bank_size=IFM_KB * 1024,
         ofm_bank_size=OFM_KB * 1024,
         weight_buf_size=WGT_KB * 1024,
+        pool_bank_size=POOL_BANK_KB * 1024,
         param_sram_size=PARAM_KB * 1024,
         param_sram_max_ch=(PARAM_KB * 1024) // 16,
     )
@@ -1058,8 +1061,9 @@ def assign_elastic_wgt_banks(meta):
                 in_th = (th - 1) * m['stride_h'] + (kh - 1) * dh + 1
                 in_tw = (tw - 1) * m['stride_w'] + (kw - 1) * dw + 1
                 need_in = max(m.get('tile_in_size', 0), ((in_th * in_tw * ic * es + 3) // 4) * 4)
-                eff_oc = oc if (fits or not (m.get('store_mode', 0) & 2)) else min(oc, grp)
-                need_out = ((th * tw * eff_oc * es + 3) // 4) * 4
+                # Hardware E5 guard (npu_ctrl.v) always validates full tile_out_size
+                # (all out_c channels) against the active OFM partition capacity.
+                need_out = ((th * tw * oc * es + 3) // 4) * 4
                 for ib_code, ib, ob in _act_pool_splits(wb):
                     if need_in <= ib and need_out <= ob:
                         picked_ib = ib_code

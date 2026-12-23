@@ -473,7 +473,7 @@ def print_tiling_summary(layers_info, label=""):
 
 
 if __name__ == '__main__':
-    print("=== Tiling Calculator: Unified 10x16KB Pool (INT8) ===\n")
+    print("=== Tiling Calculator: Unified 5x32KB Pool (INT8) ===\n")
 
     test_layers = [
         {'op_type': 'conv', 'in_h': 224, 'in_w': 224, 'in_c': 3,

@@ -7,7 +7,7 @@
 | 模块 | 文件 | 职责 |
 |---|---|---|
 | 顶层与双通道 DMA 互联 | `rtl/src/npu_top.v` | 例化 `npu_cmdq`、4-Outstanding 读写双通道 DMA、`npu_act_pool` 与 `PARAM SRAM`，管理双缓冲与跨层 bank 互换 |
-| 统一三分区弹性池 | `rtl/src/npu_act_pool.v` | `10 x 16 KiB` 物理 `npu_sram_wide` 统一池，运行时按层动态划分 `IFM / OFM / WGT` 三区并支持跨 Bank 512-bit 单周期拼接 |
+| 统一三分区弹性池 | `rtl/src/npu_act_pool.v` | `5 x 32 KiB` 物理 `npu_sram_wide` 统一池，A 口只写 + `bank[4]` 纯 1W1R SDP，运行时按层动态划分 `IFM / OFM / WGT` 三区并支持跨 Bank 512-bit 单周期拼接 |
 | 计算微定序器与行引擎 | `rtl/src/npu_compute.v` | 激活 gather、`192` 个独立 1D 单写口分库缓冲、64-lane MAC 行、DW 折叠复用与 3x3 列滑窗缓存、Deconv / Pool / Add / Mul / Resize / Concat |
 | 后处理单元组 | `rtl/src/npu_ppu_bank.v` + `npu_ppu.v` | 16 条并行 4 级后处理流水线（`PPU_LANES = 16`），4 拍即可排空 64 路影子累加结果 |
 | 16-Subbank 双端口 SRAM | `rtl/src/npu_sram_wide.v` / `npu_sram.v` | `SYNTHESIS` 下自动拆分为 16 个标准双端口 32-bit 物理 subbank 宏，Port A `32/64/128-bit` DMA 读写，Port B 512-bit 计算读写 |
@@ -27,7 +27,7 @@
           │ Port A (32/64/128-bit)
           ▼
     ┌────────────────────────────────────────┬──────────┐
-    │   npu_act_pool (10 x 16 KiB = 160 KiB) │ PRM SRAM │
+    │   npu_act_pool (5 x 32 KiB = 160 KiB) │ PRM SRAM │
     │   动态三分区 IFM / OFM / WGT (默认32/48/80) │  12 KiB  │
     └────┬────────────┬────────────┬─────────┴────┬─────┘
          │ Port B     │ Port B     │ Port B       │ Port B
@@ -70,10 +70,10 @@
 
 | 逻辑区 / 模块 | 物理实现 | 默认容量（可调范围） | A 口（DMA） | B 口（Compute） |
 |---|---|---|---|---|
-| `IFM`（`npu_act_pool` 分区 0） | `10 x 16 KiB` 弹性池前半段 | `32 KiB`（`16..128 KiB`） | `32/64/128-bit` 写 | 512-bit 读（每拍 64 字节） |
-| `OFM`（`npu_act_pool` 分区 1） | `10 x 16 KiB` 弹性池中段 | `48 KiB`（`16..128 KiB`） | `32/64/128-bit` 读 | 512-bit 读 + 64-byte 掩码写 |
-| `WGT`（`npu_act_pool` 分区 2） | `10 x 16 KiB` 弹性池后段 | `80 KiB`（`16..128 KiB`） | `32/64/128-bit` 写 | 512-bit 读（每拍 64 INT8 / 32 INT16） |
-| `PARAM`（`u_sram_param`） | 独立 `npu_sram`（`3,072 x 32b`） | `12 KiB` | `32/64/128-bit` 写 | 512-bit 读（支持 ping/pong 与 `>768ch` 半区预取） |
+| `IFM`（`npu_act_pool` 分区 0） | `5 x 32 KiB` 弹性池前半段 | `32 KiB`（`32..96 KiB`） | `32/64/128-bit` 写 | 512-bit 读（每拍 64 字节） |
+| `OFM`（`npu_act_pool` 分区 1） | `5 x 32 KiB` 弹性池中段 | `64 KiB`（`32..96 KiB`） | 无（DMA Store 走 B 口 512-bit 读） | 512-bit 读 + 64-byte 掩码写 |
+| `WGT`（`npu_act_pool` 分区 2） | `5 x 32 KiB` 弹性池后段（`bank[4]` 纯 1W1R SDP） | `64 KiB`（`32..96 KiB`） | `32/64/128-bit` 写 | 512-bit 读（每拍 64 INT8 / 32 INT16） |
+| `PARAM`（`u_sram_param`） | 独立 `npu_sram`（`3,072 x 32b` 纯 1W1R SDP） | `12 KiB` | `32/64/128-bit` 写 | 512-bit 读（支持 ping/pong 与 `>768ch` 半区预取） |
 
 - **16-Subbank 物理宏可综合结构**：`npu_sram_wide.v` 与 `npu_sram.v` 在 `-DSYNTHESIS` 下不再使用混合位宽单数组，而是自动展平为 **16 个独立的标准双端口 32-bit 物理 subbank 宏**（每个 subbank 严格 1W/1R + 1R/1W，零多写口）。在 Xilinx 7-Series FPGA 综合下 100% 自动映射为硬核 `RAMB18E1 / RAMB36E1`，在 ASIC 流程下可直接替换为标准 Dual-Port SRAM Compiler 宏。
 - SRAM 为同步读（发出读地址后下一拍锁存输出，计算侧按标准两拍流水消费）。

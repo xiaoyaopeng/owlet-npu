@@ -194,6 +194,6 @@ npu_status_t st = npu_run_model(model_bin, ext_mem_base, io_buf_base);
 | 数据类型 / 累加器 | 有符号 INT8 / INT16，44-bit 有符号累加器 + INT64 逐通道偏置 |
 | 计算与后处理 | 64-lane K-major MAC Row + `racc_sh[0:63]` 影子累加器 + 16-lane 分时复用 PPU |
 | 自主执行引擎 | `npu_cmdq` 硬件命令队列（单次 `CMDQ_START` 零 CPU 整网自治执行） |
-| 片上 Scratchpad | `172 KiB`（`160 KiB` 统一 `10x16 KiB` 弹性共享池 + `12 KiB PARAM`，`SYNTHESIS` 下为 16-Subbank 标准双端口物理 SRAM） |
+| 片上 Scratchpad | `172 KiB`（`160 KiB` 统一 `5x32 KiB` 弹性共享池 + `12 KiB PARAM`，`SYNTHESIS` 下为 16-Subbank 标准物理 SRAM，A 口只写且 `bank[4]` 与 `PARAM` 为纯 1W1R SDP） |
 | 外部总线规格 | `32-bit` Wishbone-B4 CSR 从口 + 参数化 `32/64/128-bit` 4-Outstanding `Wishbone-B4` 或 `AXI4` 突发 DMA 主口 |
 | 全芯片综合规模 | Yosys 通用综合：`47,632` cells（`32b WB`）/ `48,945` cells（`128b AXI4`），`$mul = 124`，`$div = 0`，`$mod = 0`，`$dlatch = 0`；Xilinx 7-Series 实测见 `soc/fpga/README_zc706_bringup.md` |

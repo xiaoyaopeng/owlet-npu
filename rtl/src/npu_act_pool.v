@@ -1,8 +1,8 @@
 // Open-NPU RTL — Unified Elastic Multi-Bank IFM / OFM / Weight SRAM Pool
 // SPDX-License-Identifier: Apache-2.0
 //
-// Pools NUM_BANKS physical dual-port wide SRAM macros (default 10 x 16 KB =
-// 160 KB, BANK_DEPTH = 4096 32-bit words each) into three dynamically sized,
+// Pools NUM_BANKS physical dual-port wide SRAM macros (default 5 x 32 KB =
+// 160 KB, BANK_DEPTH = 8192 32-bit words each) into three dynamically sized,
 // strictly disjoint, contiguous logical partitions:
 //   - Partition 0 (p0, logical phys0): physical banks [0 .. p0_banks - 1]
 //   - Partition 1 (p1, logical phys1): physical banks [p0_banks .. p2_base - 1]
@@ -10,25 +10,22 @@
 //     where p2_base = NUM_BANKS - wgt_banks (p1_banks = p2_base - p0_banks).
 //
 // Per-layer software selects (p0_banks, wgt_banks) at zero stall cost:
-//   - Default (p0_banks=2, wgt_banks=5): 32 KB IFM + 48 KB OFM + 80 KB WGT,
-//     matching legacy fixed scratchpad capacities bit-for-bit.
-//   - Shallow activation-heavy layers shrink wgt_banks to 1..4 (16..64 KB),
-//     donating up to 64 KB extra SRAM to IFM/OFM (up to 144 KB total act).
-//   - Deep weight-heavy layers shrink activations to 1+1 (16+16 KB),
-//     expanding wgt_banks to 6..8 (96..128 KB) to eliminate OC/K reloads or
-//     unlock 2 x 64 KB ping-pong weight prefetch.
+//   - Default (p0_banks=1, wgt_banks=2): 32 KB IFM + 64 KB OFM + 64 KB WGT.
+//   - Shallow activation-heavy layers shrink wgt_banks to 1 (32 KB),
+//     donating 32 KB extra SRAM to IFM/OFM (up to 128 KB total act: 32:96, 64:64, 96:32).
+//   - Deep weight-heavy layers expand wgt_banks to 3 (96 KB) with 32+32 KB act.
 //
 // Cross-bank straddle handling:
 //   Port A (up to 4-word 128-bit DMA writes on p0/p1/p2) and Port B (16-word
 //   512-bit reads on p0/p1/p2 plus byte-masked wide writes on p0/p1) split
-//   accesses that straddle a 4096-word bank boundary across physical banks
+//   accesses that straddle a BANK_DEPTH-word bank boundary across physical banks
 //   k and k+1 within the same partition in a single clock cycle.
 
 `include "npu_defines.vh"
 
 module npu_act_pool #(
-    parameter BANK_DEPTH  = 4096,
-    parameter NUM_BANKS   = 10,
+    parameter BANK_DEPTH  = 8192,
+    parameter NUM_BANKS   = 5,
     parameter ADDR_W      = $clog2(NUM_BANKS * BANK_DEPTH),
     parameter BEAT_W      = `SRAM_B_WIDTH,
     parameter PORT_A_W    = 32,
@@ -658,7 +655,25 @@ module npu_act_pool #(
                     assign p2_sb_sel = (r_p2_b_straddle && (sb_r[3:0] < r_p2_b_meta))
                                      ? r_p2_b_phys_nxt : r_p2_b_phys;
                 end
-                if (NUM_BANKS == 10) begin : g_rd_8to1
+                if (NUM_BANKS == 5) begin : g_rd_3to1
+                    // Every partition owns >= 1 bank:
+                    //   p0 in [0..2], p1 in [1..3], p2 in [2..4] -> exact 3:1 muxes
+                    //   (1 LUT6 per bit on FPGA, single MUX3 on ASIC).
+                    wire [31:0] sb_b0 = bank_b_rdata[0][32*sb_r +: 32];
+                    wire [31:0] sb_b1 = bank_b_rdata[1][32*sb_r +: 32];
+                    wire [31:0] sb_b2 = bank_b_rdata[2][32*sb_r +: 32];
+                    wire [31:0] sb_b3 = bank_b_rdata[3][32*sb_r +: 32];
+                    wire [31:0] sb_b4 = bank_b_rdata[4][32*sb_r +: 32];
+                    assign p0_b_raw[32*sb_r +: 32] = (p0_sb_sel == 4'd0) ? sb_b0
+                                                   : (p0_sb_sel == 4'd1) ? sb_b1
+                                                   :                       sb_b2;
+                    assign p1_b_raw[32*sb_r +: 32] = (p1_sb_sel == 4'd1) ? sb_b1
+                                                   : (p1_sb_sel == 4'd2) ? sb_b2
+                                                   :                       sb_b3;
+                    assign p2_b_raw[32*sb_r +: 32] = (p2_sb_sel == 4'd2) ? sb_b2
+                                                   : (p2_sb_sel == 4'd3) ? sb_b3
+                                                   :                       sb_b4;
+                end else if (NUM_BANKS == 10) begin : g_rd_8to1
                     wire [31:0] p0_bk8 [0:7];
                     wire [31:0] p1_bk8 [0:7];
                     wire [31:0] p2_bk8 [0:7];

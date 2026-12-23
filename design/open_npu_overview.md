@@ -18,7 +18,7 @@ Owlet NPU 是一颗挂载在 RISC-V SoC 总线上的 **有符号 INT8 / INT16 �
 | 后处理单元 | **16-lane 分时复用 PPU**（`PPU_LANES = 16`，4 级流水 + `racc_sh[0:63]` 影子累加器后台排空）+ **16-lane 512-bit 宽向量 Add / Mul / Concat / Nearest-Resize** |
 | 硬件自治引擎 | **`npu_cmdq` 命令队列**：从主存突发预取差分 CSR 命令包，单次 `CMDQ_START` 驱动整网零 CPU 干预执行 |
 | 外部总线接口 | 32-bit Wishbone-B4 CSR 从口 + 编译期可选 **`32 / 64 / 128-bit` 4-Outstanding 解耦双通道 DMA 主口**（`Wishbone-B4` 或 `AXI4 INCR` 突发） |
-| 片上 Scratchpad | **172 KiB 16-Subbank 物理双端口架构**（`160 KiB` 统一 `10x16 KiB` `IFM/OFM/WGT` 弹性共享池，默认 `32:48:80 KiB`，`WGT` 动态 `16..128 KiB` + `12 KiB PARAM` 含 `>768ch` 参数半区双缓冲） |
+| 片上 Scratchpad | **172 KiB 16-Subbank 物理双端口架构**（`160 KiB` 统一 `5x32 KiB` `IFM/OFM/WGT` 弹性共享池，默认 `32:64:64 KiB`，`WGT` 动态 `32..96 KiB`，A 口只写 + 顶层 `bank[4]` 纯 1W1R SDP + `12 KiB PARAM` 纯 1W1R SDP 含 `>768ch` 参数半区双缓冲） |
 | 累加与偏置位宽 | 44-bit 有符号累加器 + 64-bit 有符号逐通道偏置 |
 | 数据类型 | 有符号 INT8、有符号 INT16（零点对称默认 `zp = 0`，同时支持非零 `in_zp / out_zp`） |
 | 模型描述符 | `NPU1` 离线格式（每层固定头 62 字节 + 逐通道 14 字节参数包） |
@@ -101,7 +101,7 @@ NPU 计算核 (rtl/src/npu_compute.v)
                                                │                           │
                          ┌─────────────────────┴───────────────────────────┤
                          ▼                                                 ▼
-           npu_act_pool (10 x 16 KiB = 160 KiB)                      PARAM SRAM
+           npu_act_pool (5 x 32 KiB = 160 KiB)                      PARAM SRAM
         动态三分区 IFM / OFM / WGT (默认 32:48:80 KiB)                (12 KiB)
                  512-bit 三口并行零冲突                                512-bit 读口
                          │                                                 │
@@ -210,7 +210,7 @@ DMA_BUS_WIDTH=128 soc/run_model_e2e.sh model_e_int8
 - `rtl/include/npu_defines.vh` — 通道宽度（`MAC_LANES=64`、`PPU_LANES=16`）、片上 SRAM 容量（`172 KB`）、外部 DMA 总线参数（`DMA_BUS_WIDTH=32/64/128`、`DMA_BUS_PROTO=0/1`）与寄存器基址
 - `rtl/src/npu_top.v` — 顶层互连、读写双通道 DMA、`npu_cmdq`、统一弹性池与可选 AXI4 桥
 - `rtl/src/npu_cmdq.v` — 硬件自治命令队列引擎（主存差分 CSR 预取与零 CPU 整网调度）
-- `rtl/src/npu_act_pool.v` — `10 x 16 KiB` 统一三分区弹性共享池（`IFM / OFM / WGT`）
+- `rtl/src/npu_act_pool.v` — `5 x 32 KiB` 统一三分区弹性共享池（`IFM / OFM / WGT`）
 - `rtl/src/npu_csr.v` — Wishbone CSR 寄存器堆、性能直方图、CMDQ 寄存器与 Super-Block 4 槽描述符窗
 - `rtl/src/npu_ctrl.v` — 层级 DMA / 计算主状态机、WGT/PARAM 乒乓预取、双缓冲与硬件合法性守卫
 - `rtl/src/npu_compute.v` — 64-lane Row 乘加、192 独立 1D 分库缓冲、DW 滑窗复用、影子累加器排空、Deconv / Pool / Add / Mul / Resize / Concat 微定序器

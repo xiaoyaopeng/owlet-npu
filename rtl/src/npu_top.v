@@ -96,12 +96,16 @@ module npu_top #(
     localparam DMA_WORDS = DMA_DATA_W / 32;
     localparam DMA_SEL_W = DMA_DATA_W / 8;
 
-    // Unified 3-partition elastic IFM / OFM / WGT SRAM pool (default: 10 x 16KB = 160KB)
-    localparam ACT_BANK_DEPTH    = (((IFM_DEPTH % 4096) == 0)
-                                 && ((OFM_DEPTH % 4096) == 0)
-                                 && ((WGT_DEPTH % 4096) == 0))
-                                 ? 4096
-                                 : ((IFM_DEPTH < OFM_DEPTH) ? IFM_DEPTH : OFM_DEPTH);
+    // Unified 3-partition elastic IFM / OFM / WGT SRAM pool (default: 5 x 32KB = 160KB)
+    localparam ACT_BANK_DEPTH    = (((IFM_DEPTH % `POOL_BANK_DEPTH) == 0)
+                                 && ((OFM_DEPTH % `POOL_BANK_DEPTH) == 0)
+                                 && ((WGT_DEPTH % `POOL_BANK_DEPTH) == 0))
+                                 ? `POOL_BANK_DEPTH
+                                 : ((((IFM_DEPTH % 4096) == 0)
+                                  && ((OFM_DEPTH % 4096) == 0)
+                                  && ((WGT_DEPTH % 4096) == 0))
+                                  ? 4096
+                                  : ((IFM_DEPTH < OFM_DEPTH) ? IFM_DEPTH : OFM_DEPTH));
     localparam TOTAL_POOL_DEPTH  = IFM_DEPTH + OFM_DEPTH + WGT_DEPTH;
     localparam NUM_POOL_BANKS    = TOTAL_POOL_DEPTH / ACT_BANK_DEPTH;
     localparam DEFAULT_P0_BANKS  = IFM_DEPTH / ACT_BANK_DEPTH;

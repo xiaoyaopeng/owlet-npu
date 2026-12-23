@@ -16,8 +16,8 @@ class HWConfig:
     """NPU hardware configuration (all dimensions freely configurable)."""
     mac_lanes: int = 64          # Dense row MACs issued per cycle
     act_bank_size: int = 32768   # IFM bytes (32KB). DB half is 16KB.
-    ofm_bank_size: int = 49152   # OFM bytes (48KB). DB half is 24KB.
-    weight_buf_size: int = 81920 # Weight SRAM bytes (80KB)
+    ofm_bank_size: int = 65536   # OFM bytes (64KB). DB half is 32KB.
+    weight_buf_size: int = 65536 # Weight SRAM bytes (64KB)
     param_sram_size: int = 12288 # Parameter SRAM bytes (12KB)
     param_sram_max_ch: int = 512 # Max output channels per param tile (= param_sram / 14)
     dw_parallel_ch: int = 8      # Depthwise channels processed in parallel
@@ -25,9 +25,9 @@ class HWConfig:
     has_lut: bool = True         # LUT activation support
     ext_bw_bytes: int = 4        # External DMA bus bandwidth (bytes/cycle: 4=32b, 8=64b, 16=128b)
     dma_bus_proto: str = 'wb'    # External DMA bus protocol ('wb' or 'axi4')
-    pool_bank_size: int = 16384  # Physical bank granularity in unified SRAM pool (16KB)
-    elastic_act_pool: bool = True  # Dynamically partition IFM+OFM across 16KB banks
-    elastic_wgt_pool: bool = True  # Dynamically share 16KB banks between IFM/OFM and WGT
+    pool_bank_size: int = 32768  # Physical bank granularity in unified SRAM pool (32KB)
+    elastic_act_pool: bool = True  # Dynamically partition IFM+OFM across 32KB banks
+    elastic_wgt_pool: bool = True  # Dynamically share 32KB banks between IFM/OFM and WGT
     wgt_align_64b: bool = True     # S1: 64B-aligned weight beats with power-of-two K-step slots
     ch_align_4b: bool = True       # S2: 4B-aligned channel stride (C*elem_bytes % 4 == 0)
     dma_align_16b: bool = True     # S4: 16B-aligned 128-bit DMA addresses & row/tile pitches
@@ -164,6 +164,7 @@ def hw_config_from_args(args) -> HWConfig:
     act_bank_kb = getattr(args, 'act_bank_kb', None)
     ofm_bank_kb = getattr(args, 'ofm_bank_kb', None)
     weight_buf_kb = getattr(args, 'weight_buf_kb', None)
+    pool_bank_kb = getattr(args, 'pool_bank_kb', None)
     param_kb = getattr(args, 'param_kb', None)
 
     legacy_array = getattr(args, 'array_size', None)
@@ -174,6 +175,7 @@ def hw_config_from_args(args) -> HWConfig:
         act_bank_size=(act_bank_kb * 1024) if act_bank_kb else DEFAULT_HW.act_bank_size,
         ofm_bank_size=(ofm_bank_kb * 1024) if ofm_bank_kb else DEFAULT_HW.ofm_bank_size,
         weight_buf_size=(weight_buf_kb * 1024) if weight_buf_kb else DEFAULT_HW.weight_buf_size,
+        pool_bank_size=(pool_bank_kb * 1024) if pool_bank_kb else DEFAULT_HW.pool_bank_size,
         param_sram_size=(param_kb * 1024) if param_kb else DEFAULT_HW.param_sram_size,
         param_sram_max_ch=(getattr(args, 'param_max_ch', None)
                            or ((param_kb * 1024) // 16 if param_kb
@@ -210,9 +212,11 @@ def add_hw_args(parser):
     grp.add_argument('--act-bank-kb', type=int, default=None,
                      help='IFM bank size in KB (default: 32)')
     grp.add_argument('--ofm-bank-kb', type=int, default=None,
-                     help='OFM bank size in KB (default: 48)')
+                     help='OFM bank size in KB (default: 64)')
     grp.add_argument('--weight-buf-kb', type=int, default=None,
-                     help='Weight buffer size in KB (default: 80)')
+                     help='Weight buffer size in KB (default: 64)')
+    grp.add_argument('--pool-bank-kb', type=int, default=None,
+                     help='Unified SRAM pool physical bank granularity in KB (default: 32)')
     grp.add_argument('--param-max-ch', type=int, default=None,
                      help='Max output channels per param tile (default: 512)')
     grp.add_argument('--param-kb', type=int, default=None,
@@ -226,9 +230,9 @@ def add_hw_args(parser):
     grp.add_argument('--dma-bus-proto', type=str, choices=['wb', 'axi4'], default=None,
                      help='External DMA master protocol (wb or axi4; default: wb)')
     grp.add_argument('--no-elastic-pool', action='store_true',
-                     help='Disable dynamic 16KB multi-bank SRAM pool partitioning (fixed 32/48/80KB)')
+                     help='Disable dynamic 32KB multi-bank SRAM pool partitioning (fixed 32/64/64KB)')
     grp.add_argument('--no-elastic-wgt-pool', action='store_true',
-                     help='Disable dynamic weight bank sharing (5-bank 80KB ACT + fixed 80KB WGT)')
+                     help='Disable dynamic weight bank sharing (3-bank 96KB ACT + fixed 64KB WGT)')
     grp.add_argument('--no-wgt-align-64b', action='store_true',
                      help='Disable S1 64B weight alignment (legacy byte-packed K-major)')
     grp.add_argument('--no-ch-align-4b', action='store_true',

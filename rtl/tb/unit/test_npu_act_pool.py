@@ -1,14 +1,14 @@
-"""Unit tests for npu_act_pool (10 x 16 KB unified IFM / OFM / Weight SRAM pool)."""
+"""Unit tests for npu_act_pool (5 x 32 KB unified IFM / OFM / Weight SRAM pool)."""
 
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge
 
-BANK_WORDS = 4096
-NUM_BANKS = 10
+BANK_WORDS = 8192
+NUM_BANKS = 5
 
 
-async def init_dut(dut, p0_banks=2, wgt_banks=5):
+async def init_dut(dut, p0_banks=1, wgt_banks=2):
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
     dut.rst_n.value = 0
     dut.p0_banks.value = p0_banks
@@ -111,16 +111,16 @@ async def p2_read_b_wide(dut, addr):
 
 @cocotb.test()
 async def test_all_dynamic_splits_and_isolation(dut):
-    """Verify dynamic 3-way splits across 10 banks and strict p0/p1/p2 isolation."""
-    await init_dut(dut, p0_banks=2, wgt_banks=5)
+    """Verify all 6 dynamic 3-way splits across 5 banks and strict p0/p1/p2 isolation."""
+    await init_dut(dut, p0_banks=1, wgt_banks=2)
 
     combos = [
-        (2, 5),  # default 32K + 48K + 80K
-        (4, 1),  # shallow 64K + 80K + 16K
-        (8, 1),  # max IFM 128K + 16K + 16K
-        (1, 8),  # deep heavy weight 16K + 16K + 128K
-        (2, 6),  # balanced heavy weight 32K + 32K + 96K
-        (3, 4),  # mid network 48K + 48K + 64K
+        (1, 2),  # default 32K + 64K + 64K
+        (2, 2),  # heavy IFM 64K + 32K + 64K
+        (1, 1),  # max OFM 32K + 96K + 32K
+        (2, 1),  # balanced shallow 64K + 64K + 32K
+        (3, 1),  # max IFM 96K + 32K + 32K
+        (1, 3),  # max WGT 32K + 32K + 96K
     ]
     for idx, (p0_b, wgt_b) in enumerate(combos):
         p1_b = NUM_BANKS - p0_b - wgt_b
@@ -158,35 +158,26 @@ async def test_all_dynamic_splits_and_isolation(dut):
 @cocotb.test()
 async def test_cross_bank_512b_straddle_rw(dut):
     """Verify simultaneous 512-bit straddle accesses across p0, p1, and p2."""
-    # p0=3 (banks 0..2), p1=2 (banks 3..4), p2=5 (banks 5..9)
-    await init_dut(dut, p0_banks=3, wgt_banks=5)
+    # p0=2 (banks 0..1), p1=2 (banks 2..3), p2=1 (bank 4) for p0/p1 straddle;
+    # first test p0=2, p1=1, p2=2 (p0 bank0->1, p2 bank3->4), then p0=1, p1=2, p2=2 (p1 bank1->2, p2 bank3->4).
+    await init_dut(dut, p0_banks=2, wgt_banks=2)
 
-    base0 = 4089
+    base0 = BANK_WORDS - 7
     words0 = [0x11000000 + i for i in range(16)]
     wide0 = sum((w & 0xFFFFFFFF) << (32 * i) for i, w in enumerate(words0))
 
-    base1 = 4083
-    words1 = [0x22000000 + i for i in range(16)]
-    wide1 = sum((w & 0xFFFFFFFF) << (32 * i) for i, w in enumerate(words1))
-
-    # Populate p2 straddling bank8->bank9 at logical offset 16379 (5 head in bank8, 11 tail in bank9)
-    base2_wgt = 4 * BANK_WORDS - 5
+    # Populate p2 straddling bank3->bank4 at logical offset BANK_WORDS-5 (5 head in bank3, 11 tail in bank4)
+    base2_wgt = BANK_WORDS - 5
     words2_wgt = [0x33000000 + i for i in range(16)]
     for i, w in enumerate(words2_wgt):
         await p2_write_a(dut, base2_wgt + i, w)
 
-    # Issue SIMULTANEOUS straddled 512-bit wide writes on p0 & p1 + 512-bit straddled read on p2!
+    # Issue SIMULTANEOUS straddled 512-bit wide write on p0 + 512-bit straddled read on p2
     dut.p0_b_en.value = 1
     dut.p0_b_we.value = 1
     dut.p0_b_addr.value = base0
     dut.p0_b_wmask.value = (1 << 64) - 1
     dut.p0_b_wdata_wide.value = wide0
-
-    dut.p1_b_en.value = 1
-    dut.p1_b_we.value = 1
-    dut.p1_b_addr.value = base1
-    dut.p1_b_wmask.value = (1 << 64) - 1
-    dut.p1_b_wdata_wide.value = wide1
 
     dut.p2_b_en.value = 1
     dut.p2_b_addr.value = base2_wgt
@@ -195,9 +186,6 @@ async def test_cross_bank_512b_straddle_rw(dut):
     dut.p0_b_en.value = 0
     dut.p0_b_we.value = 0
     dut.p0_b_wmask.value = 0
-    dut.p1_b_en.value = 0
-    dut.p1_b_we.value = 0
-    dut.p1_b_wmask.value = 0
     dut.p2_b_en.value = 0
 
     await RisingEdge(dut.clk)
@@ -208,11 +196,33 @@ async def test_cross_bank_512b_straddle_rw(dut):
     got0 = await p0_read_b_wide(dut, base0)
     assert got0 == words0, f"p0 straddle mismatch: {got0} != {words0}"
 
+    # Now switch to p0=1 (bank0), p1=2 (banks 1..2), p2=2 (banks 3..4) and test p1 straddle bank1->bank2
+    dut.p0_banks.value = 1
+    dut.wgt_banks.value = 2
+    await RisingEdge(dut.clk)
+
+    base1 = BANK_WORDS - 13
+    words1 = [0x22000000 + i for i in range(16)]
+    wide1 = sum((w & 0xFFFFFFFF) << (32 * i) for i, w in enumerate(words1))
+
+    dut.p1_b_en.value = 1
+    dut.p1_b_we.value = 1
+    dut.p1_b_addr.value = base1
+    dut.p1_b_wmask.value = (1 << 64) - 1
+    dut.p1_b_wdata_wide.value = wide1
+    await RisingEdge(dut.clk)
+    dut.p1_b_en.value = 0
+    dut.p1_b_we.value = 0
+    dut.p1_b_wmask.value = 0
+
     got1 = await p1_read_b_wide(dut, base1)
     assert got1 == words1, f"p1 straddle mismatch: {got1} != {words1}"
 
-    # Partial byte-mask straddle update on p0 bank1->bank2 at 8190 (2 head, 14 tail)
-    base2 = 8190
+    # Partial byte-mask straddle update on p0 bank1->bank2 (p0=3, p1=1, p2=1) at 2*BANK_WORDS - 2
+    dut.p0_banks.value = 3
+    dut.wgt_banks.value = 1
+    await RisingEdge(dut.clk)
+    base2 = 2 * BANK_WORDS - 2
     for i in range(16):
         await p0_write_a(dut, base2 + i, 0xDEAD0000 | i)
     patch_words = [0x55AA0000 | i for i in range(16)]

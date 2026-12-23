@@ -22,7 +22,7 @@
 - **后处理通路**：16-lane 分时复用 PPU（`PPU_LANES=16`，4 级流水，INT64 bias + 逐通道乘移截断）配合 `racc_sh[0:63]` 影子累加器后台零气泡排空 + 512-bit 宽向量化 Add / Mul / Concat / Nearest-Resize
 - **硬件自治执行（`npu_cmdq`）**：片上命令队列引擎自动突发预取主存差分 CSR 命令包（`CMDQ_START`，`0x1E4-0x1EC`，`IRQ_CMDQ_DONE`），实现零 CPU 干预整网连续执行与 `CMDQ_STEP_EN` 逻辑层单步调试
 - **数据精度**：有符号 INT8 / INT16 激活与权重，44-bit 有符号累加器
-- **片上存储**：`172 KiB` 16-Subbank 物理双端口 Scratchpad（`160 KiB` 统一 `10x16 KiB` `IFM/OFM/WGT` 三分区弹性共享池，按层动态重配，默认 `32:48:80 KiB`，`WGT` `16..128 KiB` + `12 KiB PARAM` 含 `>768ch` 参数半区双缓冲预取；计算侧 512-bit 宽口，DMA 侧参数化 `32/64/128-bit` 端口）
+- **片上存储**：`172 KiB` 16-Subbank 物理双端口 Scratchpad（`160 KiB` 统一 `5x32 KiB` `IFM/OFM/WGT` 三分区弹性共享池，按层动态重配，默认 `32:64:64 KiB`，`WGT` `32..96 KiB`，A 口 DMA 只写且顶层 WGT Bank 为纯 1W1R SDP + `12 KiB PARAM` 纯 1W1R SDP 含 `>768ch` 参数半区双缓冲预取；计算侧 512-bit 宽口，DMA 侧参数化 `32/64/128-bit` 端口）
 - **总线接口**：Wishbone-B4 32-bit CSR 从接口 + 编译期可配置 `32 / 64 / 128-bit` 4-Outstanding 读写解耦双通道 DMA 主接口（支持 `Wishbone-B4` 与 `AXI4 INCR` 突发）
 
 ## 支持的算子（RTL 逐比特验证通过）

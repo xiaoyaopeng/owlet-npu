@@ -3767,7 +3767,7 @@ async def test_e2e_elastic_act_pool_splits(dut):
     await wb.write(0x188, out_c)
     await wb.write(0x18C, 127)
 
-    # Default 2:3 (32KB IFM + 48KB OFM) must reject 56 KB IFM with E4
+    # Default 1:2:2 (32KB IFM + 64KB OFM + 64KB WGT) must reject 56 KB IFM with E4
     await wb.write(0x118, 0)
     await wb.write(0x00C, 0x7)
     await wb.write(0x000, 0x1)
@@ -3780,16 +3780,16 @@ async def test_e2e_elastic_act_pool_splits(dut):
     await wb.write(0x000, 0x4)
     await wb.write(0x00C, 0x7)
 
-    # Set ifm_banks=4 (64KB IFM + 16KB OFM) -> runs untiled in 1 shot!
-    await wb.write(0x118, 4 << 8)
+    # Set ifm_banks=2 (64KB IFM + 32KB OFM + 64KB WGT) -> runs untiled in 1 shot!
+    await wb.write(0x118, 2 << 8)
     ok1 = await run_layer_and_wait(wb, dut, timeout=200000)
-    assert ok1, "4:1 (64K/16K) Conv2x2s2 failed to complete"
+    assert ok1, "2:1:2 (64K/32K/64K) Conv2x2s2 failed to complete"
     got1_w = np.array([mem.mem.get(0x3020_0000 + 4 * i, 0) for i in range(len(exp1_w))], dtype=np.uint32)
     assert np.array_equal(got1_w, exp1_w), \
-        f"4:1 (64K/16K) Conv mismatch: diff words={int(np.sum(got1_w != exp1_w))}"
+        f"2:1:2 (64K/32K/64K) Conv mismatch: diff words={int(np.sum(got1_w != exp1_w))}"
 
-    # ─── Case 2: 14 KB IFM -> 56 KB OFM Conv 1x1 expand (needs 1:4 = 16KB IFM + 64KB OFM) ───
-    in2_h, in2_w, in2_c, out2_c = 14, 16, 64, 256  # 14 KB IFM (<= 16KB!) -> 56 KB OFM (> 48KB, <= 64KB!)
+    # ─── Case 2: 21 KB IFM -> 84 KB OFM Conv 1x1 expand (needs 1:3:1 = 32KB IFM + 96KB OFM + 32KB WGT) ───
+    in2_h, in2_w, in2_c, out2_c = 21, 16, 64, 256  # 21 KB IFM (<= 32KB!) -> 84 KB OFM (> 64KB, <= 96KB!)
     x2 = rng.integers(-60, 60, size=(in2_h, in2_w, in2_c), dtype=np.int8)
     w2 = np.zeros((out2_c, 1, 1, in2_c), dtype=np.int8)
     for oc in range(out2_c):
@@ -3834,7 +3834,7 @@ async def test_e2e_elastic_act_pool_splits(dut):
     await wb.write(0x188, out2_c)
     await wb.write(0x18C, 127)
 
-    # Default 2:3 (32KB IFM + 48KB OFM) must reject 56 KB OFM with E5
+    # Default 1:2:2 (32KB IFM + 64KB OFM + 64KB WGT) must reject 84 KB OFM with E5
     await wb.write(0x118, 0)
     await wb.write(0x000, 0x1)
     for _ in range(20):
@@ -3842,19 +3842,19 @@ async def test_e2e_elastic_act_pool_splits(dut):
     irq_st2 = await wb.read(0x00C)
     err_code2 = await wb.read(0x010)
     assert (irq_st2 & 0x2) != 0 and err_code2 == 5, \
-        f"Expected E5 under default 48KB OFM, got irq=0x{irq_st2:X} err={err_code2}"
+        f"Expected E5 under default 64KB OFM, got irq=0x{irq_st2:X} err={err_code2}"
     await wb.write(0x000, 0x4)
     await wb.write(0x00C, 0x7)
 
-    # Set ifm_banks=1 (16KB IFM + 64KB OFM) -> runs untiled in 1 shot!
-    await wb.write(0x118, 1 << 8)
+    # Set wgt_banks=1, ifm_banks=1 (32KB IFM + 96KB OFM + 32KB WGT) -> runs untiled in 1 shot!
+    await wb.write(0x118, (1 << 12) | (1 << 8))
     ok2 = await run_layer_and_wait(wb, dut, timeout=200000)
-    assert ok2, "1:4 (16K/64K) Conv1x1 failed to complete"
+    assert ok2, "1:3:1 (32K/96K/32K) Conv1x1 failed to complete"
     got2_w = np.array([mem.mem.get(0x3040_0000 + 4 * i, 0) for i in range(len(exp2_w))], dtype=np.uint32)
     assert np.array_equal(got2_w, exp2_w), \
-        f"1:4 (16K/64K) Conv1x1 mismatch: diff words={int(np.sum(got2_w != exp2_w))}"
+        f"1:3:1 (32K/96K/32K) Conv1x1 mismatch: diff words={int(np.sum(got2_w != exp2_w))}"
 
-    dut._log.info("[ELASTIC POOL E2E] PASSED — both 64K:16K and 16K:64K untiled 56KB Conv layers bit-exact!")
+    dut._log.info("[ELASTIC POOL E2E] PASSED — both 64K:32K:64K and 32K:96K:32K untiled Conv layers bit-exact!")
 
 
 # ═══════════════════════════════════════════════════════════════════════

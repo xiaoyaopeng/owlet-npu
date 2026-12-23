@@ -2,7 +2,7 @@
 
 本文档描述 **当前 `rtl/src/` 可综合硬件的实际模块结构、接口信号、状态机握手、硬件守卫与综合/FPGA 实测指标**。进行 RTL 修改、编写底层固件驱动或评估 PPA 时，以本文档与 `npu-register-spec.md` 为准。
 
-代码基线：`MAC_LANES = 64`，`PPU_LANES = 16`（配 `racc_sh[0:63]` 影子累加器后台排空），`SPAD_KB = 172`（`160 KB` 统一 `10x16 KB` `IFM/OFM/WGT` 三分区弹性共享池 + `12 KB PARAM`），`SRAM_B_WIDTH = 512`，`ACC_WIDTH = 44`，外部 DMA 主口编译期可配置 `DMA_BUS_WIDTH = 32 / 64 / 128` 与 `DMA_BUS_PROTO = 0 (Wishbone-B4) / 1 (AXI4)`（默认 `32-bit Wishbone-B4`）。
+代码基线：`MAC_LANES = 64`，`PPU_LANES = 16`（配 `racc_sh[0:63]` 影子累加器后台排空），`SPAD_KB = 172`（`160 KB` 统一 `5x32 KB` `IFM/OFM/WGT` 三分区弹性共享池 + `12 KB PARAM`），`SRAM_B_WIDTH = 512`，`ACC_WIDTH = 44`，外部 DMA 主口编译期可配置 `DMA_BUS_WIDTH = 32 / 64 / 128` 与 `DMA_BUS_PROTO = 0 (Wishbone-B4) / 1 (AXI4)`（默认 `32-bit Wishbone-B4`）。
 
 ---
 
@@ -12,9 +12,9 @@
 
 | 模块文件 | 行数 | 职责 |
 |---|---|---|
-| `npu_top.v` | `~1,420` | 顶层封装；例化读写双通道 DMA、硬件自治命令队列（`npu_cmdq`）、`10x16 KB` 统一弹性池、独立参数 SRAM 与可选 AXI4 桥，管理端口仲裁、双缓冲与跨层互换 |
+| `npu_top.v` | `~1,420` | 顶层封装；例化读写双通道 DMA、硬件自治命令队列（`npu_cmdq`）、`5x32 KB` 统一弹性池、独立 1W1R SDP 参数 SRAM 与可选 AXI4 桥，管理端口仲裁、双缓冲与跨层互换 |
 | `npu_cmdq.v` | `~495` | 硬件自治命令队列引擎：从主存突发预取变长差分 CSR 命令流，1 拍/字直写 `npu_csr`，支持整网零 CPU 干预自治执行与 `CMDQ_STEP_EN` 逻辑层步进 |
-| `npu_act_pool.v` | `~340` | `10 x 16 KB` 统一三分区弹性共享池（`IFM / OFM / WGT`）；支持运行时按层重配三区容量与跨 Bank 边界单周期 512-bit 宽读写拼接 |
+| `npu_act_pool.v` | `~340` | `5 x 32 KB` 统一三分区弹性共享池（`IFM / OFM / WGT`）；A 口只写、顶层 `bank[4]` 纯 1W1R SDP、B 口 3 选 1 读多路器，支持运行时按层重配三区容量与跨 Bank 边界单周期 512-bit 宽读写拼接 |
 | `npu_csr.v` | `~700` | Wishbone-B4 从接口寄存器堆、4 槽 Super-Block 描述符窗、CMDQ 控制寄存器与性能计数器直方图 |
 | `npu_ctrl.v` | `~3,060` | 层级主控制器：DMA 读写解耦调度、空间 tile 循环、WGT/PARAM（含常驻权重 `>768ch` 参数半区）乒乓预取与 E1-E9 硬件守卫 |
 | `npu_dma.v` | `~660` | 参数化 `32/64/128-bit` 4-Outstanding 前瞻突发主控 DMA，支持任意 4B 对齐首尾掩码、1D 连续与 2D strided 搬运 |
@@ -34,7 +34,7 @@ npu_top
 ├── npu_csr                  (Wishbone Slave <- CPU / CMDQ)
 ├── npu_cmdq                 (硬件自治命令队列引擎 -> DDR Read)
 ├── npu_dma x 2              (4-Outstanding Read/Write Decoupled DMA -> DDR)
-├── npu_act_pool             (10 x 16KB = 160KB Unified IFM/OFM/WGT Pool)
+├── npu_act_pool             (5 x 32KB = 160KB Unified IFM/OFM/WGT Pool)
 ├── npu_sram                 (PARAM 12KB)
 ├── npu_ctrl                 (层级 DMA 与 Tiling 调度器)
 └── npu_compute              (统一算子计算引擎)
@@ -50,8 +50,8 @@ npu_top
 module npu_top #(
     parameter ARRAY_SIZE  = `ARRAY_SIZE,     // 8 (DW 通道组宽度兼容参数)
     parameter IFM_KB      = `IFM_KB,         // 32
-    parameter OFM_KB      = `OFM_KB,         // 48
-    parameter WGT_KB      = `WGT_KB,         // 80
+    parameter OFM_KB      = `OFM_KB,         // 64
+    parameter WGT_KB      = `WGT_KB,         // 64
     parameter PARAM_KB    = `PARAM_KB,       // 12
     parameter SRAM_B_W    = `SRAM_B_WIDTH,   // 512
     parameter MAC_LANES_P = `MAC_LANES,      // 64
@@ -105,8 +105,8 @@ CPU 只配置 CSR 并写 `CTRL_START`，层内所有分块与重载均由硬件�
 
 ## 4. 数据通路关键设计要点
 
-1. **统一 `10 x 16 KB` 三分区弹性共享池（`npu_act_pool.v`）+ 独立参数 SRAM（`npu_sram.v`）**：
-   - `160 KB` 数据与权重空间划分为 `10 x 16 KB` 物理 Bank，可通过 `DMA_CTRL[15:8]` 按层动态切分为 `[0 .. p0-1]`（`IFM`）、`[p0 .. 10-wgt-1]`（`OFM`）与 `[10-wgt .. 9]`（`WGT`，`16..128 KB`）三个物理互斥连续分区（默认 `32:48:80 KB`），计算侧每拍可同时从 `IFM`（512-bit）、`WGT`（512-bit）与 `PARAM`（32-bit）读数，并向 `OFM`（512-bit 字节使能）写回，零仲裁冲突且支持跨 `16 KB` Bank 边界单周期移位拼接。
+1. **统一 `5 x 32 KB` 三分区弹性共享池（`npu_act_pool.v`）+ 独立参数 SRAM（`npu_sram.v`）**：
+   - `160 KB` 数据与权重空间划分为 `5 x 32 KB` 物理 Bank（`PORT_A_WR_ONLY=1` 去掉 A 口读通路，顶层 `bank[4]` 与 `12 KB PARAM` 均为纯 1W1R SDP），可通过 `DMA_CTRL[15:8]` 按层动态切分为 `[0 .. p0-1]`（`IFM`）、`[p0 .. 5-wgt-1]`（`OFM`）与 `[5-wgt .. 4]`（`WGT`，`32..96 KB`）三个物理互斥连续分区（默认 `32:64:64 KB`），计算侧每拍可同时从 `IFM`（512-bit，3:1 mux）、`WGT`（512-bit，3:1 mux）与 `PARAM`（32-bit）读数，并向 `OFM`（512-bit 字节使能）写回，零仲裁冲突且支持跨 `32 KB` Bank 边界单周期移位拼接。
    - 跨层 SRAM 融合时，通过翻转 `act_role_swap` 直接将上一层的 `OFM` 切换为下一层的输入读取库（零拷贝）。
 2. **192 个独立 1D 单写口暂存阵列**：
    - `wrow_mem`、`abuf_mem`、`avec_mem` 在 `g_row_lanes[0..63]` 内作为 192 个独立的 1D 单写口存储数组例化，使 Yosys / Vivado / ASIC RAM 编译器能稳定推断为原生分布式 LUTRAM（`1,728 RAM32M + 576 RAM64M`）或紧凑 RF，避免生成十万级触发器与多路选择器。

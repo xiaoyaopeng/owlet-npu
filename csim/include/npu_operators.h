@@ -42,8 +42,8 @@
 /* Per-layer weight SRAM capacity. wgt_banks 0 keeps the compiled default. */
 static inline uint32_t npu_layer_wgt_bytes(const layer_config_t *cfg)
 {
-    if (cfg && cfg->wgt_banks >= 1 && cfg->wgt_banks <= 8)
-        return (uint32_t)cfg->wgt_banks * 16384u;
+    if (cfg && cfg->wgt_banks >= 1 && cfg->wgt_banks <= 7)
+        return (uint32_t)cfg->wgt_banks * (uint32_t)NPU_POOL_BANK_SIZE;
     return (uint32_t)NPU_WEIGHT_BUF_SIZE;
 }
 

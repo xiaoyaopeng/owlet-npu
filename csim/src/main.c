@@ -267,7 +267,7 @@ static int load_model(const char *path,
 
         /* Read LUT if present (bit[0]=has_lut; bits[3:1]=wgt_code; bits[7:4]=ifm_banks) */
         {
-            static const uint8_t wgt_code_to_banks[8] = {0, 1, 2, 3, 4, 6, 7, 8};
+            static const uint8_t wgt_code_to_banks[8] = {0, 1, 2, 3, 4, 5, 6, 7};
             cfg->ifm_banks = (uint8_t)((fc.has_lut >> 4) & 0xFu);
             cfg->wgt_banks = wgt_code_to_banks[(fc.has_lut >> 1) & 0x7u];
         }

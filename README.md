@@ -12,7 +12,7 @@
 - **16-Lane Time-Multiplexed PPU + Shadow Accumulators** — `racc_sh[0:63]` background zero-bubble drain with INT64 bias accumulation, per-channel multiply-shift-clamp requantization, and vectorized Elementwise Add / Mul / Concat / Resize.
 - **Autonomous Hardware Command Queue (`npu_cmdq`)** — single-shot `CMDQ_START` whole-network execution with zero per-layer CPU intervention (`0x1E4-0x1EC`, `IRQ_CMDQ_DONE`), plus optional `CMDQ_STEP_EN` layer-by-layer verification mode.
 - **4-Outstanding Decoupled DMA (`32 / 64 / 128-bit`, Wishbone-B4 or AXI4)** — compile-time selectable bus width and protocol (`npu_dma` + `npu_wb_to_axi4`) with 1D/2D strided transfers, 4-outstanding burst pipelining, and DDR4 multi-bank timing simulation.
-- **172 KB Physical 16-Subbank Scratchpad SRAM** — `160 KB` elastic `10 x 16 KB` unified `IFM / OFM / WGT` pool (dynamically re-partitionable per layer, default `32 / 48 / 80 KB`) + `12 KB PARAM` with `>768ch` parameter-only ping-pong prefetch, decomposing cleanly into 16 independent standard dual-port SRAM sub-banks under `SYNTHESIS`.
+- **172 KB Physical 16-Subbank Scratchpad SRAM** — `160 KB` elastic `5 x 32 KB` unified `IFM / OFM / WGT` pool (dynamically re-partitionable per layer, default `32 / 64 / 64 KB`, Port-A DMA write-only, top WGT bank pure 1W1R SDP) + `12 KB PARAM` (pure 1W1R SDP with `>768ch` parameter-only ping-pong prefetch), decomposing cleanly into 16 independent standard dual-port SRAM sub-banks under `SYNTHESIS`.
 - **Full-Chip Zero-Black-Box Yosys & FPGA Synthesis** — 12 synthesizable Verilog modules, `0` problems, `$div = 0`, `$mod = 0`, `$dlatch = 0`:
   - Generic (`make -C rtl syn`): `47,632` cells (`32-bit Wishbone`) / `48,945` cells (`128-bit AXI4`), `$mul = 124`, `192 $mem_v2`
   - Xilinx 7-Series (`make -C soc/fpga synth-xc7`): `176 RAMB36E1` (100% SRAM), `159 DSP48E1`, `39,737 FF`, `2,304 RAM32M/64M` (100% row-engine LUTRAM)
@@ -54,7 +54,7 @@
 │  └────────────────────────────────────────────┘                      │
 │                                                                      │
 │  ┌──────────────────────────────────────────┐  ┌──────────────────┐  │
-│  │  160 KB Elastic Scratchpad (10 x 16 KB)  │  │  12 KB PARAM     │  │
+│  │  160 KB Elastic Scratchpad (5 x 32 KB)   │  │  12 KB PARAM     │  │
 │  │  IFM / OFM / WGT (16-Subbank Dual-Port)  │  │  16-Subbank SRAM │  │
 │  └──────────────────────────────────────────┘  └──────────────────┘  │
 └──────────────────────────────────────────────────────────────────────┘

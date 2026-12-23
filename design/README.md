@@ -22,7 +22,7 @@ Hardware architecture, microarchitecture datapath, offline `NPU1` binary format,
 - **Post-Processing**: 16-lane time-multiplexed PPU (`PPU_LANES=16`, 4-stage pipeline, INT64 bias + per-channel multiply-shift-clamp) with `racc_sh[0:63]` background zero-bubble shadow drain + 512-bit vectorized Add / Mul / Concat / Nearest-Resize
 - **Autonomous Execution (`npu_cmdq`)**: Hardware command queue engine prefetching differential CSR packets from main memory (`CMDQ_START`, `0x1E4-0x1EC`, `IRQ_CMDQ_DONE`) for zero-CPU whole-network execution plus `CMDQ_STEP_EN` layer stepping
 - **Precision**: Signed INT8 and INT16 activations/weights with 44-bit signed accumulators
-- **Scratchpad SRAM**: `172 KiB` on-chip physical 16-subbank dual-port scratchpad (`160 KiB` unified `10x16 KiB` `IFM/OFM/WGT` elastic pool dynamically configurable per layer, default `32:48:80 KiB`, `WGT` `16..128 KiB` + `12 KiB PARAM` with `>768ch` parameter half-bank ping-pong prefetch; 512-bit compute ports, parameterized `32/64/128-bit` DMA ports)
+- **Scratchpad SRAM**: `172 KiB` on-chip physical 16-subbank scratchpad (`160 KiB` unified `5x32 KiB` `IFM/OFM/WGT` elastic pool dynamically configurable per layer, default `32:64:64 KiB`, `WGT` `32..96 KiB`, Port-A DMA write-only with top WGT bank as pure 1W1R SDP + `12 KiB PARAM` pure 1W1R SDP with `>768ch` parameter half-bank ping-pong prefetch; 512-bit compute ports, parameterized `32/64/128-bit` DMA ports)
 - **Bus Interface**: Wishbone-B4 32-bit CSR slave + compile-time configurable `32 / 64 / 128-bit` 4-Outstanding decoupled dual-channel DMA master (`Wishbone-B4` or `AXI4 INCR` burst)
 
 ## Supported Operators (RTL Bit-Exact Verified)

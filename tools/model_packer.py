@@ -86,20 +86,19 @@ WGT_LAYOUT_K_MAJOR = 1
 MAC_LANES = 64  # mirrors `MAC_LANES in rtl/include/npu_defines.vh
 
 # 3-bit weight partition encoding in LayerConfig byte 57 bits[3:1]:
-#   code 0 -> hardware default (5 x 16 KB = 80 KB)
-#   code 1..4 -> 1..4 banks (16..64 KB)
-#   code 5..7 -> 6..8 banks (96..128 KB)
-WGT_CODE_TO_BANKS = {0: 5, 1: 1, 2: 2, 3: 3, 4: 4, 5: 6, 6: 7, 7: 8}
-WGT_BANKS_TO_CODE = {0: 0, 5: 0, 1: 1, 2: 2, 3: 3, 4: 4, 6: 5, 7: 6, 8: 7}
+#   code 0    -> hardware default (2 x 32 KB = 64 KB)
+#   code 1..3 -> 1..3 banks (32..96 KB in 5 x 32 KB pool; 4..7 reserved for larger pools)
+WGT_CODE_TO_BANKS = {0: 2, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7}
+WGT_BANKS_TO_CODE = {0: 0, 2: 0, 1: 1, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7}
 
 
 def encode_wgt_banks_code(wgt_banks: int) -> int:
-    """Encode CSR wgt_banks (0=default 5, or 1..8) into 3-bit NPU1 code."""
+    """Encode CSR wgt_banks (0=default 2, or 1..3 explicit) into 3-bit NPU1 code."""
     return WGT_BANKS_TO_CODE.get(int(wgt_banks), 0)
 
 
 def decode_wgt_banks_code(code: int) -> int:
-    """Decode 3-bit NPU1 code into CSR wgt_banks (0=default 5, or 1..8 explicit)."""
+    """Decode 3-bit NPU1 code into CSR wgt_banks (0=default 2, or 1..7 explicit)."""
     c = int(code) & 0x7
     return 0 if c == 0 else WGT_CODE_TO_BANKS[c]
 
@@ -202,7 +201,7 @@ class LayerConfig:
     lut_i16: bytes = field(default_factory=lambda: bytes(512))
     has_lut: bool = False
     ifm_banks: int = 0            # 0=default (2x16KB=32KB), 1..8=explicit 16KB IFM banks
-    wgt_banks: int = 0            # 0=default (5x16KB=80KB), 1..8=explicit 16KB WGT banks
+    wgt_banks: int = 0            # 0=default (2x32KB=64KB), 1..3=explicit 32KB WGT banks
 
     def pack_fixed(self) -> bytes:
         """Pack the 62-byte fixed config portion."""

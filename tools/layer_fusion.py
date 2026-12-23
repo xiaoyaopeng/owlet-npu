@@ -894,8 +894,8 @@ def apply_untiled_sram_fusion(layers, profile: HWConfig = None,
         return 0
 
     def _layer_min_wgt_banks(lyr) -> int:
-        g = getattr(profile, 'pool_bank_size', 16384)
-        def_w = profile.weight_buf_size // g if g > 0 else 5
+        g = getattr(profile, 'pool_bank_size', 32768)
+        def_w = profile.weight_buf_size // g if g > 0 else 2
         cur_wb = int(_lf_get(lyr, 'wgt_banks', (int(_lf_get(lyr, 'sched_ctrl', 0)) >> 12) & 0xF)) & 0xF
         if not getattr(profile, 'elastic_wgt_pool', False) or g <= 0:
             return def_w
@@ -936,8 +936,8 @@ def apply_untiled_sram_fusion(layers, profile: HWConfig = None,
         p0_peak = 0
         p1_peak = 0
         has_ss = False
-        g = getattr(profile, 'pool_bank_size', 16384)
-        def_w = profile.weight_buf_size // g if g > 0 else 5
+        g = getattr(profile, 'pool_bank_size', 32768)
+        def_w = profile.weight_buf_size // g if g > 0 else 2
         req_wb = 1
         for k in range(start_i, end_i + 1):
             lyr = layers[k]

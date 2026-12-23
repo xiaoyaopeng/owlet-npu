@@ -28,21 +28,22 @@
 `endif
 
 // Physical scratchpad is IFM+OFM+WGT+PARAM = 172KB, not one scaled SPAD_KB.
-// IFM is 32KB: each 16KB half holds the existing large-model tiles without
-// re-tiling, so group-major weight residency can overlap the next activation
-// load. OFM stays 48KB because a
-// double-buffered output tile is 22528 bytes and the half must hold it.
-// Weight is 80KB: the largest resident block is 73728 bytes (8ch 3x3x512
-// int16). Param stays 12KB so a 576-channel table that is not reloaded
-// still fits.
+// Unified 160KB elastic pool is organized as 5 x 32KB physical wide banks
+// (default 32KB IFM + 64KB OFM + 64KB WGT), halving SRAM macro count and
+// crossbar fan-in compared to 10 x 16KB while preserving full 3-way dynamic
+// per-layer partitioning (WGT 32..96KB). Param stays 12KB so a 576-channel
+// table that is not reloaded still fits.
 `ifndef IFM_KB
 `define IFM_KB         32
 `endif
 `ifndef OFM_KB
-`define OFM_KB         48
+`define OFM_KB         64
 `endif
 `ifndef WGT_KB
-`define WGT_KB         80
+`define WGT_KB         64
+`endif
+`ifndef POOL_BANK_KB
+`define POOL_BANK_KB   32
 `endif
 `ifndef PARAM_KB
 `define PARAM_KB       12
@@ -55,10 +56,11 @@
 `define DW_CHANNELS    `ARRAY_SIZE
 
 // Depths are 32-bit words. 1KB = 256 words.
-`define IFM_DEPTH      (`IFM_KB * 256)
-`define OFM_DEPTH      (`OFM_KB * 256)
-`define WGT_DEPTH_W    (`WGT_KB * 256)
-`define PARAM_DEPTH_W  (`PARAM_KB * 256)
+`define IFM_DEPTH        (`IFM_KB * 256)
+`define OFM_DEPTH        (`OFM_KB * 256)
+`define WGT_DEPTH_W      (`WGT_KB * 256)
+`define POOL_BANK_DEPTH  (`POOL_BANK_KB * 256)
+`define PARAM_DEPTH_W    (`PARAM_KB * 256)
 
 `define ACT_BANK_SIZE   (`IFM_KB * 1024)       // IFM bytes (OFM is OFM_KB)
 `define WEIGHT_BUF_SIZE (`WGT_KB * 1024)

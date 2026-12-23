@@ -46,11 +46,15 @@
 
 /* Compiler-visible capacities; keep aligned with tools/hw_config.py. */
 #ifndef NPU_ACT_BANK_SIZE
-#define NPU_ACT_BANK_SIZE    (24 * 1024)
+#define NPU_ACT_BANK_SIZE    (32 * 1024)
 #endif
 
 #ifndef NPU_WEIGHT_BUF_SIZE
-#define NPU_WEIGHT_BUF_SIZE  (80 * 1024)
+#define NPU_WEIGHT_BUF_SIZE  (64 * 1024)
+#endif
+
+#ifndef NPU_POOL_BANK_SIZE
+#define NPU_POOL_BANK_SIZE   (32 * 1024)
 #endif
 
 /* Simulator memory pool (external SRAM simulation) */

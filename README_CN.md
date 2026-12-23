@@ -12,7 +12,7 @@
 - **16-Lane 分时复用 PPU + 影子累加器** — `racc_sh[0:63]` 后台零气泡排空，支持 INT64 偏置累加、逐通道乘移舍入重量化，以及向量化 Elementwise Add / Mul / Concat / Resize。
 - **硬件自治命令队列引擎（`npu_cmdq`）** — 支持单次 `CMDQ_START` 零 CPU 干预整网连续执行（CSR `0x1E4-0x1EC`，`IRQ_CMDQ_DONE`），并支持 `CMDQ_STEP_EN` 逻辑层单步调试校验。
 - **4-Outstanding 双通道解耦 DMA（`32 / 64 / 128-bit`，Wishbone-B4 / AXI4）** — 编译期可选总线位宽与协议（`npu_dma` + `npu_wb_to_axi4`），支持 1D/2D 跨步搬运、4-Outstanding 前瞻突发流水以及多 Bank DDR4 时序仿真。
-- **172 KB 16-Subbank 物理双端口 Scratchpad SRAM** — `160 KB` 弹性 `10 x 16 KB` 统一 `IFM / OFM / WGT` 内存池（逐层动态分区，默认 `32 / 48 / 80 KB`）+ `12 KB PARAM`（支持 `>768ch` 常驻权重层参数半区双缓冲预取）；`SYNTHESIS` 模式下无黑盒拆分为 16 个标准双端口 SRAM 子库，可直接对接 FPGA BRAM 或 ASIC SRAM Compiler。
+- **172 KB 16-Subbank 物理双端口 Scratchpad SRAM** — `160 KB` 弹性 `5 x 32 KB` 统一 `IFM / OFM / WGT` 内存池（逐层动态分区，默认 `32 / 64 / 64 KB`，A 口 DMA 只写、顶层常驻 WGT Bank 为纯 1W1R SDP）+ `12 KB PARAM`（纯 1W1R SDP，支持 `>768ch` 常驻权重层参数半区双缓冲预取）；`SYNTHESIS` 模式下无黑盒拆分为 16 个标准物理 SRAM 子库，可直接对接 FPGA BRAM 或 ASIC SRAM Compiler。
 - **全芯片零黑盒 Yosys 与 FPGA 真综合** — 12 个可综合 Verilog 模块，`0 problems`，`$div = 0`、`$mod = 0`、`$dlatch = 0`：
   - 通用综合（`make -C rtl syn`）：`47,632` cells（`32-bit Wishbone`）/ `48,945` cells（`128-bit AXI4`），`$mul = 124`，`192 $mem_v2`
   - Xilinx 7-Series（`make -C soc/fpga synth-xc7`）：`176 RAMB36E1`（100% SRAM 映射）、`159 DSP48E1`、`39,737 FF`、`2,304 RAM32M/64M`（行缓冲 100% LUTRAM 映射）
@@ -54,7 +54,7 @@
 │  └────────────────────────────────────────────┘                      │
 │                                                                      │
 │  ┌──────────────────────────────────────────┐  ┌──────────────────┐  │
-│  │   160 KB 弹性片上缓冲池 (10 x 16 KB)      │  │  12 KB PARAM     │  │
+│  │   160 KB 弹性片上缓冲池 (5 x 32 KB)       │  │  12 KB PARAM     │  │
 │  │  IFM / OFM / WGT (16-Subbank 双端口)     │  │  16-Subbank SRAM │  │
 │  └──────────────────────────────────────────┘  └──────────────────┘  │
 └──────────────────────────────────────────────────────────────────────┘
