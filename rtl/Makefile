@@ -7,16 +7,12 @@
 #   make syn          — bounded Yosys structural sanity check
 #   make clean        — Remove generated files
 
-# ─── Configuration ───
+# ─── Configuration (defaults loaded from configs/$(CONFIG).mk) ───
+include ../configs/load.mk
+
 TOP        ?= npu_top
 FREQ_MHZ   ?= 200
-ARRAY_SIZE ?= 8
-SPAD_KB    ?= 172
-ACC_WIDTH  ?= 44
-DMA_BUS_WIDTH ?= 32
-DMA_BUS_PROTO ?= 0
-PPU_LANES     ?= 16
-TARGET        ?=
+TARGET     ?= $(HW_TARGET)
 
 TARGET_FLAG    = $(if $(TARGET),-D$(TARGET),)
 DMA_PROTO_FLAG = $(if $(filter 1 axi4,$(DMA_BUS_PROTO)),-DDMA_AXI4 -DDMA_BUS_PROTO=1,-DDMA_BUS_PROTO=0)
@@ -51,7 +47,7 @@ $(SIM_DIR)/$(TOP).vvp: $(SRCS) $(TB_SRCS)
 # ─── Verilator ───
 sim_verilator:
 	verilator --cc --exe --build -Wall -I$(INC_DIR) \
-		-DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) \
+		$(HW_DEFINES) \
 		--top-module $(TOP) $(SRCS) $(TB_DIR)/tb_$(TOP)_verilator.cpp
 	./obj_dir/V$(TOP)
 
@@ -85,7 +81,7 @@ test-bus-cfg:
 		for p in 0 1; do \
 			pflag=$$( [ $$p -eq 1 ] && echo "-DDMA_AXI4 -DDMA_BUS_PROTO=1" || echo "-DDMA_BUS_PROTO=0" ); \
 			$(IVERILOG) -g2012 -I$(INC_DIR) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
-				-DDMA_BUS_WIDTH=$$w $$pflag \
+				-DPPU_LANES=$(PPU_LANES) $(TARGET_FLAG) -DDMA_BUS_WIDTH=$$w $$pflag \
 				-o $(SIM_DIR)/bus_cfg_w$${w}_p$${p}.vvp \
 				-s tb_npu_bus_cfg $(SRCS) $(TB_DIR)/bus_cfg/tb_npu_bus_cfg.v && \
 			$(VVP) $(SIM_DIR)/bus_cfg_w$${w}_p$${p}.vvp || exit 1; \

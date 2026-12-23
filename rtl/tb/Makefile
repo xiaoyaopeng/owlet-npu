@@ -17,20 +17,16 @@ DUT        ?= npu_ppu
 SIM        ?= icarus
 TOPLEVEL_LANG ?= verilog
 
-# ─── Hardware parameters (override to test different configs) ───
-ARRAY_SIZE ?= 8
-SPAD_KB    ?= 172
-DMA_BUS_WIDTH ?= 32
-DMA_BUS_PROTO ?= 0
-PPU_LANES     ?= 16
+# ─── Hardware parameters (defaults loaded from configs/$(CONFIG).mk) ───
+include ../../configs/load.mk
+
+TARGET ?= $(HW_TARGET)
 # Tests that size flattened operand buses read these back from the environment.
 export ARRAY_SIZE
 export SPAD_KB
 export DMA_BUS_WIDTH
 export DMA_BUS_PROTO
 export PPU_LANES
-ACC_WIDTH  ?= 44     # 40: narrow-channel; 44: default (k_depth up to 4608+); 48: future-proof
-TARGET     ?=        # Optional: TARGET_FPGA_XILINX | TARGET_FPGA_ALTERA | TARGET_ASIC
 TARGET_FLAG    = $(if $(TARGET),-D$(TARGET),)
 DMA_PROTO_FLAG = $(if $(filter 1 axi4,$(DMA_BUS_PROTO)),-DDMA_AXI4 -DDMA_BUS_PROTO=1,-DDMA_BUS_PROTO=0)
 

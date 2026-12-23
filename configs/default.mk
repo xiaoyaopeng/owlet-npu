@@ -1,0 +1,51 @@
+# Owlet NPU — Default Hardware, SoC, FPGA & Firmware Configuration
+# SPDX-License-Identifier: Apache-2.0
+#
+# Single source of truth for all compile-time configuration knobs.
+# Select a preset via:   make <target> CONFIG=<preset>
+#   Presets in configs/: default | asic_default | zc706_perf | zc706_compact
+# Or pass a custom file: make <target> CONFIG=/path/to/custom.mk
+# Command-line arguments (e.g. PPU_LANES=8) always override preset values.
+
+# ─── 1. Target Platform & Microarchitecture (RTL) ───
+# HW_TARGET: (empty -> TARGET_ASIC default in npu_defines.vh)
+#            | TARGET_ASIC | TARGET_FPGA_XILINX | TARGET_FPGA_ALTERA
+HW_TARGET      ?=
+# PPU & Eltwise vector width: 16 (default, peak throughput) or 8 (compact: -7K LUT / -32 DSP)
+PPU_LANES      ?= 16
+# Legacy DW fallback lane width alias (dense MAC array is always 64 lanes)
+ARRAY_SIZE     ?= 8
+# Accumulator width in bits (40, 44, or 48; 44 supports INT16 models)
+ACC_WIDTH      ?= 44
+
+# ─── 2. On-Chip Scratchpad Memory (KiB) ───
+# IFM + OFM + WGT share the 160 KiB unified 10x16 KiB elastic pool; PARAM is dedicated.
+IFM_KB         ?= 32
+OFM_KB         ?= 48
+WGT_KB         ?= 80
+PARAM_KB       ?= 12
+SPAD_KB        ?= 172
+
+# ─── 3. External DMA Master Bus ───
+# DMA_BUS_WIDTH: 32, 64, or 128 bits
+DMA_BUS_WIDTH  ?= 32
+# DMA_BUS_PROTO: 0 (Wishbone-B4) or 1 / axi4 (AXI4 Burst Master)
+DMA_BUS_PROTO  ?= 0
+
+# ─── 4. ZC706 FPGA SoC Target (soc/fpga) ───
+ZC706_DMA_BUS_WIDTH ?= 128
+ZC706_DMA_PROTO     ?= axi4
+SYS_CLK_FREQ        ?= 100e6
+NPU_CLK_FREQ        ?= 80e6
+VIVADO_MAX_THREADS  ?= 4
+
+# ─── 5. SoC Simulation & Firmware Scheduling (soc/sim, soc/firmware) ───
+# DDR_TIMING: 1 (realistic DDR4 timing model) or 0 (ideal zero-wait SRAM)
+DDR_TIMING     ?= 1
+# SUPER_BLOCK: 1 (enable fused super-block schedule) or 0
+SUPER_BLOCK    ?= 1
+# PERF_ONLY: 1 (pure autonomous CMDQ wall-clock measurement, skip per-layer memcmp) or 0
+PERF_ONLY      ?= 0
+PERF_HIST      ?= 0
+# PROFILE: 1 (enable Owlet Visual Profiler hardware timeline capture) or 0
+PROFILE        ?= 0

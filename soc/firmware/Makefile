@@ -1,5 +1,6 @@
 # Open-NPU SoC Firmware Makefile
 # Cross-compiles for RISC-V VexRiscv (rv32im)
+include ../../configs/load.mk
 
 CROSS   ?= riscv64-unknown-elf-
 CC      = $(CROSS)gcc
@@ -35,14 +36,6 @@ all: $(TARGET).bin $(TARGET).hex $(MAIN_RAM_INIT)
 # Model selection (coded model name, e.g. model_c_int8 / model_e_int8 / model_s_int8).
 MODEL ?= model_e_int8
 STANDALONE_LAYER ?= -1
-SUPER_BLOCK ?= 1
-PERF_ONLY ?= 0
-PERF_HIST ?= 0
-IFM_KB ?= 32
-OFM_KB ?= 48
-WGT_KB ?= 80
-PARAM_KB ?= 12
-DMA_BUS_WIDTH ?= 32
 export NPU_IFM_KB := $(IFM_KB)
 export NPU_OFM_KB := $(OFM_KB)
 export NPU_WGT_KB := $(WGT_KB)
@@ -121,7 +114,7 @@ clean:
 # DDR-resident image. Loaded over JTAG at 0x40000000 after the BIOS prompt.
 fpga-bin:
 	rm -f main.o start.o firmware.elf firmware.bin
-	$(MAKE) firmware.bin FPGA_DEMO=1 DMA_BUS_WIDTH=128 MODEL=$(MODEL)
+	$(MAKE) firmware.bin CONFIG=$(CONFIG) FPGA_DEMO=1 DMA_BUS_WIDTH=$(ZC706_DMA_BUS_WIDTH) MODEL=$(MODEL)
 
 .PHONY: all clean FORCE fpga-bin
 FORCE:

@@ -11,18 +11,9 @@
 #   make zc706-build                       # Full Vivado bitstream build (later; same Vivado)
 #   make clean                             # Remove generated logs & build outputs
 
-ARRAY_SIZE    ?= 8
-SPAD_KB       ?= 172
-ACC_WIDTH     ?= 44
-PPU_LANES     ?= 16
-DMA_BUS_WIDTH ?= 32
-DMA_BUS_PROTO ?= 0
-# CPU and DDR controller. 100 MHz -> DDR3-800 (400 MHz CK). The NPU clock
-# is separate; DDR3 will not lock if that CK is produced from a 50 MHz sys clock.
-SYS_CLK_FREQ  ?= 100e6
-NPU_CLK_FREQ  ?= 80e6
-# One Vivado process. Keep it off the full CPU quota.
-VIVADO_MAX_THREADS ?= 4
+# Configuration loaded from configs/$(CONFIG).mk (override on CLI)
+include ../../configs/load.mk
+
 GATEWARE      := build/xilinx_zc706/gateware
 
 DMA_PROTO_FLAG = $(if $(filter 1 axi4,$(DMA_BUS_PROTO)),-DDMA_AXI4 -DDMA_BUS_PROTO=1,-DDMA_BUS_PROTO=0)
@@ -41,19 +32,16 @@ synth-xc7:
 	@grep -E "Found and reported|Estimated number of LCs" $(SYNTH_LOG) | tail -n 5
 	@echo "Full log saved to $(SYNTH_LOG)"
 
-# ZC706 FPGA DMA protocol (axi4 for full burst/outstanding DDR3 throughput, wb for legacy)
-ZC706_DMA_PROTO ?= axi4
-
 zc706-gen:
 	python3 zc706_npu.py --build --no-compile-gateware --no-compile-software \
 		--sys-clk-freq $(SYS_CLK_FREQ) --npu-clk-freq $(NPU_CLK_FREQ) \
-		--dma-bus-width 128 --dma-bus-proto $(ZC706_DMA_PROTO) \
+		--dma-bus-width $(ZC706_DMA_BUS_WIDTH) --dma-bus-proto $(ZC706_DMA_PROTO) \
 		--ppu-lanes $(PPU_LANES) \
 		--vivado-max-threads $(VIVADO_MAX_THREADS)
 
 zc706-sim:
 	OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
-		$(MAKE) -C ../sim run DMA_BUS_WIDTH=$(DMA_BUS_WIDTH)
+		$(MAKE) -C ../sim run CONFIG=$(CONFIG) DMA_BUS_WIDTH=$(DMA_BUS_WIDTH) PPU_LANES=$(PPU_LANES)
 
 zc706-synth: zc706-gen
 	python3 vivado_synth_only.py $(GATEWARE)/xilinx_zc706.tcl
@@ -73,7 +61,7 @@ zc706-synth: zc706-gen
 
 zc706-build:
 	python3 zc706_npu.py --build --sys-clk-freq $(SYS_CLK_FREQ) --npu-clk-freq $(NPU_CLK_FREQ) \
-		--dma-bus-width 128 --dma-bus-proto $(ZC706_DMA_PROTO) \
+		--dma-bus-width $(ZC706_DMA_BUS_WIDTH) --dma-bus-proto $(ZC706_DMA_PROTO) \
 		--ppu-lanes $(PPU_LANES) \
 		--vivado-max-threads $(VIVADO_MAX_THREADS)
 

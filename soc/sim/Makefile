@@ -1,7 +1,7 @@
 # Verilator simulation Makefile for Open-NPU SoC
+include ../../configs/load.mk
 
 VERILOG_TOP = sim
-DMA_BUS_WIDTH ?= 32
 ifeq ($(DMA_BUS_WIDTH),32)
 BUILD_DIR   = ../litex/build/npu_soc
 OBJ_DIR     = obj_dir
@@ -38,14 +38,9 @@ VERILATOR_FLAGS = --cc --exe -O3 \
     --top-module $(VERILOG_TOP) \
     --Mdir $(OBJ_DIR) \
     -I$(NPU_INC_DIR) \
-    +define+ACC_WIDTH=44 \
+    +define+ACC_WIDTH=$(ACC_WIDTH) \
     +define+SYNTHESIS
 
-IFM_KB ?= 32
-OFM_KB ?= 48
-WGT_KB ?= 80
-PARAM_KB ?= 12
-DDR_TIMING ?= 1
 SIM_PLUSARGS ?=
 ifeq ($(DDR_TIMING),0)
 SIM_PLUSARGS += +ddr_ideal=1
@@ -57,12 +52,11 @@ VERILATOR_FLAGS += +define+WGT_KB=$(WGT_KB)
 VERILATOR_FLAGS += +define+PARAM_KB=$(PARAM_KB)
 VERILATOR_FLAGS += +define+DMA_BUS_WIDTH=$(DMA_BUS_WIDTH)
 VERILATOR_FLAGS += +define+DDR_TIMING_DEFAULT=1
-PPU_LANES ?= 16
 ifneq ($(PPU_LANES),16)
 OBJ_DIR := $(OBJ_DIR)_p$(PPU_LANES)
 endif
 VERILATOR_FLAGS += +define+PPU_LANES=$(PPU_LANES)
-TARGET ?=
+TARGET ?= $(HW_TARGET)
 ifneq ($(TARGET),)
 VERILATOR_FLAGS += +define+$(TARGET)
 endif
