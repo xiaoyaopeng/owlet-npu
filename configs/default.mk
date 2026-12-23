@@ -18,6 +18,14 @@ ARRAY_SIZE     ?= 8
 # Accumulator width in bits (40, 44, or 48; 44 supports INT16 models)
 ACC_WIDTH      ?= 44
 
+# ─── 1b. Software/Hardware Alignment Contracts (Architecture Spec) ───
+# WGT_ALIGN_64B: 1 = S1 (64B-aligned weight groups, pow2 K-step slot 8/16/32/64B)
+WGT_ALIGN_64B  ?= 1
+# CH_ALIGN_4B:   1 = S2 (4-byte aligned tensor channels: INT8 C%4==0, INT16 C%2==0)
+CH_ALIGN_4B    ?= 1
+# DMA_ALIGN_16B: 1 = S4 (16-byte aligned DMA transfers when DMA_BUS_WIDTH==128)
+DMA_ALIGN_16B  ?= 1
+
 # ─── 2. On-Chip Scratchpad Memory (KiB) ───
 # IFM + OFM + WGT share the 160 KiB unified 10x16 KiB elastic pool; PARAM is dedicated.
 IFM_KB         ?= 32

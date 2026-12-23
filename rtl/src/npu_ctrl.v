@@ -540,10 +540,24 @@ module npu_ctrl #(
                            : init_dense_nch;
     // Single registered-input DSP48E1 multiplier shared across S_START_MUL,
     // S_RELOAD_WGT_MUL, and S_WAIT_COMP prefetch step 1 (pure FF->DSP->FF ~3.1ns).
-    wire [31:0] shared_mul_wgt_words =
-        sh_esz32(mul24x7(r_mul_k, r_mul_nch), cfg_int16) >> 2;
+    // Under S1 (WGT_ALIGN_64B=1), each K-step uses a power-of-two byte slot
+    // (8/16/32/64B) and each group load is rounded up to a 64B (16-word) boundary.
+    wire [7:0]  r_mul_nch_b_w  = cfg_int16 ? {r_mul_nch, 1'b0} : {1'b0, r_mul_nch};
+    wire [7:0]  r_mul_slot_b_w = (r_mul_nch_b_w > 8'd64) ? 8'd128
+                               : (r_mul_nch_b_w > 8'd32) ? 8'd64
+                               : (r_mul_nch_b_w > 8'd16) ? 8'd32
+                               : (r_mul_nch_b_w > 8'd8)  ? 8'd16
+                                                         : 8'd8;
+    wire [6:0]  r_mul_eff_ch_w = (`WGT_ALIGN_64B != 0)
+                               ? (cfg_int16 ? r_mul_slot_b_w[7:1] : r_mul_slot_b_w[6:0])
+                               : r_mul_nch;
+    wire [31:0] shared_mul_wgt_bytes =
+        sh_esz32(mul24x7(r_mul_k, r_mul_eff_ch_w), cfg_int16);
+    wire [31:0] shared_mul_wgt_words = (`WGT_ALIGN_64B != 0)
+                                     ? (((shared_mul_wgt_bytes + 32'd63) >> 6) << 4)
+                                     : (shared_mul_wgt_bytes >> 2);
     wire [31:0] shared_mul_ks_off_b =
-        sh_esz32(mul24x7({8'd0, r_mul_ks0}, r_mul_nch), cfg_int16);
+        sh_esz32(mul24x7({8'd0, r_mul_ks0}, r_mul_eff_ch_w), cfg_int16);
     // ─── Fusion control bits & op-type decode ───
     wire fuse_start = cfg_dma_ctrl[1];
     wire fuse_mid   = cfg_dma_ctrl[2];
@@ -1432,11 +1446,17 @@ module npu_ctrl #(
                                    ? (st_group_offset[17:2] + sh_st_sram_row_off)
                                    : 16'd0);
                         st_dma_xfer_len  <= sh_st_xfer_len;
-                        st_dma_row_len   <= st_row_len;
+                        // When tiles_w==1 and not group_major, all tile rows are contiguous in both
+                        // SRAM and DDR -> use 1D burst (row_len=0) for higher AXI efficiency & S4 safety.
+                        st_dma_row_len   <= (!st_group_major && (cfg_tile_num_w == 16'd1))
+                                          ? 16'd0 : st_row_len;
                         st_dma_row_count <= st_group_major ? st_pixel_w : st_row_count;
-                        st_dma_out_stride <= st_nhwc_row_stride;
+                        st_dma_out_stride <= (!st_group_major && (cfg_tile_num_w == 16'd1))
+                                          ? 32'd0 : st_nhwc_row_stride;
                         if (st_group_major)
                             st_dma_src_row_len <= st_src_stride;
+                        else if (cfg_tile_num_w == 16'd1)
+                            st_dma_src_row_len <= 16'd0;
                         else if ((is_add_op || is_mul_op || is_concat_op) && cfg_tile_w != 0)
                             st_dma_src_row_len <= padded_tile_out_row_words;
                         else
@@ -2375,15 +2395,18 @@ module npu_ctrl #(
                                    ? (r_store_group_offset[17:2] + sh_st_sram_row_off)
                                    : 16'd0);
                         dma_xfer_len  <= sh_st_xfer_len;
-                        // 2D parameters: all layers use clipped tile dims for DDR row_len.
-                        // Add/Concat layers: SRAM uses padded tile_w, so src_row_len = padded.
-                        // Conv: src_row_len = 0 (same as row_len, no padding).
-                        dma_row_len    <= r_tile_row_len;
+                        // 2D parameters: contiguous single-column strip tiles (tiles_w==1)
+                        // use 1D burst (row_len=0) for burst efficiency & S4 16B alignment.
+                        dma_row_len    <= (!group_major_en && (cfg_tile_num_w == 16'd1))
+                                        ? 16'd0 : r_tile_row_len;
                         dma_row_count  <= group_major_en ? r_tile_pixel_w
                                                         : r_tile_row_count;
-                        dma_out_stride <= r_nhwc_row_stride;
+                        dma_out_stride <= (!group_major_en && (cfg_tile_num_w == 16'd1))
+                                        ? 32'd0 : r_nhwc_row_stride;
                         if (group_major_en)
                             dma_src_row_len <= r_store_src_stride;
+                        else if (cfg_tile_num_w == 16'd1)
+                            dma_src_row_len <= 16'd0;
                         else if ((is_add_op || is_mul_op || is_concat_op) && cfg_tile_w != 0)
                             dma_src_row_len <= padded_tile_out_row_words;
                         else
@@ -3078,8 +3101,21 @@ module npu_ctrl #(
                             super_full_w <= cfg_in_w;
                             super_in_c <= cfg_in_c;
                             super_mid_c <= cfg_out_c;
-                            r_super_dw_wgt_bytes <= (({16'd0, cfg_out_c} << 3)
-                                                     + {16'd0, cfg_out_c} + 32'd3) & ~32'd3;
+                            if (`WGT_ALIGN_64B != 0) begin : super_dw_a64
+                                reg [31:0] dw_full_b;
+                                reg [9:0]  dw_tail_b;
+                                dw_full_b = ({22'd0, cfg_out_c[15:6]} << 9)
+                                          + ({22'd0, cfg_out_c[15:6]} << 6);
+                                dw_tail_b = (cfg_out_c[5:0] == 6'd0)  ? 10'd0
+                                          : (cfg_out_c[5:0] <= 6'd8)  ? 10'd128
+                                          : (cfg_out_c[5:0] <= 6'd16) ? 10'd192
+                                          : (cfg_out_c[5:0] <= 6'd32) ? 10'd320
+                                                                      : 10'd576;
+                                r_super_dw_wgt_bytes <= dw_full_b + {22'd0, dw_tail_b};
+                            end else begin
+                                r_super_dw_wgt_bytes <= (({16'd0, cfg_out_c} << 3)
+                                                         + {16'd0, cfg_out_c} + 32'd3) & ~32'd3;
+                            end
                             super_out_c <= cfg_in_c;
                             super_tile_h <= cfg_tile_h;
                             super_tile_w <= cfg_tile_w;

@@ -56,6 +56,9 @@ PARAM_KB = int(os.environ.get('NPU_PARAM_KB', '12'))
 WGT_SRAM_BYTES = WGT_KB * 1024
 ROW_LANES = 64
 IFM_DEPTH_WORDS = IFM_KB * 256
+WGT_ALIGN_64B = int(os.environ.get('NPU_WGT_ALIGN_64B', '1')) != 0
+CH_ALIGN_4B   = int(os.environ.get('NPU_CH_ALIGN_4B', '1')) != 0
+DMA_ALIGN_16B = int(os.environ.get('NPU_DMA_ALIGN_16B', '1')) != 0
 _PROFILE = None
 
 
@@ -897,7 +900,8 @@ def apply_general_fusions(meta, data, model_name):
     enable_conv_pool_strip_fusion(meta, data)
 
     # 2. General tiled INT8 Conv1x1 -> DW3x3 -> Conv1x1 super-blocks
-    super_marked = apply_super_block_fusion(meta, profile=profile)
+    super_marked = apply_super_block_fusion(
+        meta, profile=profile, dma_align_16b=DMA_ALIGN_16B)
     if super_marked:
         print(f"  {model_name} super-blocks: {super_marked}")
 
@@ -1077,11 +1081,364 @@ def assign_elastic_wgt_banks(meta):
     return changed
 
 
+def _wgt_group_bytes_64(k_elems, nch, es):
+    raw = nch * es
+    slot = 128 if raw > 64 else (64 if raw > 32 else (32 if raw > 16 else (16 if raw > 8 else 8)))
+    return ((k_elems * slot + 63) // 64) * 64
+
+
+def _wgt_total_bytes_a64(oc, k_elems, es, grp):
+    total = 0
+    for g in range(0, oc, grp):
+        gw = min(grp, oc - g)
+        total += _wgt_group_bytes_64(k_elems, gw, es)
+    return total
+
+
+def _reconstruct_nhwc_from_pretiled(raw_in, m, es, dtype):
+    """Recover exact flat [IH, IW, IC] NHWC tensor from pre-tiled L0 input slots."""
+    ih, iw, ic = m['in_h'], m['in_w'], m['in_c']
+    th, tw = m.get('tile_h', 0), m.get('tile_w', 0)
+    nh, nw = m.get('tile_num_h', 0), m.get('tile_num_w', 0)
+    kh = m.get('kernel_h', 1) or 1
+    kw = m.get('kernel_w', 1) or 1
+    dh = m.get('dilation_h', 1) or 1
+    dw = m.get('dilation_w', 1) or 1
+    sh = m.get('stride_h', 1) or 1
+    sw = m.get('stride_w', 1) or 1
+    pt = m.get('pad_top', 0)
+    pl = m.get('pad_left', 0)
+    kh_e = (kh - 1) * dh + 1
+    kw_e = (kw - 1) * dw + 1
+    tih = (th - 1) * sh + kh_e
+    tiw = (tw - 1) * sw + kw_e
+    slot_raw = tih * tiw * ic * es
+    slot = ((slot_raw + 3) // 4) * 4
+    if th <= 0 or nh <= 0 or nw <= 0 or len(raw_in) != nh * nw * slot:
+        return None
+    img = np.zeros((ih, iw, ic), dtype=dtype)
+    for ty in range(nh):
+        y0 = ty * th * sh - pt
+        dy0 = max(0, -y0)
+        dy1 = min(tih, ih - y0)
+        if dy0 >= dy1:
+            continue
+        for tx in range(nw):
+            x0 = tx * tw * sw - pl
+            dx0 = max(0, -x0)
+            dx1 = min(tiw, iw - x0)
+            if dx0 >= dx1:
+                continue
+            base = (ty * nw + tx) * slot
+            sl = np.frombuffer(raw_in[base:base + slot_raw], dtype=dtype).reshape(tih, tiw, ic)
+            img[y0 + dy0:y0 + dy1, x0 + dx0:x0 + dx1, :] = sl[dy0:dy1, dx0:dx1, :]
+    return img
+
+
+def align_channels_4b(meta, data):
+    """S2 (CH_ALIGN_4B=1): pad Layer 0 input channels (e.g. RGB 3 -> 4) with zeros.
+
+    Zero-padding both input tensor channel 3 and Conv/FC weight channel 3 keeps
+    all layer outputs 100% bit-exact (including non-zero in_zp).
+    Handles both flat NHWC and pre-tiled L0 golden inputs cleanly.
+    """
+    if not CH_ALIGN_4B or not meta:
+        return
+    sys.path.insert(0, os.path.join(PROJECT_ROOT, 'tools'))
+    from model_packer import (
+        conv_weights_from_blob, conv_weights_to_blob,
+        WGT_LAYOUT_OC_MAJOR, WGT_LAYOUT_K_MAJOR,
+    )
+    m = meta[0]
+    d = data[0]
+    es = 2 if m.get('data_type', 0) == 1 else 1
+    dtype = np.int16 if es == 2 else np.int8
+    ic = m['in_c']
+    if (ic * es) % 4 == 0:
+        return
+    new_ic = (((ic * es) + 3) // 4) * 4 // es
+    ih, iw = m['in_h'], m['in_w']
+    # Reconstruct flat NHWC [IH, IW, IC] whether golden input is flat or pre-tiled
+    raw_in = _words_to_bytes(d['input'])
+    in_expect = ih * iw * ic * es
+    if len(raw_in) == ((in_expect + 3) // 4) * 4:
+        arr = np.frombuffer(raw_in[:in_expect], dtype=dtype).reshape(ih, iw, ic)
+        was_pretiled = False
+    else:
+        arr = _reconstruct_nhwc_from_pretiled(raw_in, m, es, dtype)
+        if arr is None:
+            raise RuntimeError(
+                f"S2 L0: cannot reconstruct {ih}x{iw}x{ic} NHWC from {len(raw_in)}B input")
+        was_pretiled = True
+    pad_arr = np.zeros((ih, iw, new_ic), dtype=dtype)
+    pad_arr[:, :, :ic] = arr
+    d['input'] = _bytes_to_words(pad_arr.tobytes())
+    m['_s2_nhwc_in'] = pad_arr
+    m['_s2_was_pretiled'] = was_pretiled
+    # Drop legacy 3-channel pre-sliced fuse_input; apply_conv_pool_strip_fusion
+    # will directly slice the 4-channel NHWC d['input'] instead.
+    d.pop('fuse_input', None)
+    # Pad Conv/FC weights [OC, KH, KW, IC] -> [OC, KH, KW, new_ic]
+    op = m['op_type']
+    if op in (0, 2) and len(d['wgt']) > 0:
+        kh = m.get('kernel_h', 1) or 1
+        kw = m.get('kernel_w', 1) or 1
+        oc = m['out_c']
+        k_old = ic if op == 2 else kh * kw * ic
+        w_expect = oc * k_old * es
+        raw_w = _words_to_bytes(d['wgt'])
+        if m.get('wgt_layout', 0) == WGT_LAYOUT_K_MAJOR:
+            wpo = int(m.get('_orig_wpo', m.get('wgt_per_oc_words', 0)))
+            if wpo & 0x80000000:
+                old_grp = ROW_LANES
+            elif wpo:
+                old_grp = ((wpo & 0x3FFFFFFF) * 4) // (k_old * es)
+            else:
+                old_grp = _row_group_channels(k_old, es, m.get('_orig_wgt_cap', WGT_SRAM_BYTES))
+            w = conv_weights_from_blob(raw_w[:w_expect], WGT_LAYOUT_K_MAJOR,
+                                       oc, kh, kw, ic, dtype, lanes=old_grp)
+        else:
+            w = conv_weights_from_blob(raw_w[:w_expect], WGT_LAYOUT_OC_MAJOR,
+                                       oc, kh, kw, ic, dtype)
+        w_pad = np.zeros((oc, kh, kw, new_ic), dtype=dtype)
+        w_pad[:, :, :, :ic] = w
+        d['wgt'] = _bytes_to_words(conv_weights_to_blob(w_pad, WGT_LAYOUT_OC_MAJOR))
+        m['wgt_layout'] = WGT_LAYOUT_OC_MAJOR
+        m['wgt_per_oc_words'] = 0
+        m['_orig_wpo'] = 0
+        m['dma_wgt_size'] = len(d['wgt']) * 4
+        m.pop('_wgt_lanes', None)
+        m.pop('_wgt_aligned_cap', None)
+        m.pop('_wgt_aligned_64b', None)
+    m['in_c'] = new_ic
+    m['dma_in_size'] = ih * iw * new_ic * es
+    if m.get('tile_h', 0) > 0:
+        sh = m.get('stride_h', 1) or 1
+        sw = m.get('stride_w', 1) or 1
+        kh = m.get('kernel_h', 1) or 1
+        kw = m.get('kernel_w', 1) or 1
+        dh = m.get('dilation_h', 1) or 1
+        dw = m.get('dilation_w', 1) or 1
+        kh_e = (kh - 1) * dh + 1
+        kw_e = (kw - 1) * dw + 1
+        in_th = (m['tile_h'] - 1) * sh + kh_e
+        in_tw = (m['tile_w'] - 1) * sw + kw_e
+        slot_align = 16 if DMA_ALIGN_16B else 4
+        m['tile_in_h'] = in_th
+        m['tile_in_w'] = in_tw
+        m['tile_in_size'] = ((in_th * in_tw * new_ic * es + slot_align - 1) // slot_align) * slot_align
+    print(f"  S2 L0 input channel pad: in_c {ic} -> {new_ic} (pretiled={was_pretiled})")
+
+
+def repack_layer0_pretiled_input(meta, data):
+    """If L0 is standalone-tiled (not strip-fused), re-slice padded NHWC into 1D tile slots."""
+    if not meta or '_s2_nhwc_in' not in meta[0]:
+        return
+    m = meta[0]
+    d = data[0]
+    # Strip-fused L0 consumes flat NHWC directly in firmware.
+    if (m.get('sched_ctrl', 0) & 0x20) != 0:
+        return
+    th = m.get('tile_h', 0)
+    if th <= 0:
+        return
+    img = m['_s2_nhwc_in']
+    ih, iw, ic = img.shape
+    es = img.dtype.itemsize
+    tw = m.get('tile_w', m['out_w'])
+    nh = m.get('tile_num_h', (m['out_h'] + th - 1) // th)
+    nw = m.get('tile_num_w', (m['out_w'] + tw - 1) // tw)
+    kh = m.get('kernel_h', 1) or 1
+    kw = m.get('kernel_w', 1) or 1
+    dh = m.get('dilation_h', 1) or 1
+    dw = m.get('dilation_w', 1) or 1
+    sh = m.get('stride_h', 1) or 1
+    sw = m.get('stride_w', 1) or 1
+    pt = m.get('pad_top', 0)
+    pl = m.get('pad_left', 0)
+    zp = m.get('in_zp', 0)
+    kh_e = (kh - 1) * dh + 1
+    kw_e = (kw - 1) * dw + 1
+    tih = (th - 1) * sh + kh_e
+    tiw = (tw - 1) * sw + kw_e
+    slot_align = 16 if DMA_ALIGN_16B else 4
+    slot_raw = tih * tiw * ic * es
+    slot_bytes = ((slot_raw + slot_align - 1) // slot_align) * slot_align
+    out_buf = bytearray(nh * nw * slot_bytes)
+    for ty in range(nh):
+        y0 = ty * th * sh - pt
+        dy0 = max(0, -y0)
+        dy1 = min(tih, ih - y0)
+        for tx in range(nw):
+            x0 = tx * tw * sw - pl
+            dx0 = max(0, -x0)
+            dx1 = min(tiw, iw - x0)
+            sl = np.full((tih, tiw, ic), zp, dtype=img.dtype)
+            if dy0 < dy1 and dx0 < dx1:
+                sl[dy0:dy1, dx0:dx1, :] = img[y0 + dy0:y0 + dy1, x0 + dx0:x0 + dx1, :]
+            base = (ty * nw + tx) * slot_bytes
+            out_buf[base:base + slot_raw] = sl.tobytes()
+    d['input'] = _bytes_to_words(bytes(out_buf))
+    m['tile_in_h'] = tih
+    m['tile_in_w'] = tiw
+    m['tile_in_size'] = slot_bytes
+    print(f"  S2 L0 re-tiled input: {nh}x{nw} slots of {tih}x{tiw}x{ic} ({slot_bytes}B/slot)")
+
+
+def align_tiles_dma_16b(meta):
+    """S4 (DMA_ALIGN_16B=1): ensure every tiled layer's DMA row/tile transfers are 16B aligned."""
+    if not DMA_ALIGN_16B:
+        return
+    for i, m in enumerate(meta):
+        th = m.get('tile_h', 0)
+        if th <= 0:
+            continue
+        if (m.get('dma_ctrl', 0) & 0xE) != 0:
+            continue
+        if (m.get('sched_ctrl', 0) & 0x80) != 0:
+            continue
+        op = m['op_type']
+        eb = 2 if m.get('data_type', 0) == 1 else 1
+        ih, iw, ic = m['in_h'], m['in_w'], m['in_c']
+        oh, ow, oc = m['out_h'], m['out_w'], m['out_c']
+        tw = m.get('tile_w', ow)
+        kh = m.get('kernel_h', 1) or 1
+        kw = m.get('kernel_w', 1) or 1
+        dh = m.get('dilation_h', 1) or 1
+        dw = m.get('dilation_w', 1) or 1
+        kh_e = (kh - 1) * dh + 1
+        kw_e = (kw - 1) * dw + 1
+        sh = m.get('stride_h', 1) or 1
+        sw = m.get('stride_w', 1) or 1
+        pl = m.get('pad_left', 0)
+        pt = m.get('pad_top', 0)
+        in_row_b = iw * ic * eb
+        out_row_b = ow * oc * eb
+
+        def _tile_ok(cand_th, cand_tw):
+            ntw = (ow + cand_tw - 1) // cand_tw
+            nth = (oh + cand_th - 1) // cand_th
+            if (nth - 1) * cand_th >= oh or (ntw - 1) * cand_tw >= ow:
+                return False
+            last_tw = ow - (ntw - 1) * cand_tw
+            if ntw > 1:
+                if (out_row_b & 15) or ((cand_tw * oc * eb) & 15) or ((last_tw * oc * eb) & 15):
+                    return False
+                if op == 4:
+                    if (in_row_b & 15) or ((cand_tw * ic * eb) & 15) or ((last_tw * ic * eb) & 15):
+                        return False
+                else:
+                    in_tw = min(iw, (cand_tw - 1) * sw + kw_e)
+                    in_tw_last = min(iw, (last_tw - 1) * sw + kw_e)
+                    step_x = cand_tw * sw
+                    if ((in_row_b & 15) or ((in_tw * ic * eb) & 15)
+                            or ((in_tw_last * ic * eb) & 15)
+                            or ((step_x * ic * eb) & 15)
+                            or ((pl * ic * eb) & 15)):
+                        return False
+                return True
+            # Strip tiling (ntw == 1): 1D contiguous per tile
+            if ((cand_th * out_row_b) & 15):
+                return False
+            if op == 4:
+                if ((cand_th * in_row_b) & 15):
+                    return False
+            else:
+                if (((cand_th * sh) * in_row_b) & 15) or ((pt * in_row_b) & 15):
+                    return False
+            return True
+
+        is_l0_pretiled = (i == 0 and '_s2_nhwc_in' in m and (m.get('sched_ctrl', 0) & 0x20) == 0)
+        if not is_l0_pretiled and _tile_ok(th, tw):
+            continue
+        if is_l0_pretiled:
+            tih0 = (th - 1) * sh + kh_e
+            tiw0 = (tw - 1) * sw + kw_e
+            slot0 = ((tih0 * tiw0 * ic * eb + 15) // 16) * 16
+            ifm_cap0, ofm_cap0 = _resolve_split_bytes(m)
+            db0 = bool((m.get('store_mode', 0) & 1) or (m.get('sched_ctrl', 0) & 0x10))
+            in_lim0 = (ifm_cap0 // 2) if db0 else ifm_cap0
+            out_lim0 = (ofm_cap0 // 2) if db0 else ofm_cap0
+            ntw0 = (ow + tw - 1) // tw
+            last_tw0 = ow - (ntw0 - 1) * tw
+            out_ok0 = ((not (out_row_b & 15) and not ((tw * oc * eb) & 15) and not ((last_tw0 * oc * eb) & 15))
+                       if ntw0 > 1 else (not ((th * out_row_b) & 15)))
+            if out_ok0 and slot0 <= in_lim0 and (th * tw * oc * eb) <= out_lim0:
+                continue
+
+        ifm_cap, ofm_cap = _resolve_split_bytes(m)
+        db_en = bool((m.get('store_mode', 0) & 1) or (m.get('sched_ctrl', 0) & 0x10))
+        is_add = (op == 4)
+        best = None
+        for try_db in ([True, False] if db_en else [False]):
+            in_lim = (ifm_cap // 2) if try_db else ifm_cap
+            out_lim = (ofm_cap // 2) if try_db else ofm_cap
+            if is_add:
+                in_lim //= 2
+            # Prefer strip tiling (cand_tw = ow) first, then aligned cand_tw
+            tw_cands = [ow] + [c for c in range(ow - 1, 0, -1)]
+            for cand_tw in tw_cands:
+                ntw = (ow + cand_tw - 1) // cand_tw
+                if (ntw - 1) * cand_tw >= ow:
+                    continue
+                in_tw = (cand_tw if is_add
+                         else (((cand_tw - 1) * sw + kw_e) if is_l0_pretiled
+                               else min(iw, (cand_tw - 1) * sw + kw_e)))
+                # Find largest cand_th fitting SRAM and 16B alignment
+                for cand_th in range(oh, 0, -1):
+                    if is_l0_pretiled:
+                        nth = (oh + cand_th - 1) // cand_th
+                        if (nth - 1) * cand_th >= oh:
+                            continue
+                        last_tw = ow - (ntw - 1) * cand_tw
+                        if ntw > 1:
+                            if (out_row_b & 15) or ((cand_tw * oc * eb) & 15) or ((last_tw * oc * eb) & 15):
+                                continue
+                        else:
+                            if ((cand_th * out_row_b) & 15):
+                                continue
+                    elif not _tile_ok(cand_th, cand_tw):
+                        continue
+                    in_th = (cand_th if is_add
+                             else (((cand_th - 1) * sh + kh_e) if is_l0_pretiled
+                                   else min(ih, (cand_th - 1) * sh + kh_e)))
+                    in_align = 16 if is_l0_pretiled else 4
+                    in_b = ((in_th * in_tw * ic * eb + in_align - 1) // in_align) * in_align
+                    out_b = ((cand_th * cand_tw * oc * eb + 3) // 4) * 4
+                    if in_b <= in_lim and out_b <= out_lim:
+                        nth = (oh + cand_th - 1) // cand_th
+                        cost = (0 if try_db else 1, 0 if ntw == 1 else 1, nth * ntw, -cand_th * cand_tw)
+                        if best is None or cost < best[0]:
+                            best = (cost, cand_th, cand_tw, nth, ntw, in_th, in_tw, in_b, out_b, try_db)
+                        break
+                if best is not None and best[0][0] == 0 and best[0][1] == 0:
+                    break
+            if best is not None and best[0][0] == 0:
+                break
+        if best is None:
+            raise RuntimeError(f"S4 L{i}: cannot find 16B-aligned tile for {ih}x{iw}x{ic}->{oh}x{ow}x{oc}")
+        _, nth_h, ntw_w, num_h, num_w, in_th, in_tw, in_b, out_b, keep_db = best
+        m['tile_h'] = nth_h
+        m['tile_w'] = ntw_w
+        m['tile_num_h'] = num_h
+        m['tile_num_w'] = num_w
+        m['tile_in_h'] = in_th
+        m['tile_in_w'] = in_tw
+        m['tile_in_size'] = in_b
+        m['tile_out_size'] = out_b
+        m['row_cfg'] = (nth_h << 16) | ((ntw_w * oc * eb + 3) // 4)
+        if not keep_db:
+            m['store_mode'] = m.get('store_mode', 0) & ~1
+            m['sched_ctrl'] = m.get('sched_ctrl', 0) & ~0x10
+        print(f"  S4 L{i} tile {th}x{tw} -> {nth_h}x{ntw_w} ({num_h}x{num_w}, db={int(keep_db)})")
+
+
 def _kmajor_plan(m, cap, k_elems, es, old_grp, wpo):
     """Return (target_lanes, wpo, kslice, half_ch) for the active weight cap."""
     oc = m['out_c']
-    expect = oc * k_elems * es
     new_grp = _row_group_channels(k_elems, es, cap)
+    expect = (_wgt_total_bytes_a64(oc, k_elems, es, new_grp)
+              if (WGT_ALIGN_64B and new_grp > 0) else (oc * k_elems * es))
     one_px = ((m.get('tile_h', 0) * m.get('tile_w', 0) <= 1)
               if m.get('tile_h', 0) > 0
               else (m.get('out_h', 1) * m.get('out_w', 1) <= 1))
@@ -1092,8 +1449,11 @@ def _kmajor_plan(m, cap, k_elems, es, old_grp, wpo):
     target = ROW_LANES if kslice else (half_ch if half_ch else new_grp)
     if target <= 0:
         return 0, 0, False, 0
-    group_bytes = target * k_elems * es
-    if expect <= cap and not kslice and half_ch == 0:
+    group_bytes = (_wgt_group_bytes_64(k_elems, target, es)
+                   if WGT_ALIGN_64B else (target * k_elems * es))
+    total_target = (_wgt_total_bytes_a64(oc, k_elems, es, target)
+                    if WGT_ALIGN_64B else (oc * k_elems * es))
+    if total_target <= cap and not kslice and half_ch == 0:
         new_wpo = 0
     else:
         new_wpo = group_bytes // 4
@@ -1112,7 +1472,9 @@ def _realign_one_kmajor(i, m, d, conv_from, conv_to, layout_k):
     es = 2 if m.get('data_type', 0) == 1 else 1
     dtype = np.int16 if es == 2 else np.int8
     cap = _resolve_wgt_bytes(m)
-    if m.get('_wgt_aligned_cap') == cap and m.get('_wgt_lanes'):
+    already_a64 = bool(m.get('_wgt_aligned_64b', False))
+    if (m.get('_wgt_aligned_cap') == cap and m.get('_wgt_lanes')
+            and (already_a64 == WGT_ALIGN_64B)):
         return
     wpo = int(m.get('wgt_per_oc_words', 0))
     kh = m.get('kernel_h', 1) or 1
@@ -1143,13 +1505,13 @@ def _realign_one_kmajor(i, m, d, conv_from, conv_to, layout_k):
     if target <= 0:
         raise RuntimeError(
             f"L{i} one output channel ({kd_bytes}B) does not fit the {cap}B weight partition")
-    if target == old_grp and wpo == new_wpo:
-        if new_wpo:
+    if target == old_grp and wpo == new_wpo and (already_a64 == WGT_ALIGN_64B):
+        if new_wpo and not WGT_ALIGN_64B:
             groups = (oc + old_grp - 1) // old_grp
             need_words = (groups * old_grp * kd_bytes + 3) // 4
             if len(d['wgt']) < need_words:
                 d['wgt'] = np.pad(d['wgt'], (0, need_words - len(d['wgt'])), mode='constant')
-        elif len(d['wgt']) * 4 > expect:
+        elif (not WGT_ALIGN_64B) and len(d['wgt']) * 4 > expect:
             raw = _words_to_bytes(d['wgt'])
             d['wgt'] = _bytes_to_words(raw[:expect])
         m['wgt_per_oc_words'] = new_wpo
@@ -1158,20 +1520,27 @@ def _realign_one_kmajor(i, m, d, conv_from, conv_to, layout_k):
             m['store_mode'] &= ~2
         m['_wgt_lanes'] = target
         m['_wgt_aligned_cap'] = cap
+        m['_wgt_aligned_64b'] = WGT_ALIGN_64B
         return
     raw = _words_to_bytes(d['wgt'])
-    if len(raw) < expect:
-        raise RuntimeError(f"L{i} K-major blob {len(raw)}B < {expect}B")
+    src_expect = (_wgt_total_bytes_a64(oc, k_elems, es, old_grp)
+                  if already_a64 else expect)
+    if len(raw) < src_expect:
+        raise RuntimeError(f"L{i} K-major blob {len(raw)}B < {src_expect}B")
     weights = conv_from(
-        raw[:expect], layout_k, oc, kh, kw, ic, dtype, lanes=old_grp)
-    blob = conv_to(weights, layout_k, lanes=target)
-    if len(blob) != expect:
-        raise RuntimeError(f"L{i} K-major repack {len(blob)} != {expect}")
-    if new_wpo == 0:
+        raw[:src_expect], layout_k, oc, kh, kw, ic, dtype,
+        lanes=old_grp, align_64b=already_a64)
+    blob = conv_to(weights, layout_k, lanes=target, align_64b=WGT_ALIGN_64B)
+    if WGT_ALIGN_64B:
         packed = blob
     else:
-        groups = (oc + target - 1) // target
-        packed = blob + bytes(groups * target * kd_bytes - len(blob))
+        if len(blob) != expect:
+            raise RuntimeError(f"L{i} K-major repack {len(blob)} != {expect}")
+        if new_wpo == 0:
+            packed = blob
+        else:
+            groups = (oc + target - 1) // target
+            packed = blob + bytes(groups * target * kd_bytes - len(blob))
     d['wgt'] = _bytes_to_words(packed)
     m['wgt_per_oc_words'] = new_wpo
     m['dma_wgt_size'] = len(d['wgt']) * 4
@@ -1179,17 +1548,36 @@ def _realign_one_kmajor(i, m, d, conv_from, conv_to, layout_k):
         m['store_mode'] &= ~2
     m['_wgt_lanes'] = target
     m['_wgt_aligned_cap'] = cap
-    print(f"  L{i} WGT realign grp {old_grp}->{target} cap={cap} wpo={new_wpo}")
+    m['_wgt_aligned_64b'] = WGT_ALIGN_64B
+    print(f"  L{i} WGT realign grp {old_grp}->{target} cap={cap} wpo={new_wpo}"
+          f"{' S1-64B' if WGT_ALIGN_64B else ''}")
 
 
 def realign_kmajor_weights(meta, data):
     """Make every K-major conv/FC blob match its final wgt_banks."""
     sys.path.insert(0, os.path.join(PROJECT_ROOT, 'tools'))
     from model_packer import (
-        conv_weights_from_blob, conv_weights_to_blob, WGT_LAYOUT_K_MAJOR,
+        conv_weights_from_blob, conv_weights_to_blob,
+        dw_weights_from_blob, dw_weights_to_blob, WGT_LAYOUT_K_MAJOR,
     )
     for i, (m, d) in enumerate(zip(meta, data)):
         if m.get('wgt_layout', 0) != WGT_LAYOUT_K_MAJOR or len(d.get('wgt', [])) == 0:
+            continue
+        if m['op_type'] == 1 and not _dw_stream(m):
+            if WGT_ALIGN_64B and not m.get('_wgt_aligned_64b', False):
+                es = 2 if m.get('data_type', 0) == 1 else 1
+                dtype = np.int16 if es == 2 else np.int8
+                kh, kw, oc = m['kernel_h'], m['kernel_w'], m['out_c']
+                raw = _words_to_bytes(d['wgt'])
+                expect = oc * kh * kw * es
+                weights = dw_weights_from_blob(
+                    raw[:expect], WGT_LAYOUT_K_MAJOR, oc, kh, kw, dtype, align_64b=False)
+                blob = dw_weights_to_blob(
+                    weights, WGT_LAYOUT_K_MAJOR, align_64b=True, lanes=ROW_LANES)
+                d['wgt'] = _bytes_to_words(blob)
+                m['dma_wgt_size'] = len(d['wgt']) * 4
+                m['wgt_per_oc_words'] = 0
+                m['_wgt_aligned_64b'] = True
             continue
         _realign_one_kmajor(
             i, m, d, conv_weights_from_blob, conv_weights_to_blob,
@@ -1246,6 +1634,20 @@ def prepare_row_weights(meta, data):
                 _realign_one_kmajor(
                     i, m, d, conv_weights_from_blob, conv_weights_to_blob,
                     WGT_LAYOUT_K_MAJOR)
+            elif WGT_ALIGN_64B and not m.get('_wgt_aligned_64b', False):
+                es = 2 if m.get('data_type', 0) == 1 else 1
+                dtype = np.int16 if es == 2 else np.int8
+                kh, kw, oc = m['kernel_h'], m['kernel_w'], m['out_c']
+                raw = _words_to_bytes(d['wgt'])
+                expect = oc * kh * kw * es
+                weights = dw_weights_from_blob(
+                    raw[:expect], WGT_LAYOUT_K_MAJOR, oc, kh, kw, dtype, align_64b=False)
+                blob = dw_weights_to_blob(
+                    weights, WGT_LAYOUT_K_MAJOR, align_64b=True, lanes=ROW_LANES)
+                d['wgt'] = _bytes_to_words(blob)
+                m['dma_wgt_size'] = len(d['wgt']) * 4
+                m['wgt_per_oc_words'] = 0
+                m['_wgt_aligned_64b'] = True
             continue
         es = 2 if m.get('data_type', 0) == 1 else 1
         dtype = np.int16 if es == 2 else np.int8
@@ -1263,45 +1665,50 @@ def prepare_row_weights(meta, data):
                 raise RuntimeError(
                     f"L{i} one output channel ({k_depth * es}B) does not fit "
                     f"the {cap}B weight partition")
-            # A one-pixel tile cannot fill spare row lanes with more pixels.
-            # Keep 64 output channels and stream its K-major weights in SRAM-
-            # sized K slices instead. Bit 31 marks this interpretation of wpo.
             one_px = ((m.get('tile_h', 0) * m.get('tile_w', 0) <= 1)
                       if m.get('tile_h', 0) > 0
                       else (m.get('out_h', 1) * m.get('out_w', 1) <= 1))
-            kslice = (len(raw) > cap
+            total_auto = (_wgt_total_bytes_a64(oc, k_depth, es, auto_group_ch)
+                          if WGT_ALIGN_64B else len(raw))
+            kslice = (total_auto > cap
                       and one_px
                       and 0 < auto_group_ch <= ROW_LANES
                       and (ROW_LANES * k_depth * es > cap // 2))
-            half_ch = (0 if (len(raw) <= cap or kslice)
+            half_ch = (0 if (total_auto <= cap or kslice)
                        else _try_half_wgt_pingpong(m, k_depth, es, auto_group_ch, cap))
             group_ch = ROW_LANES if kslice else (half_ch if half_ch > 0 else auto_group_ch)
             weights = conv_weights_from_blob(
                 raw, WGT_LAYOUT_OC_MAJOR, oc, kh, kw, ic, dtype)
             blob = conv_weights_to_blob(
-                weights, WGT_LAYOUT_K_MAJOR, lanes=group_ch)
-            group_bytes = group_ch * k_depth * es
+                weights, WGT_LAYOUT_K_MAJOR, lanes=group_ch, align_64b=WGT_ALIGN_64B)
+            group_bytes = (_wgt_group_bytes_64(k_depth, group_ch, es)
+                           if WGT_ALIGN_64B else (group_ch * k_depth * es))
         else:
             expect = oc * kh * kw * es
             if len(raw) != expect:
                 raise RuntimeError(f"L{i} dw weight bytes {len(raw)} != {expect}")
             weights = dw_weights_from_blob(
                 raw, WGT_LAYOUT_OC_MAJOR, oc, kh, kw, dtype)
-            blob = dw_weights_to_blob(weights, WGT_LAYOUT_K_MAJOR)
+            blob = dw_weights_to_blob(
+                weights, WGT_LAYOUT_K_MAJOR, align_64b=WGT_ALIGN_64B, lanes=ROW_LANES)
             group_ch = ROW_LANES
-            group_bytes = ROW_LANES * kh * kw * es
+            group_bytes = (_wgt_group_bytes_64(kh * kw, ROW_LANES, es)
+                           if WGT_ALIGN_64B else (ROW_LANES * kh * kw * es))
             if len(blob) > cap:
                 raise RuntimeError(
                     f"L{i} depthwise blob {len(blob)}B does not fit the {cap}B weight partition")
-        if len(blob) != expect:
+        if (not WGT_ALIGN_64B) and len(blob) != expect:
             raise RuntimeError(f"L{i} transposed to {len(blob)} != {expect}")
-        if len(blob) <= cap:
+        if len(blob) <= cap and not (op != 1 and (kslice or half_ch > 0)):
             packed = blob
             wpo = 0
         else:
-            groups = (oc + group_ch - 1) // group_ch
-            padded = groups * group_bytes
-            packed = blob + bytes(padded - len(blob))
+            if WGT_ALIGN_64B:
+                packed = blob
+            else:
+                groups = (oc + group_ch - 1) // group_ch
+                padded = groups * group_bytes
+                packed = blob + bytes(padded - len(blob))
             wpo = group_bytes // 4
             if op != 1 and kslice:
                 wpo |= 0x80000000
@@ -1316,6 +1723,7 @@ def prepare_row_weights(meta, data):
         if op != 1:
             m['_wgt_lanes'] = group_ch
             m['_wgt_aligned_cap'] = cap
+        m['_wgt_aligned_64b'] = WGT_ALIGN_64B
         if wpo or group_bytes > cap:
             print(f"  L{i} op={op} K-major wpo={wpo} words={len(d['wgt'])} "
                   f"group_ch={group_ch} group={group_bytes}B"
@@ -1644,6 +2052,7 @@ def main():
         m_init['_orig_wpo'] = int(m_init.get('wgt_per_oc_words', 0))
     if args.no_fuse or args.standalone_layer >= 0:
         strip_pre_applied_fusions(meta, data)
+    align_channels_4b(meta, data)
     assign_elastic_wgt_banks(meta)
     untile_sram_resident_layers(meta, args.standalone_layer)
     prepare_row_weights(meta, data)
@@ -1655,6 +2064,8 @@ def main():
         apply_general_fusions(meta, data, args.model)
     if args.standalone_layer < 0 and args.model.startswith('model_'):
         retile_isolated_untiled_for_db(meta, args.model)
+    align_tiles_dma_16b(meta)
+    repack_layer0_pretiled_input(meta, data)
     realign_kmajor_weights(meta, data)
 
     # Check which layers have valid golden data

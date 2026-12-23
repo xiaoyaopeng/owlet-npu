@@ -485,6 +485,8 @@ module npu_compute #(
     reg [5:0]  wst_skip;       // byte offset used by DW weight loader
     reg [2:0]  wst_f_vld;
     reg [1:0]  wst_f_skip [0:2];
+    reg [2:0]  wst_f_off3 [0:2]; // S1: 8-byte chunk index [5:3] within 64B weight beat
+    reg [3:0]  wgt_rd_widx_d1, wgt_rd_widx_d2; // S1: 2-cycle word index for legacy scalar wgt reads
     reg [15:0] wst_f_k    [0:2];
     reg [6:0]  wst_f_c0   [0:2];
     reg [6:0]  wst_f_nch  [0:2];
@@ -1209,12 +1211,15 @@ module npu_compute #(
                              && (dw_init_phase == 2'd2) && (dw_wgt_wait == 2'd2);
     wire [1:0]  dw_wgt_bs16_w = {dw_cnt[0], 1'b0} + dw_wgt_bsel_base;
     wire [1:0]  dw_wgt_bs8_w  = dw_cnt[1:0] + dw_wgt_bsel_base;
+    wire [31:0] wgt_rd_word_w = (`WGT_ALIGN_64B != 0)
+                              ? wgt_rd_data[32*wgt_rd_widx_d2 +: 32]
+                              : wgt_rd_data[31:0];
     wire signed [DATA_W-1:0] dw_wgt_val_w = cfg_int16
-        ? (dw_wgt_bs16_w[1] ? $signed(wgt_rd_data[31:16]) : $signed(wgt_rd_data[15:0]))
-        : ((dw_wgt_bs8_w == 2'd0) ? {{8{wgt_rd_data[7]}},  wgt_rd_data[7:0]}  :
-           (dw_wgt_bs8_w == 2'd1) ? {{8{wgt_rd_data[15]}}, wgt_rd_data[15:8]} :
-           (dw_wgt_bs8_w == 2'd2) ? {{8{wgt_rd_data[23]}}, wgt_rd_data[23:16]} :
-                                    {{8{wgt_rd_data[31]}}, wgt_rd_data[31:24]});
+        ? (dw_wgt_bs16_w[1] ? $signed(wgt_rd_word_w[31:16]) : $signed(wgt_rd_word_w[15:0]))
+        : ((dw_wgt_bs8_w == 2'd0) ? {{8{wgt_rd_word_w[7]}},  wgt_rd_word_w[7:0]}  :
+           (dw_wgt_bs8_w == 2'd1) ? {{8{wgt_rd_word_w[15]}}, wgt_rd_word_w[15:8]} :
+           (dw_wgt_bs8_w == 2'd2) ? {{8{wgt_rd_word_w[23]}}, wgt_rd_word_w[23:16]} :
+                                    {{8{wgt_rd_word_w[31]}}, wgt_rd_word_w[31:24]});
 
     // Stage-3 -> Stage-4 pre-registered gather sample attributes (removes row_slice
     // and 16-bit CARRY4 compare from Stage 4 abuf/avec write-enable and gs_e/gs_left!)
@@ -1302,27 +1307,75 @@ module npu_compute #(
         end
     endfunction
 
-    wire [511:0] wgt_sk_w  = (wrow_wr_sk_w == 2'd0) ? wgt_rd_data
-                           : (wrow_wr_sk_w == 2'd1) ? { 8'd0, wgt_rd_data[511: 8]}
-                           : (wrow_wr_sk_w == 2'd2) ? {16'd0, wgt_rd_data[511:16]}
-                                                    : {24'd0, wgt_rd_data[511:24]};
-    wire [5:0]   wgt_rot_b = cfg_int16 ? {wrow_wr_c0_w[4:0], 1'b0} : wrow_wr_c0_w[5:0];
-    wire [511:0] wgt_aln_w = rotl512_b(wgt_sk_w, wgt_rot_b);
+    // 4-stage 512-bit word left-rotator (S2: CH_ALIGN_4B=1, sh[5:2] only)
+    function [511:0] rotl512_w;
+        input [511:0] din;
+        input [3:0]   sh;
+        reg   [511:0] s0, s1, s2;
+        begin
+            s0        = sh[0] ? {din[479:0], din[511:480]} : din;
+            s1        = sh[1] ? { s0[447:0],  s0[511:448]} : s0;
+            s2        = sh[2] ? { s1[383:0],  s1[511:384]} : s1;
+            rotl512_w = sh[3] ? { s2[255:0],  s2[511:256]} : s2;
+        end
+    endfunction
 
-    wire [511:0] act_sk_w  = (ga_f_skip[4][1:0] == 2'd0) ? act_rd_data
-                           : (ga_f_skip[4][1:0] == 2'd1) ? { 8'd0, act_rd_data[511: 8]}
-                           : (ga_f_skip[4][1:0] == 2'd2) ? {16'd0, act_rd_data[511:16]}
-                                                         : {24'd0, act_rd_data[511:24]};
+    // S1 (WGT_ALIGN_64B=1): power-of-two K-step byte slot (8/16/32/64B; or 128B = 2x64B
+    // beats when INT16 & row_nch > 32) packed inside 64B-aligned weight beats; replaces
+    // 6-stage 512b rotl512_b (~3K LUT) with a tiered ~320-LUT slice mux.
+    wire [7:0]   row_nch_b_w      = cfg_int16 ? {row_nch, 1'b0} : {1'b0, row_nch};
+    wire         row_wgt_2beat_w  = (row_nch_b_w > 8'd64);
+    wire [6:0]   row_wgt_slot_b_w = (row_nch_b_w > 8'd32) ? 7'd64
+                                  : (row_nch_b_w > 8'd16) ? 7'd32
+                                  : (row_nch_b_w > 8'd8)  ? 7'd16
+                                                          : 7'd8;
+    wire [511:0] wgt_aln_w;
+    generate
+        if (`WGT_ALIGN_64B != 0) begin : g_wgt_aln_a64
+            wire [2:0] wsl = wst_f_off3[2];
+            genvar wb_i;
+            for (wb_i = 0; wb_i < 64; wb_i = wb_i + 1) begin : g_wby
+                if (wb_i >= 32) begin : g_hi32
+                    assign wgt_aln_w[8*wb_i +: 8] = wgt_rd_data[8*wb_i +: 8];
+                end else if (wb_i >= 16) begin : g_mid16
+                    assign wgt_aln_w[8*wb_i +: 8] = wsl[2]
+                        ? wgt_rd_data[8*(wb_i + 32) +: 8]
+                        : wgt_rd_data[8*wb_i        +: 8];
+                end else if (wb_i >= 8) begin : g_mid8
+                    assign wgt_aln_w[8*wb_i +: 8] =
+                        (wsl[2:1] == 2'd0) ? wgt_rd_data[8*wb_i        +: 8] :
+                        (wsl[2:1] == 2'd1) ? wgt_rd_data[8*(wb_i + 16) +: 8] :
+                        (wsl[2:1] == 2'd2) ? wgt_rd_data[8*(wb_i + 32) +: 8] :
+                                             wgt_rd_data[8*(wb_i + 48) +: 8];
+                end else begin : g_lo8
+                    assign wgt_aln_w[8*wb_i +: 8] = wgt_rd_data[8*{wsl, wb_i[2:0]} +: 8];
+                end
+            end
+        end else begin : g_wgt_aln_generic
+            // Fold 0..3-byte right-skip directly into the 6-stage cyclic left-rotator:
+            // every written byte satisfies (byte_idx + skip < 64), so rotl(din, rot - skip)
+            // is bit-exact for all enabled lanes and eliminates two 512-bit 4:1 skip muxes.
+            wire [5:0] wgt_rot_b = (cfg_int16 ? {wrow_wr_c0_w[4:0], 1'b0} : wrow_wr_c0_w[5:0])
+                                 - {4'd0, wrow_wr_sk_w};
+            assign wgt_aln_w = rotl512_b(wgt_rd_data, wgt_rot_b);
+        end
+    endgenerate
+
     wire [5:0]   act_rot_b_base = cfg_int16 ? {gs_dst0_w[4:0], 1'b0} : gs_dst0_w[5:0];
 `ifdef TARGET_FPGA_XILINX
     // Fuse the 8-byte chunk rotation by pb=gs_dst0_w[9:7] directly into rotl512_b
     // for Conv (!row_dw) writes to the 16-BRAM abuf_mem (0 extra LUTs for blk0).
-    wire [5:0]   act_rot_b = row_dw ? act_rot_b_base
-                           : {(act_rot_b_base[5:3] + gs_dst0_w[9:7]), act_rot_b_base[2:0]};
+    wire [5:0]   act_rot_b_pre  = row_dw ? act_rot_b_base
+                                : {(act_rot_b_base[5:3] + gs_dst0_w[9:7]), act_rot_b_base[2:0]};
 `else
-    wire [5:0]   act_rot_b = act_rot_b_base;
+    wire [5:0]   act_rot_b_pre  = act_rot_b_base;
 `endif
-    wire [511:0] act_aln_w = rotl512_b(act_sk_w, act_rot_b);
+    wire [5:0]   act_rot_b      = (`CH_ALIGN_4B != 0)
+                                ? {act_rot_b_pre[5:2], 2'b00}
+                                : (act_rot_b_pre - {4'd0, ga_f_skip[4][1:0]});
+    wire [511:0] act_aln_w      = (`CH_ALIGN_4B != 0)
+                                ? rotl512_w(act_rd_data, act_rot_b_pre[5:2])
+                                : rotl512_b(act_rd_data, act_rot_b);
     wire signed [DATA_W-1:0] act_pad_val_w = cfg_int16
         ? $signed(cfg_in_zp) : {{8{cfg_in_zp[7]}}, cfg_in_zp[7:0]};
 
@@ -2346,13 +2399,32 @@ module npu_compute #(
         end
     endfunction
 
+    // S2 (CH_ALIGN_4B=1): 5-stage 1024->512-bit word right-shifter (drops 1B/2B stages)
+    function [511:0] shr1024to512_w;
+        input [1023:0] din;
+        input [4:0]    sh;
+        reg [991:0] s4;
+        reg [735:0] s3;
+        reg [607:0] s2;
+        reg [543:0] s1;
+        begin
+            s4 = sh[4] ? {480'd0, din[1023:512]} : din[991:0];
+            s3 = sh[3] ? s4[991:256]             : s4[735:0];
+            s2 = sh[2] ? s3[735:128]             : s3[607:0];
+            s1 = sh[1] ? s2[607:64]              : s2[543:0];
+            shr1024to512_w = sh[0] ? s1[543:32]  : s1[511:0];
+        end
+    endfunction
+
     wire [8:0]   obuf_snbytes_w = cfg_int16 ? ({2'd0, ppu_nch} << 1) : {2'd0, ppu_nch};
     wire [6:0]   ppu_slot_bytes_w = (row_pix_sh == 3'd1) ? (cfg_int16 ? 7'd64 : 7'd32)
                                   : (row_pix_sh == 3'd2) ? (cfg_int16 ? 7'd32 : 7'd16)
                                   : (row_pix_sh == 3'd3) ? (cfg_int16 ? 7'd16 : 7'd8)
                                                          : obuf_snbytes_w[6:0];
     wire [6:0]   obuf_rsh_w     = row_scatter ? scatter_srcb_r : ob_i[6:0];
-    wire [511:0] obuf_sh512_w   = shr1024to512_b(obuf, obuf_rsh_w);
+    wire [511:0] obuf_sh512_w   = (`CH_ALIGN_4B != 0)
+                                ? shr1024to512_w(obuf, obuf_rsh_w[6:2])
+                                : shr1024to512_b(obuf, obuf_rsh_w);
 
     // ─── Shared 16-Lane 33-bit 5-Stage Rounding Right-Shifter (Add/Mul/Concat) ───
     // Replaces 34 parallel 6-stage shifters (16xA + 16xB vector + 1xA + 1xB scalar)
@@ -2514,7 +2586,8 @@ module npu_compute #(
     wire [511:0] wb_sh_in_w  = { (wb_is_dw_w ? 384'd0 : sc_m512_w[511:128]),
                                  (wb_is_dw_w ? dw_packed_128_w : sc_m512_w[127:0]) };
     wire [1:0]   wb_sh_amt_w = wb_is_dw_w ? dw_boff_lo2_w : sc_sboff_w;
-    wire [511:0] wb_sh_out_w = (wb_sh_amt_w == 2'd0) ? wb_sh_in_w
+    wire [511:0] wb_sh_out_w = (`CH_ALIGN_4B != 0) ? wb_sh_in_w
+                             : (wb_sh_amt_w == 2'd0) ? wb_sh_in_w
                              : (wb_sh_amt_w == 2'd1) ? {wb_sh_in_w[503:0],  8'd0}
                              : (wb_sh_amt_w == 2'd2) ? {wb_sh_in_w[495:0], 16'd0}
                                                      : {wb_sh_in_w[487:0], 24'd0};
@@ -2552,8 +2625,9 @@ module npu_compute #(
     wire wb_from_obuf_w  = (state == S_ADD_VEC_WB) || (state == S_RSZ_VEC_WB);
     wire wb_from_cap_w   = pv_wb_last_w || row_cap_fast_wr_w;
     wire wb_from_shift_w = wb_is_dw_w || wb_is_scatter_w;
-    wire wb_from_pk_w    = !obuf_is_row_cap_w && row_drain && !row_scatter
-                        && (pk_pwrote_w || (pk_pdone_w && ppu_last && (pk_pnpos_w != 2'd0)));
+    wire wb_from_pk_w    = (`CH_ALIGN_4B != 0) ? 1'b0
+                        : (!obuf_is_row_cap_w && row_drain && !row_scatter
+                           && (pk_pwrote_w || (pk_pdone_w && ppu_last && (pk_pnpos_w != 2'd0))));
     wire wb_wide_en_w    = wb_from_obuf_w || wb_from_cap_w || wb_from_shift_w;
 
     always @(posedge clk) begin
@@ -3075,6 +3149,8 @@ module npu_compute #(
             wst_ic <= 7'd0;
             wst_kend <= 16'd0;
             wst_f_kend <= 3'd0;
+            wst_f_off3[0] <= 3'd0; wst_f_off3[1] <= 3'd0; wst_f_off3[2] <= 3'd0;
+            wgt_rd_widx_d1 <= 4'd0; wgt_rd_widx_d2 <= 4'd0;
             row_ki <= 16'd0;
             row_kc0 <= 16'd0;
             mac_koff_r <= 11'd0;
@@ -3359,14 +3435,19 @@ module npu_compute #(
             // old full-layer scatter into registers is gone. Same two-stage
             // pipeline as the gather: request every cycle, sample two later.
             // ══════════════════════════════════════════════════════════════
+            wgt_rd_widx_d2 <= wgt_rd_widx_d1;
+            wgt_rd_widx_d1 <= wgt_rd_addr[3:0];
+
             wst_f_vld[2]  <= wst_f_vld[1];
             wst_f_skip[2] <= wst_f_skip[1];
+            wst_f_off3[2] <= wst_f_off3[1];
             wst_f_k[2]    <= wst_f_k[1];
             wst_f_c0[2]   <= wst_f_c0[1];
             wst_f_nch[2]  <= wst_f_nch[1];
             wst_f_kend[2] <= wst_f_kend[1];
             wst_f_vld[1]  <= wst_f_vld[0];
             wst_f_skip[1] <= wst_f_skip[0];
+            wst_f_off3[1] <= wst_f_off3[0];
             wst_f_k[1]    <= wst_f_k[0];
             wst_f_c0[1]   <= wst_f_c0[0];
             wst_f_nch[1]  <= wst_f_nch[0];
@@ -3377,21 +3458,44 @@ module npu_compute #(
             if (wst_on) begin : row_wgt_issue
                 if (wiss_go_w) begin
                     wgt_rd_en     <= 1'b1;
-                    wgt_rd_addr   <= wgt_base + wst_iss_byte[WGT_ADDR_W+1:2];
-                    wst_f_vld[0]  <= 1'b1;
-                    wst_f_skip[0] <= wiss_boff_w;
-                    wst_f_k[0]    <= wst_ik;
-                    wst_f_c0[0]   <= wst_ic;
-                    wst_f_nch[0]  <= wiss_take_ch_w;
-                    wst_f_kend[0] <= wiss_kend_w;
-                    wst_iss_byte  <= wst_iss_byte + {24'd0, wiss_take_b_w};
-                    if (wiss_kend_w) begin
-                        wst_ic       <= 7'd0;
-                        wst_rem_ch_r <= row_nch;
-                        wst_ik       <= wst_ik + 16'd1;
+                    if (`WGT_ALIGN_64B != 0) begin
+                        wgt_rd_addr   <= {wgt_base[WGT_ADDR_W-1:4] + wst_iss_byte[WGT_ADDR_W+1:6], 4'd0};
+                        wst_f_vld[0]  <= 1'b1;
+                        wst_f_skip[0] <= 2'd0;
+                        wst_f_off3[0] <= row_wgt_2beat_w ? 3'd0 : wst_iss_byte[5:3];
+                        wst_f_k[0]    <= wst_ik;
+                        wst_f_c0[0]   <= wst_ic;
+                        wst_iss_byte  <= wst_iss_byte + {25'd0, row_wgt_slot_b_w};
+                        if (row_wgt_2beat_w && (wst_ic == 7'd0)) begin
+                            wst_f_nch[0]  <= 7'd32;
+                            wst_f_kend[0] <= 1'b0;
+                            wst_ic        <= 7'd32;
+                            wst_rem_ch_r  <= row_nch - 7'd32;
+                        end else begin
+                            wst_f_nch[0]  <= wst_rem_ch_r;
+                            wst_f_kend[0] <= 1'b1;
+                            wst_ic        <= 7'd0;
+                            wst_rem_ch_r  <= row_nch;
+                            wst_ik        <= wst_ik + 16'd1;
+                        end
                     end else begin
-                        wst_ic       <= wst_ic + wiss_avail_ch_w;
-                        wst_rem_ch_r <= wst_rem_ch_r - wiss_avail_ch_w;
+                        wgt_rd_addr   <= wgt_base + wst_iss_byte[WGT_ADDR_W+1:2];
+                        wst_f_vld[0]  <= 1'b1;
+                        wst_f_skip[0] <= wiss_boff_w;
+                        wst_f_off3[0] <= 3'd0;
+                        wst_f_k[0]    <= wst_ik;
+                        wst_f_c0[0]   <= wst_ic;
+                        wst_f_nch[0]  <= wiss_take_ch_w;
+                        wst_f_kend[0] <= wiss_kend_w;
+                        wst_iss_byte  <= wst_iss_byte + {24'd0, wiss_take_b_w};
+                        if (wiss_kend_w) begin
+                            wst_ic       <= 7'd0;
+                            wst_rem_ch_r <= row_nch;
+                            wst_ik       <= wst_ik + 16'd1;
+                        end else begin
+                            wst_ic       <= wst_ic + wiss_avail_ch_w;
+                            wst_rem_ch_r <= wst_rem_ch_r - wiss_avail_ch_w;
+                        end
                     end
                 end else
                     wgt_rd_en <= 1'b0;
@@ -3404,25 +3508,53 @@ module npu_compute #(
             // Depthwise weight load: 1 beat per cycle pipelined via wst_f_*.
             if (dwl_on) begin : row_dw_wgt
                 wgt_rd_en     <= 1'b1;
-                wgt_rd_addr   <= wgt_base + dwl_boff_w[WGT_ADDR_W+1:2];
-                wst_f_vld[0]  <= 1'b1;
-                wst_f_skip[0] <= dwl_iss_b2_w;
-                wst_f_k[0]    <= dwl_tap;
-                wst_f_c0[0]   <= wst_ic;
-                wst_f_nch[0]  <= dwl_iss_take_ch;
-                wst_f_kend[0] <= dwl_iss_kend_w;
-                if (dwl_iss_kend_w) begin
-                    wst_ic       <= 7'd0;
-                    wst_rem_ch_r <= row_nch;
-                    if (dwl_tap + 16'd1 >= row_klen)
-                        dwl_on <= 1'b0;
-                    else begin
-                        dwl_tap       <= dwl_tap + 16'd1;
-                        dwl_tap_inc_r <= dwl_tap_inc_r + {16'd0, cfg_in_c};
+                if (`WGT_ALIGN_64B != 0) begin
+                    wgt_rd_addr   <= {wgt_base[WGT_ADDR_W-1:4] + dwl_tap_inc_r[WGT_ADDR_W+1:6], 4'd0};
+                    wst_f_vld[0]  <= 1'b1;
+                    wst_f_skip[0] <= 2'd0;
+                    wst_f_off3[0] <= row_wgt_2beat_w ? 3'd0 : dwl_tap_inc_r[5:3];
+                    wst_f_k[0]    <= dwl_tap;
+                    wst_f_c0[0]   <= wst_ic;
+                    if (row_wgt_2beat_w && (wst_ic == 7'd0)) begin
+                        wst_f_nch[0]  <= 7'd32;
+                        wst_f_kend[0] <= 1'b0;
+                        wst_ic        <= 7'd32;
+                        wst_rem_ch_r  <= row_nch - 7'd32;
+                        dwl_tap_inc_r <= dwl_tap_inc_r + 32'd64;
+                    end else begin
+                        wst_f_nch[0]  <= wst_rem_ch_r;
+                        wst_f_kend[0] <= 1'b1;
+                        wst_ic        <= 7'd0;
+                        wst_rem_ch_r  <= row_nch;
+                        if (dwl_tap + 16'd1 >= row_klen)
+                            dwl_on <= 1'b0;
+                        else begin
+                            dwl_tap       <= dwl_tap + 16'd1;
+                            dwl_tap_inc_r <= dwl_tap_inc_r + {25'd0, row_wgt_slot_b_w};
+                        end
                     end
                 end else begin
-                    wst_ic       <= wst_ic + dwl_iss_avail_ch;
-                    wst_rem_ch_r <= wst_rem_ch_r - dwl_iss_avail_ch;
+                    wgt_rd_addr   <= wgt_base + dwl_boff_w[WGT_ADDR_W+1:2];
+                    wst_f_vld[0]  <= 1'b1;
+                    wst_f_skip[0] <= dwl_iss_b2_w;
+                    wst_f_off3[0] <= 3'd0;
+                    wst_f_k[0]    <= dwl_tap;
+                    wst_f_c0[0]   <= wst_ic;
+                    wst_f_nch[0]  <= dwl_iss_take_ch;
+                    wst_f_kend[0] <= dwl_iss_kend_w;
+                    if (dwl_iss_kend_w) begin
+                        wst_ic       <= 7'd0;
+                        wst_rem_ch_r <= row_nch;
+                        if (dwl_tap + 16'd1 >= row_klen)
+                            dwl_on <= 1'b0;
+                        else begin
+                            dwl_tap       <= dwl_tap + 16'd1;
+                            dwl_tap_inc_r <= dwl_tap_inc_r + {16'd0, cfg_in_c};
+                        end
+                    end else begin
+                        wst_ic       <= wst_ic + dwl_iss_avail_ch;
+                        wst_rem_ch_r <= wst_rem_ch_r - dwl_iss_avail_ch;
+                    end
                 end
             end
 
@@ -4220,7 +4352,13 @@ module npu_compute #(
                         else
                             wgt_base <= cfg_wgt_base + ((oc_kd_prod << COL_W) >> 2);
                     end else if (cfg_op_type == 8'd1)
-                        wgt_base <= cfg_wgt_base;
+                        wgt_base <= (`WGT_ALIGN_64B != 0)
+                                  ? (cfg_wgt_base + (cfg_int16
+                                        ? ((dw_grp_ntap_acc << 5) >> COL_W)
+                                        : ((dw_grp_ntap_acc << 4) >> COL_W)))
+                                  : cfg_wgt_base;
+                    else if (`WGT_ALIGN_64B != 0)
+                        wgt_base <= cfg_wgt_base + (oc_kd_prod << 4);
                     else if (cfg_int16)
                         wgt_base <= cfg_wgt_base + ((oc_kd_prod << row_group_sh) >> 1);
                     else
@@ -4743,7 +4881,13 @@ module npu_compute #(
                         tile_ow_r <= 16'd0;
                         tile_oh_r <= 16'd0;
                         oc_group <= oc_group + 1'b1;
-                        oc_kd_acc <= oc_kd_acc + {16'd0, k_depth};
+                        if (`WGT_ALIGN_64B != 0 && use_row && cfg_op_type != 8'd1) begin : oc_kd_a64_gm
+                            reg [3:0] fsh;
+                            fsh = (({1'b0, row_group_sh} + {3'd0, cfg_int16}) < 4'd3)
+                                ? 4'd3 : ({1'b0, row_group_sh} + {3'd0, cfg_int16});
+                            oc_kd_acc <= oc_kd_acc + (((({16'd0, k_depth} << fsh) + 32'd63) >> 6));
+                        end else
+                            oc_kd_acc <= oc_kd_acc + {16'd0, k_depth};
                         dw_grp_ntap_acc <= dw_grp_ntap_acc + ({16'd0, ntap_cfg} << COL_W);
                         tile_done_r <= 1'b1;
                         oc_group_done <= 1'b1;
@@ -4753,7 +4897,13 @@ module npu_compute #(
                     state <= S_TILE_NEXT;
                 end else begin
                     oc_group <= oc_group + 1;
-                    oc_kd_acc <= oc_kd_acc + {16'd0, k_depth};
+                    if (`WGT_ALIGN_64B != 0 && use_row && cfg_op_type != 8'd1) begin : oc_kd_a64_nm
+                        reg [3:0] fsh;
+                        fsh = (({1'b0, row_group_sh} + {3'd0, cfg_int16}) < 4'd3)
+                            ? 4'd3 : ({1'b0, row_group_sh} + {3'd0, cfg_int16});
+                        oc_kd_acc <= oc_kd_acc + (((({16'd0, k_depth} << fsh) + 32'd63) >> 6));
+                    end else
+                        oc_kd_acc <= oc_kd_acc + {16'd0, k_depth};
                     dw_grp_ntap_acc <= dw_grp_ntap_acc + ({16'd0, ntap_cfg} << COL_W);
                     if (cfg_op_type == 8'd1 && dw_stream) begin
                         dw_ch_idx <= 16'd0;
@@ -6188,7 +6338,7 @@ module npu_compute #(
                 end else begin
                     begin : add_b_ext_blk
                         reg [31:0] b_word;
-                        b_word = is_mul_bcast ? wgt_rd_data[31:0] : act_rd_data[31:0];
+                        b_word = is_mul_bcast ? wgt_rd_word_w : act_rd_data[31:0];
                         if (cfg_int16) begin
                             case (act_byte_sel[1])
                                 1'b0: add_val_b <= $signed(b_word[15:0]);

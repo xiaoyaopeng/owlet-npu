@@ -323,47 +323,140 @@ def pack_model(layers: list, weight_data: bytes, output_path: str):
 
 # ─── Weight blob serialization ───
 
-def conv_weights_to_blob(w, layout, lanes=MAC_LANES):
-    """Serialize dense conv weights [OC][KH][KW][IC] to the on-chip blob."""
+def wgt_slot_bytes(nch: int, elem_bytes: int) -> int:
+    """S1 (WGT_ALIGN_64B=1) power-of-two K-step byte slot in {8, 16, 32, 64, 128}."""
+    raw = nch * elem_bytes
+    if raw > 64:
+        return 128
+    if raw > 32:
+        return 64
+    if raw > 16:
+        return 32
+    if raw > 8:
+        return 16
+    return 8
+
+
+def wgt_group_bytes_64(k_depth: int, nch: int, elem_bytes: int) -> int:
+    """S1 64B-aligned byte size of one K-major OC/DW group."""
+    raw = k_depth * wgt_slot_bytes(nch, elem_bytes)
+    return ((raw + 63) // 64) * 64
+
+
+def conv_weights_to_blob(w, layout, lanes=MAC_LANES, align_64b=False):
+    """Serialize dense conv weights [OC][KH][KW][IC] to the on-chip blob.
+
+    When align_64b=True (S1 / WGT_ALIGN_64B=1), each K-step is padded to a
+    power-of-two byte slot in {8, 16, 32, 64, 128} and each OC group is
+    zero-padded to a 64B boundary so every group starts at a 64B address.
+    """
     if layout == WGT_LAYOUT_OC_MAJOR:
         return w.tobytes()
     oc = w.shape[0]
+    eb = w.dtype.itemsize
     flat = w.reshape(oc, -1)
+    k_depth = flat.shape[1]
     parts = []
     for g in range(0, oc, lanes):
         # [G][k_depth] -> [k_depth][G]: tap k's lanes become contiguous.
-        parts.append(flat[g:g + lanes].T.copy().tobytes())
+        blk = flat[g:g + lanes].T.copy()
+        if not align_64b:
+            parts.append(blk.tobytes())
+        else:
+            gw = blk.shape[1]
+            slot_b = wgt_slot_bytes(gw, eb)
+            slot_e = slot_b // eb
+            if slot_e > gw:
+                padded = np.zeros((k_depth, slot_e), dtype=w.dtype)
+                padded[:, :gw] = blk
+                raw = padded.tobytes()
+            else:
+                raw = blk.tobytes()
+            rem = len(raw) & 63
+            if rem:
+                raw += bytes(64 - rem)
+            parts.append(raw)
     return b''.join(parts)
 
 
-def conv_weights_from_blob(blob, layout, oc, kh, kw, ic, dtype, lanes=MAC_LANES):
+def conv_weights_from_blob(blob, layout, oc, kh, kw, ic, dtype, lanes=MAC_LANES,
+                           align_64b=False):
     """Inverse of conv_weights_to_blob; returns [OC][KH][KW][IC]."""
     arr = np.frombuffer(blob, dtype=dtype)
     if layout == WGT_LAYOUT_OC_MAJOR:
         return arr.reshape(oc, kh, kw, ic)
     k_depth = kh * kw * ic
+    eb = np.dtype(dtype).itemsize
     out = np.empty((oc, k_depth), dtype=dtype)
     off = 0
     for g in range(0, oc, lanes):
         gw = min(lanes, oc - g)
-        out[g:g + gw] = arr[off:off + gw * k_depth].reshape(k_depth, gw).T
-        off += gw * k_depth
+        if not align_64b:
+            out[g:g + gw] = arr[off:off + gw * k_depth].reshape(k_depth, gw).T
+            off += gw * k_depth
+        else:
+            slot_b = wgt_slot_bytes(gw, eb)
+            slot_e = slot_b // eb
+            grp_e = wgt_group_bytes_64(k_depth, gw, eb) // eb
+            out[g:g + gw] = arr[off:off + k_depth * slot_e].reshape(k_depth, slot_e)[:, :gw].T
+            off += grp_e
     return out.reshape(oc, kh, kw, ic)
 
 
-def dw_weights_to_blob(w, layout):
-    """Serialize depthwise weights [C][KH][KW] to the on-chip blob."""
+def dw_weights_to_blob(w, layout, align_64b=False, lanes=MAC_LANES):
+    """Serialize depthwise weights [C][KH][KW] to the on-chip blob.
+
+    When align_64b=True (S1 / WGT_ALIGN_64B=1), channels are grouped by `lanes`
+    (ROW_N=64), each tap uses wgt_slot_bytes(gw, eb), and each group is padded
+    to a 64B boundary.
+    """
     if layout == WGT_LAYOUT_OC_MAJOR:
         return w.tobytes()
-    return w.transpose(1, 2, 0).copy().tobytes()
+    if not align_64b:
+        return w.transpose(1, 2, 0).copy().tobytes()
+    ch, kh, kw = w.shape
+    eb = w.dtype.itemsize
+    taps = kh * kw
+    flat = w.reshape(ch, taps)
+    parts = []
+    for g in range(0, ch, lanes):
+        blk = flat[g:g + lanes].T.copy()  # [taps][gw]
+        gw = blk.shape[1]
+        slot_b = wgt_slot_bytes(gw, eb)
+        slot_e = slot_b // eb
+        if slot_e > gw:
+            padded = np.zeros((taps, slot_e), dtype=w.dtype)
+            padded[:, :gw] = blk
+            raw = padded.tobytes()
+        else:
+            raw = blk.tobytes()
+        rem = len(raw) & 63
+        if rem:
+            raw += bytes(64 - rem)
+        parts.append(raw)
+    return b''.join(parts)
 
 
-def dw_weights_from_blob(blob, layout, ch, kh, kw, dtype):
+def dw_weights_from_blob(blob, layout, ch, kh, kw, dtype, align_64b=False,
+                         lanes=MAC_LANES):
     """Inverse of dw_weights_to_blob; returns [C][KH][KW]."""
     arr = np.frombuffer(blob, dtype=dtype)
     if layout == WGT_LAYOUT_OC_MAJOR:
         return arr.reshape(ch, kh, kw)
-    return arr.reshape(kh, kw, ch).transpose(2, 0, 1)
+    if not align_64b:
+        return arr.reshape(kh, kw, ch).transpose(2, 0, 1)
+    eb = np.dtype(dtype).itemsize
+    taps = kh * kw
+    out = np.empty((ch, taps), dtype=dtype)
+    off = 0
+    for g in range(0, ch, lanes):
+        gw = min(lanes, ch - g)
+        slot_b = wgt_slot_bytes(gw, eb)
+        slot_e = slot_b // eb
+        grp_e = wgt_group_bytes_64(taps, gw, eb) // eb
+        out[g:g + gw] = arr[off:off + taps * slot_e].reshape(taps, slot_e)[:, :gw].T
+        off += grp_e
+    return out.reshape(ch, kh, kw)
 
 
 def conv_group_base_elems(group, k_depth, lanes=MAC_LANES):

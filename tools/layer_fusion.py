@@ -404,7 +404,8 @@ def _collect_referenced(layers, must_store_indices=None) -> set:
 
 
 def apply_super_block_fusion(layers, profile: HWConfig = None,
-                             must_store_indices=None) -> List[tuple]:
+                             must_store_indices=None,
+                             dma_align_16b: bool = False) -> List[tuple]:
     """Detect and mark general INT8 stride-1 Conv1x1 -> DW3x3 -> Conv1x1 super-blocks.
 
     Works identically on LayerConfig instances (in onnx_converter) and metadata
@@ -509,9 +510,13 @@ def apply_super_block_fusion(layers, profile: HWConfig = None,
         # by apply_untiled_sram_fusion).
         p0_untiled = max(h * w * in_c, h * w * mid_c)
         p1_untiled = max(h * w * mid_c, (2 if has_add else 1) * h * w * out_c)
-        wgt_words = ((in_c * mid_c + 3) // 4
-                     + (9 * mid_c + 3) // 4
-                     + (mid_c * out_c + 3) // 4)
+        wgt_words_raw = ((in_c * mid_c + 3) // 4
+                         + (9 * mid_c + 3) // 4
+                         + (mid_c * out_c + 3) // 4)
+        wgt_words_desc = (((int(_lf_get(a, 'dma_wgt_size', 0)) + 3) // 4)
+                          + ((int(_lf_get(b, 'dma_wgt_size', 0)) + 3) // 4)
+                          + ((int(_lf_get(c, 'dma_wgt_size', 0)) + 3) // 4))
+        wgt_words = max(wgt_words_raw, wgt_words_desc)
         super_wgt_bytes = wgt_words * 4
         wgt_cands = _lf_wgt_cands(profile, super_wgt_bytes, 'conv')
 
@@ -556,6 +561,22 @@ def apply_super_block_fusion(layers, profile: HWConfig = None,
                         tiles_w = (w + tw - 1) // tw
                         if (tiles_w - 1) * tw >= w:
                             continue
+                        if dma_align_16b:
+                            # Super-block expanded SRAM tiles always prepend a 1-pixel
+                            # left halo (in_c bytes), so in_c must be 16B-aligned even
+                            # for single-column (tiles_w==1) super-blocks.
+                            last_tw = w - (tiles_w - 1) * tw
+                            if (in_c & 15) or ((w * in_c) & 15) or ((w * out_c) & 15):
+                                continue
+                            if ((th * tw * out_c) & 15) or ((th * tw * in_c) & 15):
+                                continue
+                            if tiles_w > 1:
+                                if (((tw * in_c) & 15) or ((tw * out_c) & 15)
+                                        or ((last_tw * in_c) & 15) or ((last_tw * out_c) & 15)):
+                                    continue
+                            else:
+                                if ((th * w * in_c) & 15) or ((th * w * out_c) & 15):
+                                    continue
                         s2_out_aligned = ((th * tw * out_c + 3) // 4) * 4
                         ifm_peak = max((th + 2) * (tw + 2) * in_c,
                                        th * tw * mid_c,

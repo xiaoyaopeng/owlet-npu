@@ -145,16 +145,30 @@ Yosys 0.65 全芯片零黑盒映射至 Xilinx 7-Series 器件原语（`32b WB`�
 | **`CARRY4` / `MUXF7` / `MUXF8`** | `9,024` / `35,140` / `5,789` | — |
 | **Logic LUTs（`LUT1..6` / Yosys Est. LCs）** | `368,574` / `313,080` | 逐模块分解与中端器件 LUT 优化路径见 [`soc/fpga/README_zc706_bringup.md`](../soc/fpga/README_zc706_bringup.md) |
 
+### 5.3 Vivado 2025.2 XC7Z045（80 MHz）全芯片 `synth_design + opt_design` 实测
+
+目标板卡：ZC706（`xc7z045ffg900-2`，`218,600` LUT / `545` BRAM / `900` DSP），`128-bit AXI4` + LiteX VexRiscv SoC，启用永久架构对齐规范 **S1 + S2 + S4**（`WGT_ALIGN_64B=1 CH_ALIGN_4B=1 DMA_ALIGN_16B=1`）：
+
+| 配置 | 全芯片 Slice LUTs | `npu_top` LUTs | `u_act_pool` | `u_compute` | `u_dma_rd/wr` | `MUXF8` | BRAM / DSP | 80 MHz WNS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 基线（`PPU_LANES=16`，未启 S1/S2/S4） | `108,232` (`49.51%`) | `98,825` | `17,286` | `51,444` | `3,682 / 1,669` | `1,311` | `235 / 148` | `+1.425 ns` |
+| **`zc706_perf`（`PPU_LANES=16`，S1+S2+S4）** | **`96,893` (`44.32%`)** | **`87,418` (`-11.5%`)** | **`10,450` (`-39.5%`)** | **`48,898`** | **`1,383 / 1,377`** | **`187` (`-85.7%`)** | `235 / 148` | **`+1.425 ns`** |
+| **`zc706_compact`（`PPU_LANES=8`，S1+S2+S4）** | **`91,046` (`41.65%`)** | **`81,364` (`-17.7%`)** | **`10,419`** | **`46,988`** | **`1,382 / 1,363`** | **`188`** | `235 / 116` | **`+1.425 ns`** |
+
 ---
 
-## 6. 编译期参数化配置（SRAM 容量与外部 DMA 总线）
+## 6. 编译期参数化配置与长期对齐规范（S1 / S2 / S4）
 
 修改硬件片上存储预算或外部主存接口规格只需通过编译宏 / 工具链参数统一配置：
 1. **片上 SRAM 容量**：修改 `rtl/include/npu_defines.vh`（或编译参数 `-DIFM_KB=... -DOFM_KB=... -DWGT_KB=... -DPARAM_KB=...`）与 `tools/hw_config.py` 中的对应容量；
 2. **外部 DMA 总线位宽与协议**：
-   - `DMA_BUS_WIDTH`：`32`（默认）、`64` 或 `128`（控制 DMA 数据位宽与片上 SRAM Port A 写入位宽，硬件自动处理任意 4B 对齐起止地址与字节/字写掩码）；
-   - `DMA_BUS_PROTO`：`0` = Wishbone-B4 Master（默认），`1` / `-DDMA_AXI4` = AXI4 `INCR` 突发主接口（经 `npu_wb_to_axi4` 输出标准 `m_axi_*` 端口；`128-bit AXI4` 全芯片 Yosys 通用综合为 `48,945` cells，较默认 `32-bit WB` 仅增加 `+2.76%`）；
+   - `DMA_BUS_WIDTH`：`32`（默认）、`64` 或 `128`（控制 DMA 数据位宽与片上 SRAM Port A 写入位宽）；
+   - `DMA_BUS_PROTO`：`0` = Wishbone-B4 Master（默认），`1` / `-DDMA_AXI4` = AXI4 `INCR` 突发主接口（经 `npu_wb_to_axi4` 输出标准 `m_axi_*` 端口）；
    - LiteX SoC 仿真与 ZC706 FPGA 目标均可通过 `DMA_BUS_WIDTH=32|64|128` 一键切换“32-bit CPU 控制总线 + 宽口主存数据总线”双层架构。
+3. **长期架构对齐规范（默认全部开启，可按宏关闭回退兼容旧测试）**：
+   - **S1（`WGT_ALIGN_64B = 1`）**：K-major 权重每组起始地址按 `64B` 对齐，每 K 步槽宽取 2 的幂次（`8 / 16 / 32 / 64B`，INT16 且 `nch > 32` 时拆 2 拍 `64B`）；消除 `npu_act_pool` 权重分区跨 Bank 拼接与 512-bit 读旋转器，并将 `npu_compute` 权重 6 级字节桶形移位器替换为分级切片 mux。
+   - **S2（`CH_ALIGN_4B = 1`）**：所有层激活与输出通道步长满足 `C * elem_bytes % 4 == 0`（RGB 3 通道输入层由工具链在首层自动补零至 `4` 通道）；消除 `npu_compute` 激活读、输出回写与 pack 路径的全部字节级旋转/移位器，降级为 32-bit 字级对齐。
+   - **S4（`DMA_ALIGN_16B = 1`）**：`128-bit` 模式下外部 DMA 起始地址、SRAM 读写地址、行长及 2D 行距均满足 `16B` 对齐（`tiles_w == 1` 单列条带自动走 1D 连续突发写回）；消除 `npu_dma` 的 `PRE_ROT_A` / 224-bit 4:1 写拼接器及 `npu_act_pool` / `npu_sram_wide` 的 Port-A 跨 Bank 与子字旋转器。
 
 ---
 

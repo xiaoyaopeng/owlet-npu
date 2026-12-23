@@ -36,7 +36,9 @@ module npu_act_pool #(
     parameter SHARED_B_WR    = 0, // 1 = p0_b_we and p1_b_we are mutually exclusive and share p0_b_wdata* (cuts 1x 512b rotator + 10x 512b mux)
     parameter SHARED_A_WR    = 0, // 1 = p0/p1/p2 Port A writes are mutually exclusive and share p0_a_wdata (hoists 1x 128b rotator for all 160 sub-banks)
     parameter PRE_ROT_A      = 0, // 1 = p0_a_wdata is already pre-rotated by a_addr[1:0] at DMA FF output (0 LUTs before 160 BRAM DIBDI pins)
-    parameter NO_SCALAR_B_WR = 0  // 1 = all Port B writes use non-zero b_wmask + b_wdata_wide (drops 512b wr_scalar mux)
+    parameter NO_SCALAR_B_WR = 0, // 1 = all Port B writes use non-zero b_wmask + b_wdata_wide (drops 512b wr_scalar mux)
+    parameter WGT_ALIGN_64B  = `WGT_ALIGN_64B, // 1 = S1: p2 Port-B reads are 64B (16-word) aligned (drops p2 rotr512_w + p2 straddle)
+    parameter DMA_ALIGN_16B  = `DMA_ALIGN_16B  // 1 = S4: Port-A 128b accesses are 16B (4-word) aligned (drops Port-A straddle + sub-bank adders)
 )(
     input  wire                     clk,
     input  wire                     rst_n,
@@ -99,6 +101,8 @@ module npu_act_pool #(
 `else
     localparam USE_EXT_ROT  = 0;
 `endif
+    localparam USE_WGT_A64  = USE_EXT_ROT && (WGT_ALIGN_64B != 0);
+    localparam USE_ALIGN_A4 = USE_EXT_ROT && (DMA_ALIGN_16B != 0) && (PORT_A_WORDS == 4);
 
     // 4-stage barrel rotators (16-word 512-bit data / 16-nibble 64-bit byte mask)
     function [511:0] rotl512_w;
@@ -157,7 +161,7 @@ module npu_act_pool #(
     wire [3:0]            p0_a_phys     = p0_a_lbank;
     wire [3:0]            p0_a_phys_nxt = p0_a_lbank + 4'd1;
     wire [BANK_OFF_W:0]   p0_a_rem      = BANK_DEPTH[BANK_OFF_W:0] - {1'b0, p0_a_off};
-    wire                  p0_a_straddle = (PORT_A_WORDS > 1)
+    wire                  p0_a_straddle = (!USE_ALIGN_A4) && (PORT_A_WORDS > 1)
                                        && p0_a_en && (|p0_a_we) && p0_a_valid && p0_a_nxt_ok
                                        && ({1'b0, p0_a_off} + PORT_A_WORDS[BANK_OFF_W:0]
                                            > BANK_DEPTH[BANK_OFF_W:0]);
@@ -173,7 +177,7 @@ module npu_act_pool #(
     wire [3:0]            p1_a_phys     = p0_banks + p1_a_lbank;
     wire [3:0]            p1_a_phys_nxt = p0_banks + p1_a_lbank + 4'd1;
     wire [BANK_OFF_W:0]   p1_a_rem      = BANK_DEPTH[BANK_OFF_W:0] - {1'b0, p1_a_off};
-    wire                  p1_a_straddle = (PORT_A_WORDS > 1)
+    wire                  p1_a_straddle = (!USE_ALIGN_A4) && (PORT_A_WORDS > 1)
                                        && p1_a_en && (|p1_a_we) && p1_a_valid && p1_a_nxt_ok
                                        && ({1'b0, p1_a_off} + PORT_A_WORDS[BANK_OFF_W:0]
                                            > BANK_DEPTH[BANK_OFF_W:0]);
@@ -189,7 +193,7 @@ module npu_act_pool #(
     wire [3:0]            p2_a_phys     = p2_base + p2_a_lbank;
     wire [3:0]            p2_a_phys_nxt = p2_base + p2_a_lbank + 4'd1;
     wire [BANK_OFF_W:0]   p2_a_rem      = BANK_DEPTH[BANK_OFF_W:0] - {1'b0, p2_a_off};
-    wire                  p2_a_straddle = (PORT_A_WORDS > 1)
+    wire                  p2_a_straddle = (!USE_ALIGN_A4) && (PORT_A_WORDS > 1)
                                        && p2_a_en && (|p2_a_we) && p2_a_valid && p2_a_nxt_ok
                                        && ({1'b0, p2_a_off} + PORT_A_WORDS[BANK_OFF_W:0]
                                            > BANK_DEPTH[BANK_OFF_W:0]);
@@ -204,7 +208,7 @@ module npu_act_pool #(
     wire [PORT_A_W-1:0] shared_a_wd_rot;
     generate
         if (USE_EXT_ROT_A) begin : gen_ext_rot_a
-            if (PRE_ROT_A != 0) begin : g_rota_pre
+            if ((PRE_ROT_A != 0) || USE_ALIGN_A4) begin : g_rota_pre
                 assign shared_a_wd_rot = p0_a_wdata;
             end else begin : g_rota_int
                 wire [1:0] wr_a_rot = p0_a_en ? p0_a_off[1:0]
@@ -259,11 +263,12 @@ module npu_act_pool #(
     wire                  p2_b_nxt_ok   = ((p2_b_lbank + 4'd1) < p2_banks);
     wire [3:0]            p2_b_phys     = p2_base + p2_b_lbank;
     wire [3:0]            p2_b_phys_nxt = p2_base + p2_b_lbank + 4'd1;
-    wire                  p2_b_tail_hit = BANK_IS_POW2
+    wire                  p2_b_tail_hit = USE_WGT_A64 ? 1'b0
+                                       : BANK_IS_POW2
                                        ? ((&p2_b_off[BANK_OFF_W-1:4]) && (|p2_b_off[3:0]))
                                        : ({1'b0, p2_b_off} + BEAT_WORDS[BANK_OFF_W:0]
                                           > BANK_DEPTH[BANK_OFF_W:0]);
-    wire                  p2_b_straddle = p2_b_en && p2_b_valid && p2_b_nxt_ok && p2_b_tail_hit;
+    wire                  p2_b_straddle = (!USE_WGT_A64) && p2_b_en && p2_b_valid && p2_b_nxt_ok && p2_b_tail_hit;
 
     // Port B pre-prepared write data & masks (hoisted rotation in SYNTHESIS mode)
     wire [BEAT_BYTES-1:0] p0_b_wm_pri, p0_b_wm_sec;
@@ -470,7 +475,7 @@ module npu_act_pool #(
             wire                  bk_b_we     = b_wr_p0_pri || b_wr_p1_pri;
             wire [BANK_OFF_W-1:0] bk_b_addr   = b_p0_hit_pri ? p0_b_off
                                               : b_p1_hit_pri ? p1_b_off
-                                              : b_p2_hit_pri ? p2_b_off
+                                              : b_p2_hit_pri ? (USE_WGT_A64 ? {p2_b_off[BANK_OFF_W-1:4], 4'd0} : p2_b_off)
                                               : {BANK_OFF_W{1'b0}};
             wire [31:0]           bk_b_wdata  = SHARED_B_WR ? p0_b_wdata
                                               : (bk_in_p0 ? p0_b_wdata
@@ -505,7 +510,9 @@ module npu_act_pool #(
                 .BEAT_W         (BEAT_W),
                 .PORT_A_W       (PORT_A_W),
                 .EXTERNAL_ROT   (USE_EXT_ROT),
-                .EXTERNAL_ROT_A (USE_EXT_ROT_A)
+                .EXTERNAL_ROT_A (USE_EXT_ROT_A),
+                .NO_B_OOB_RD    (USE_EXT_ROT),
+                .ALIGN_A_4W     (USE_ALIGN_A4)
             ) u_bank (
                 .clk          (clk),
                 .a_en         (bk_a_en),
@@ -532,6 +539,7 @@ module npu_act_pool #(
     reg [3:0]  r_p0_b_phys,     r_p1_b_phys,     r_p2_b_phys;
     reg [3:0]  r_p0_b_phys_nxt, r_p1_b_phys_nxt, r_p2_b_phys_nxt;
     reg        r_p0_b_straddle, r_p1_b_straddle, r_p2_b_straddle;
+    reg        r_p0_b_tail_oob, r_p1_b_tail_oob, r_p2_b_tail_oob;
     reg [3:0]  r_p0_b_meta,     r_p1_b_meta,     r_p2_b_meta;
 
     always @(posedge clk or negedge rst_n) begin
@@ -546,16 +554,19 @@ module npu_act_pool #(
             r_p0_b_phys     <= 4'd0;
             r_p0_b_phys_nxt <= 4'd0;
             r_p0_b_straddle <= 1'b0;
+            r_p0_b_tail_oob <= 1'b0;
             r_p0_b_meta     <= 4'd0;
             r_p1_b_valid    <= 1'b0;
             r_p1_b_phys     <= 4'd0;
             r_p1_b_phys_nxt <= 4'd0;
             r_p1_b_straddle <= 1'b0;
+            r_p1_b_tail_oob <= 1'b0;
             r_p1_b_meta     <= 4'd0;
             r_p2_b_valid    <= 1'b0;
             r_p2_b_phys     <= 4'd0;
             r_p2_b_phys_nxt <= 4'd0;
             r_p2_b_straddle <= 1'b0;
+            r_p2_b_tail_oob <= 1'b0;
             r_p2_b_meta     <= 4'd0;
         end else begin
             if (p0_a_en) begin
@@ -575,6 +586,7 @@ module npu_act_pool #(
                 r_p0_b_phys     <= p0_b_phys;
                 r_p0_b_phys_nxt <= p0_b_phys_nxt;
                 r_p0_b_straddle <= p0_b_straddle;
+                r_p0_b_tail_oob <= p0_b_tail_hit && !p0_b_nxt_ok;
                 r_p0_b_meta     <= p0_b_meta;
             end
             if (p1_b_en) begin
@@ -582,6 +594,7 @@ module npu_act_pool #(
                 r_p1_b_phys     <= p1_b_phys;
                 r_p1_b_phys_nxt <= p1_b_phys_nxt;
                 r_p1_b_straddle <= p1_b_straddle;
+                r_p1_b_tail_oob <= p1_b_tail_hit && !p1_b_nxt_ok;
                 r_p1_b_meta     <= p1_b_meta;
             end
             if (p2_b_en) begin
@@ -589,6 +602,7 @@ module npu_act_pool #(
                 r_p2_b_phys     <= p2_b_phys;
                 r_p2_b_phys_nxt <= p2_b_phys_nxt;
                 r_p2_b_straddle <= p2_b_straddle;
+                r_p2_b_tail_oob <= p2_b_tail_hit && !p2_b_nxt_ok;
                 r_p2_b_meta     <= p2_b_meta;
             end
         end
@@ -666,7 +680,7 @@ module npu_act_pool #(
             end
             assign p0_b_rdata_c = rotr512_w(p0_b_raw, r_p0_b_meta);
             assign p1_b_rdata_c = rotr512_w(p1_b_raw, r_p1_b_meta);
-            assign p2_b_rdata_c = rotr512_w(p2_b_raw, r_p2_b_meta);
+            assign p2_b_rdata_c = USE_WGT_A64 ? p2_b_raw : rotr512_w(p2_b_raw, r_p2_b_meta);
         end else begin : gen_behav_rd
             reg [BEAT_W-1:0] p0_b_pri_rmux, p0_b_sec_rmux;
             reg [BEAT_W-1:0] p1_b_pri_rmux, p1_b_sec_rmux;
@@ -728,10 +742,27 @@ module npu_act_pool #(
 
     // Optional Port-B output pipeline register (RD_PIPE=1: 2-cycle read latency,
     // isolates BRAM+10-bank-mux+rotator from downstream compute/DMA for 200 MHz).
+    // When USE_EXT_ROT=1, per-bank r_b_oob zeroing is hoisted here onto the 3
+    // outputs (free FDRE synchronous reset in RD_PIPE=1), eliminating 10x512b
+    // pre-mux OOB gates across all 160 BRAM sub-banks.
+    wire [15:0] p0_w_zero, p1_w_zero, p2_w_zero;
+    genvar wz;
+    generate
+        for (wz = 0; wz < 16; wz = wz + 1) begin : g_oob_mask
+            assign p0_w_zero[wz] = (!r_p0_b_valid)
+                || (USE_EXT_ROT && r_p0_b_tail_oob && (({1'b0, wz[3:0]} + {1'b0, r_p0_b_meta}) >= 5'd16));
+            assign p1_w_zero[wz] = (!r_p1_b_valid)
+                || (USE_EXT_ROT && r_p1_b_tail_oob && (({1'b0, wz[3:0]} + {1'b0, r_p1_b_meta}) >= 5'd16));
+            assign p2_w_zero[wz] = (!r_p2_b_valid)
+                || (USE_EXT_ROT && r_p2_b_tail_oob && (({1'b0, wz[3:0]} + {1'b0, r_p2_b_meta}) >= 5'd16));
+        end
+    endgenerate
+
     generate
         if (RD_PIPE) begin : gen_rd_pipe
             reg              r_p0_b_rd_en, r_p1_b_rd_en, r_p2_b_rd_en;
             reg [BEAT_W-1:0] r_p0_b_rdata, r_p1_b_rdata, r_p2_b_rdata;
+            integer rp_w;
             always @(posedge clk or negedge rst_n) begin
                 if (!rst_n) begin
                     r_p0_b_rd_en <= 1'b0;
@@ -745,25 +776,28 @@ module npu_act_pool #(
             end
             always @(posedge clk) begin
                 if (r_p0_b_rd_en) begin
-                    if (!r_p0_b_valid) r_p0_b_rdata <= {BEAT_W{1'b0}};
-                    else               r_p0_b_rdata <= p0_b_rdata_c;
+                    for (rp_w = 0; rp_w < 16; rp_w = rp_w + 1)
+                        r_p0_b_rdata[32*rp_w +: 32] <= p0_w_zero[rp_w] ? 32'd0 : p0_b_rdata_c[32*rp_w +: 32];
                 end
                 if (r_p1_b_rd_en) begin
-                    if (!r_p1_b_valid) r_p1_b_rdata <= {BEAT_W{1'b0}};
-                    else               r_p1_b_rdata <= p1_b_rdata_c;
+                    for (rp_w = 0; rp_w < 16; rp_w = rp_w + 1)
+                        r_p1_b_rdata[32*rp_w +: 32] <= p1_w_zero[rp_w] ? 32'd0 : p1_b_rdata_c[32*rp_w +: 32];
                 end
                 if (r_p2_b_rd_en) begin
-                    if (!r_p2_b_valid) r_p2_b_rdata <= {BEAT_W{1'b0}};
-                    else               r_p2_b_rdata <= p2_b_rdata_c;
+                    for (rp_w = 0; rp_w < 16; rp_w = rp_w + 1)
+                        r_p2_b_rdata[32*rp_w +: 32] <= p2_w_zero[rp_w] ? 32'd0 : p2_b_rdata_c[32*rp_w +: 32];
                 end
             end
             assign p0_b_rdata = r_p0_b_rdata;
             assign p1_b_rdata = r_p1_b_rdata;
             assign p2_b_rdata = r_p2_b_rdata;
         end else begin : gen_rd_nopipe
-            assign p0_b_rdata = r_p0_b_valid ? p0_b_rdata_c : {BEAT_W{1'b0}};
-            assign p1_b_rdata = r_p1_b_valid ? p1_b_rdata_c : {BEAT_W{1'b0}};
-            assign p2_b_rdata = r_p2_b_valid ? p2_b_rdata_c : {BEAT_W{1'b0}};
+            genvar nr_w;
+            for (nr_w = 0; nr_w < 16; nr_w = nr_w + 1) begin : g_nopipe_oob
+                assign p0_b_rdata[32*nr_w +: 32] = p0_w_zero[nr_w] ? 32'd0 : p0_b_rdata_c[32*nr_w +: 32];
+                assign p1_b_rdata[32*nr_w +: 32] = p1_w_zero[nr_w] ? 32'd0 : p1_b_rdata_c[32*nr_w +: 32];
+                assign p2_b_rdata[32*nr_w +: 32] = p2_w_zero[nr_w] ? 32'd0 : p2_b_rdata_c[32*nr_w +: 32];
+            end
         end
     endgenerate
 

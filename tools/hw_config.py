@@ -28,6 +28,9 @@ class HWConfig:
     pool_bank_size: int = 16384  # Physical bank granularity in unified SRAM pool (16KB)
     elastic_act_pool: bool = True  # Dynamically partition IFM+OFM across 16KB banks
     elastic_wgt_pool: bool = True  # Dynamically share 16KB banks between IFM/OFM and WGT
+    wgt_align_64b: bool = True     # S1: 64B-aligned weight beats with power-of-two K-step slots
+    ch_align_4b: bool = True       # S2: 4B-aligned channel stride (C*elem_bytes % 4 == 0)
+    dma_align_16b: bool = True     # S4: 16B-aligned 128-bit DMA addresses & row/tile pitches
 
     def _pool_aligned(self) -> bool:
         g = self.pool_bank_size
@@ -188,6 +191,9 @@ def hw_config_from_args(args) -> HWConfig:
         elastic_act_pool=not getattr(args, 'no_elastic_pool', False),
         elastic_wgt_pool=not (getattr(args, 'no_elastic_pool', False)
                               or getattr(args, 'no_elastic_wgt_pool', False)),
+        wgt_align_64b=not getattr(args, 'no_wgt_align_64b', False),
+        ch_align_4b=not getattr(args, 'no_ch_align_4b', False),
+        dma_align_16b=not getattr(args, 'no_dma_align_16b', False),
     )
 
 
@@ -223,3 +229,9 @@ def add_hw_args(parser):
                      help='Disable dynamic 16KB multi-bank SRAM pool partitioning (fixed 32/48/80KB)')
     grp.add_argument('--no-elastic-wgt-pool', action='store_true',
                      help='Disable dynamic weight bank sharing (5-bank 80KB ACT + fixed 80KB WGT)')
+    grp.add_argument('--no-wgt-align-64b', action='store_true',
+                     help='Disable S1 64B weight alignment (legacy byte-packed K-major)')
+    grp.add_argument('--no-ch-align-4b', action='store_true',
+                     help='Disable S2 4B channel alignment')
+    grp.add_argument('--no-dma-align-16b', action='store_true',
+                     help='Disable S4 16B DMA alignment constraint')

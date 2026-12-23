@@ -858,13 +858,15 @@ module tb_npu_bus_cfg;
         // 2. Aligned contiguous transfer & compute
         run_conv_test(32'h0000_1000, 32'h0000_2000, 32'h0000_3000, 32'h0000_4000, 32'd0, 32'd0);
 
-        // 3. Unaligned +4B, +8B, +12B external start addresses (tests partial first/last beat strobes)
-        run_conv_test(32'h0000_5004, 32'h0000_6008, 32'h0000_700C, 32'h0000_8004, 32'd0, 32'd0);
-        run_conv_test(32'h0000_900C, 32'h0000_A004, 32'h0000_B008, 32'h0000_C008, 32'd0, 32'd0);
-        run_conv_test(32'h0000_D008, 32'h0000_E00C, 32'h0000_F004, 32'h0001_000C, 32'd0, 32'd0);
+        if (!(`DMA_ALIGN_16B != 0 && BUS_W == 128)) begin
+            // 3. Unaligned +4B, +8B, +12B external start addresses (legacy DMA_ALIGN_16B=0 or BUS_W<128)
+            run_conv_test(32'h0000_5004, 32'h0000_6008, 32'h0000_700C, 32'h0000_8004, 32'd0, 32'd0);
+            run_conv_test(32'h0000_900C, 32'h0000_A004, 32'h0000_B008, 32'h0000_C008, 32'd0, 32'd0);
+            run_conv_test(32'h0000_D008, 32'h0000_E00C, 32'h0000_F004, 32'h0001_000C, 32'd0, 32'd0);
 
-        // 4. 2x2 spatially tiled 2D NHWC LOAD & STORE with 40B/row (unaligned row pitch + border clip)
-        run_tiled_2d_conv_test(32'h0001_2004, 32'h0001_3000, 32'h0001_4000, 32'h0001_500C);
+            // 4. 2x2 spatially tiled 2D NHWC LOAD & STORE with 40B/row (unaligned row pitch + border clip)
+            run_tiled_2d_conv_test(32'h0001_2004, 32'h0001_3000, 32'h0001_4000, 32'h0001_500C);
+        end
 
         // 5. Autonomous 2-layer CMDQ + 4-Outstanding multi-burst DMA test (1024B = 4x16-beat bursts)
         run_cmdq_multi_burst_test(

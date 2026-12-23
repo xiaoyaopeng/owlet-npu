@@ -18,7 +18,8 @@ GATEWARE      := build/xilinx_zc706/gateware
 
 DMA_PROTO_FLAG = $(if $(filter 1 axi4,$(DMA_BUS_PROTO)),-DDMA_AXI4 -DDMA_BUS_PROTO=1,-DDMA_BUS_PROTO=0)
 HW_DEFINES     = -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
-                 -DPPU_LANES=$(PPU_LANES) -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG)
+                 -DPPU_LANES=$(PPU_LANES) -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG) \
+                 -DWGT_ALIGN_64B=$(WGT_ALIGN_64B) -DCH_ALIGN_4B=$(CH_ALIGN_4B) -DDMA_ALIGN_16B=$(DMA_ALIGN_16B)
 
 SYNTH_LOG     ?= synth_xc7_w$(DMA_BUS_WIDTH)_p$(DMA_BUS_PROTO).log
 
@@ -37,6 +38,7 @@ zc706-gen:
 		--sys-clk-freq $(SYS_CLK_FREQ) --npu-clk-freq $(NPU_CLK_FREQ) \
 		--dma-bus-width $(ZC706_DMA_BUS_WIDTH) --dma-bus-proto $(ZC706_DMA_PROTO) \
 		--ppu-lanes $(PPU_LANES) \
+		--wgt-align-64b $(WGT_ALIGN_64B) --ch-align-4b $(CH_ALIGN_4B) --dma-align-16b $(DMA_ALIGN_16B) \
 		--vivado-max-threads $(VIVADO_MAX_THREADS)
 
 zc706-sim:
@@ -63,6 +65,7 @@ zc706-build:
 	python3 zc706_npu.py --build --sys-clk-freq $(SYS_CLK_FREQ) --npu-clk-freq $(NPU_CLK_FREQ) \
 		--dma-bus-width $(ZC706_DMA_BUS_WIDTH) --dma-bus-proto $(ZC706_DMA_PROTO) \
 		--ppu-lanes $(PPU_LANES) \
+		--wgt-align-64b $(WGT_ALIGN_64B) --ch-align-4b $(CH_ALIGN_4B) --dma-align-16b $(DMA_ALIGN_16B) \
 		--vivado-max-threads $(VIVADO_MAX_THREADS)
 
 clean:

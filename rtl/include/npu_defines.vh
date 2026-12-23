@@ -115,6 +115,20 @@
 `define PPU_LANES      16
 `endif
 
+// ─── Software/Hardware Alignment Contracts (S1 / S2 / S4) ───
+//   WGT_ALIGN_64B=1 : S1 — 64B-aligned weight groups, pow2 K-step slot (8/16/32/64B)
+//   CH_ALIGN_4B=1   : S2 — 4-byte aligned tensor channels (INT8 C%4==0, INT16 C%2==0)
+//   DMA_ALIGN_16B=1 : S4 — 16-byte aligned DMA transfers when DMA_BUS_WIDTH==128
+`ifndef WGT_ALIGN_64B
+`define WGT_ALIGN_64B  1
+`endif
+`ifndef CH_ALIGN_4B
+`define CH_ALIGN_4B    1
+`endif
+`ifndef DMA_ALIGN_16B
+`define DMA_ALIGN_16B  1
+`endif
+
 // ─── Register map base addresses ───
 `define CSR_BASE       12'h000  // Control & Status (Group 0)
 `define LAYER_BASE     12'h040  // Layer parameters (Group 1)

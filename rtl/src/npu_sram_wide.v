@@ -24,7 +24,9 @@ module npu_sram_wide #(
     parameter BEAT_W         = `SRAM_B_WIDTH,
     parameter PORT_A_W       = 32,
     parameter EXTERNAL_ROT   = 0,  // 1: caller pre-rotates b_wdata_wide/b_wmask and post-rotates b_rdata
-    parameter EXTERNAL_ROT_A = 0   // 1: caller pre-rotates a_wdata by a_addr[1:0] words (zero per-subbank mux)
+    parameter EXTERNAL_ROT_A = 0,  // 1: caller pre-rotates a_wdata by a_addr[1:0] words (zero per-subbank mux)
+    parameter NO_B_OOB_RD    = 0,  // 1: caller masks out-of-range Port-B tail words (drops 512b r_b_oob gate per bank)
+    parameter ALIGN_A_4W     = 0   // 1: S4 — Port-A 128b accesses are 4-word (16B) aligned (no carry/oob/subtractor)
 )(
     input  wire                     clk,
 
@@ -77,35 +79,45 @@ module npu_sram_wide #(
 
             genvar sb;
             for (sb = 0; sb < 16; sb = sb + 1) begin : g_sb
-                wire [3:0]            a_k       = sb[3:0] - a_rot;
-                wire                  a_carry;
-                if (sb == 15) begin : g_ac15
-                    assign a_carry = 1'b0;
-                end else begin : g_acn
-                    assign a_carry = (sb[3:0] < a_rot);
-                end
-                wire [SUB_ADDR_W:0]   a_row_ext = {1'b0, a_row} + {{SUB_ADDR_W{1'b0}}, a_carry};
                 wire                  sb_a_oob;
-                if (IS_POW2) begin : g_aoob_p2
-                    assign sb_a_oob = a_row_ext[SUB_ADDR_W];
-                end else begin : g_aoob_np2
-                    assign sb_a_oob = (a_row_ext >= SUB_DEPTH_U);
-                end
-                wire [SUB_ADDR_W-1:0] sb_a_addr = a_row_ext[SUB_ADDR_W-1:0];
+                wire [SUB_ADDR_W-1:0] sb_a_addr;
                 wire                  sb_a_we;
                 wire [31:0]           sb_a_wd;
 
-                if (PORT_A_WORDS == 1) begin : g_pa1
-                    assign sb_a_we = (a_k == 4'd0) && a_we[0] && !sb_a_oob;
-                    assign sb_a_wd = a_wdata[31:0];
-                end else if (PORT_A_WORDS == 2) begin : g_pa2
-                    assign sb_a_we = (a_k < 4'd2) && a_we[a_k[0]] && !sb_a_oob;
-                    assign sb_a_wd = EXTERNAL_ROT_A ? a_wdata[32*sb[0]   +: 32]
-                                                    : a_wdata[32*a_k[0]  +: 32];
-                end else begin : g_pa4
-                    assign sb_a_we = (a_k < 4'd4) && a_we[a_k[1:0]] && !sb_a_oob;
-                    assign sb_a_wd = EXTERNAL_ROT_A ? a_wdata[32*sb[1:0]  +: 32]
-                                                    : a_wdata[32*a_k[1:0] +: 32];
+                if ((ALIGN_A_4W != 0) && (PORT_A_WORDS == 4)) begin : g_pa4_aligned
+                    // S4: a_addr[1:0] == 2'b00 guaranteed; 4-word beat never wraps a 16-word row
+                    assign sb_a_oob  = 1'b0;
+                    assign sb_a_addr = a_row;
+                    assign sb_a_we   = (sb[3:2] == a_rot[3:2]) && a_we[0];
+                    assign sb_a_wd   = a_wdata[32*sb[1:0] +: 32];
+                end else begin : g_pa_generic
+                    wire [3:0]            a_k       = sb[3:0] - a_rot;
+                    wire                  a_carry;
+                    if (sb == 15) begin : g_ac15
+                        assign a_carry = 1'b0;
+                    end else begin : g_acn
+                        assign a_carry = (sb[3:0] < a_rot);
+                    end
+                    wire [SUB_ADDR_W:0]   a_row_ext = {1'b0, a_row} + {{SUB_ADDR_W{1'b0}}, a_carry};
+                    if (IS_POW2) begin : g_aoob_p2
+                        assign sb_a_oob = a_row_ext[SUB_ADDR_W];
+                    end else begin : g_aoob_np2
+                        assign sb_a_oob = (a_row_ext >= SUB_DEPTH_U);
+                    end
+                    assign sb_a_addr = a_row_ext[SUB_ADDR_W-1:0];
+
+                    if (PORT_A_WORDS == 1) begin : g_pa1
+                        assign sb_a_we = (a_k == 4'd0) && a_we[0] && !sb_a_oob;
+                        assign sb_a_wd = a_wdata[31:0];
+                    end else if (PORT_A_WORDS == 2) begin : g_pa2
+                        assign sb_a_we = (a_k < 4'd2) && a_we[a_k[0]] && !sb_a_oob;
+                        assign sb_a_wd = EXTERNAL_ROT_A ? a_wdata[32*sb[0]   +: 32]
+                                                        : a_wdata[32*a_k[0]  +: 32];
+                    end else begin : g_pa4
+                        assign sb_a_we = (a_k < 4'd4) && a_we[a_k[1:0]] && !sb_a_oob;
+                        assign sb_a_wd = EXTERNAL_ROT_A ? a_wdata[32*sb[1:0]  +: 32]
+                                                        : a_wdata[32*a_k[1:0] +: 32];
+                    end
                 end
 
                 wire                  b_carry;
@@ -161,7 +173,14 @@ module npu_sram_wide #(
                 );
             end
 
-            if (EXTERNAL_ROT) begin : g_rd_ext_rot
+            if (EXTERNAL_ROT && (NO_B_OOB_RD != 0)) begin : g_rd_ext_no_oob
+                integer oi;
+                always @(*) begin
+                    a_rdata = sb_a_rdata[r_a_rot];
+                    for (oi = 0; oi < 16; oi = oi + 1)
+                        b_rdata[32*oi +: 32] = sb_b_rdata[oi];
+                end
+            end else if (EXTERNAL_ROT) begin : g_rd_ext_rot
                 integer oi;
                 always @(*) begin
                     a_rdata = sb_a_rdata[r_a_rot];

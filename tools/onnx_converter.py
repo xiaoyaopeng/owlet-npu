@@ -1412,17 +1412,20 @@ def convert_model(model_path, calib_dir, input_path, output_path,
             tensor_to_layer_idx[node.outputs[0]] = len(npu_layers) - 1
 
             # Weight blob
+            w_a64 = getattr(profile, 'wgt_align_64b', True)
             if op['type'] == 'dw':
                 # DW weight: ONNX [C,1,KH,KW] → NPU [C,KH,KW]
                 w_npu = weight_q.reshape(oc, ks[0], ks[1])
-                weight_blobs.append(dw_weights_to_blob(w_npu, cfg.wgt_layout))
+                weight_blobs.append(dw_weights_to_blob(
+                    w_npu, cfg.wgt_layout, align_64b=w_a64))
             else:
                 # Conv weight: ONNX [OC,IC,KH,KW] → NPU [OC,KH,KW,IC]
                 w_npu = weight_q.transpose(0, 2, 3, 1)
                 lanes = (max(1, row_group_channels(cfg, profile, bits))
                          if cfg.wgt_layout == WGT_LAYOUT_K_MAJOR else MAC_LANES)
                 weight_blobs.append(
-                    conv_weights_to_blob(w_npu, cfg.wgt_layout, lanes=lanes))
+                    conv_weights_to_blob(w_npu, cfg.wgt_layout, lanes=lanes,
+                                         align_64b=w_a64))
 
         elif op['type'] == 'add':
             # Add node: both inputs should already be quantized
@@ -1741,7 +1744,8 @@ def convert_model(model_path, calib_dir, input_path, output_path,
             lanes = (max(1, row_group_channels(cfg, profile, bits))
                      if cfg.wgt_layout == WGT_LAYOUT_K_MAJOR else MAC_LANES)
             weight_blobs.append(
-                conv_weights_to_blob(w_npu, cfg.wgt_layout, lanes=lanes))
+                conv_weights_to_blob(w_npu, cfg.wgt_layout, lanes=lanes,
+                                     align_64b=getattr(profile, 'wgt_align_64b', True)))
 
             print(f"    FC[{len(npu_layers)-1}]: {node.op_type} "
                   f"{in_c} → {out_c}"
@@ -2111,7 +2115,8 @@ def convert_model(model_path, calib_dir, input_path, output_path,
         print("=== Fusion: DISABLED (no_fuse=True) — all layers independent ===")
     else:
         super_marked = apply_super_block_fusion(
-            npu_layers, profile=profile, must_store_indices=must_store_indices)
+            npu_layers, profile=profile, must_store_indices=must_store_indices,
+            dma_align_16b=getattr(profile, 'dma_align_16b', True))
         strip_marked = apply_conv_pool_strip_fusion(
             npu_layers, profile=profile, must_store_indices=must_store_indices,
             stamp_firmware_fields=False)
@@ -2231,13 +2236,16 @@ def convert_model(model_path, calib_dir, input_path, output_path,
                 old_lanes = max(1, row_group_channels(cfg, profile, bits))
                 new_lanes = row_group_channels(cfg, profile, bits, wgt_bytes_override=eff_wgt_b)
                 if new_lanes > 0 and old_lanes > 0 and new_lanes != old_lanes:
+                    w_a64 = getattr(profile, 'wgt_align_64b', True)
                     kh = cfg.kernel_h if cfg.op_type == OP_CONV2D else 1
                     kw = cfg.kernel_w if cfg.op_type == OP_CONV2D else 1
                     w_arr = conv_weights_from_blob(
                         weight_blobs[wb_cursor], WGT_LAYOUT_K_MAJOR,
-                        cfg.out_c, kh, kw, cfg.in_c, w_dtype, lanes=old_lanes)
+                        cfg.out_c, kh, kw, cfg.in_c, w_dtype, lanes=old_lanes,
+                        align_64b=w_a64)
                     weight_blobs[wb_cursor] = conv_weights_to_blob(
-                        w_arr, WGT_LAYOUT_K_MAJOR, lanes=new_lanes)
+                        w_arr, WGT_LAYOUT_K_MAJOR, lanes=new_lanes,
+                        align_64b=w_a64)
             wb_cursor += 1
 
     print(f"\n=== Packing NPU1 model ({len(npu_layers)} layers) ===")

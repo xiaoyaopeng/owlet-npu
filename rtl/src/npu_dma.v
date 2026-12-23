@@ -19,7 +19,8 @@ module npu_dma #(
     parameter DATA_W      = `DMA_BUS_WIDTH,  // External data bus width: 32, 64, or 128
     parameter SRAM_ADDR_W = 16,              // Internal SRAM 32-bit word address width
     parameter SRAM_RD_LAT = 1,               // Wide Port B read latency in cycles (1 or 2)
-    parameter PRE_ROT_A   = 0                // 1 = pre-rotate sram_wdata by r_sram_addr[1:0] before output FF
+    parameter PRE_ROT_A   = 0,               // 1 = pre-rotate sram_wdata by r_sram_addr[1:0] before output FF
+    parameter ALIGN_16B   = `DMA_ALIGN_16B   // 1 = S4: 128b DMA DDR/SRAM/row are 16B (4-word) aligned
 )(
     input  wire                     clk,
     input  wire                     rst_n,
@@ -239,7 +240,10 @@ module npu_dma #(
     wire [DATA_W-1:0]    ld_wdata_comb   = unpack_load_beat(wb_dat_i, ld_loff);
     wire [DATA_W-1:0]    ld_wdata_pre;
     generate
-        if ((PRE_ROT_A != 0) && (BUS_WORDS == 4)) begin : g_ld_prerot4
+        if ((ALIGN_16B != 0) && (BUS_WORDS == 4)) begin : g_ld_align4
+            // S4: ld_loff == 0 and r_sram_addr[1:0] == 0 -> zero rotation needed
+            assign ld_wdata_pre = wb_dat_i;
+        end else if ((PRE_ROT_A != 0) && (BUS_WORDS == 4)) begin : g_ld_prerot4
             // Combine wb_dat_i lane unpack (right-rotate by ld_loff) and SRAM
             // Port-A sub-bank alignment (left-rotate by r_sram_addr[1:0]) into a
             // single 4:1 cyclic right-rotate BEFORE sram_wdata FF so downstream
@@ -381,7 +385,10 @@ module npu_dma #(
     //   nxt_wide_idx[1:0] instead of a 16:1 mux across 608 bits.
     wire [DATA_W-1:0] nxt_dat_comb;
     generate
-        if (BUS_WORDS == 4) begin : g_nxt_dat4
+        if ((ALIGN_16B != 0) && (BUS_WORDS == 4)) begin : g_nxt_dat4_aligned
+            // S4: every 128b store beat is 4-word aligned inside the 16-word SRAM beat
+            assign nxt_dat_comb = st_wide_wrap ? store_pf_buf[127:0] : store_wide_buf[127:0];
+        end else if (BUS_WORDS == 4) begin : g_nxt_dat4
             wire [95:0]  pf_head96  = store_pf_valid ? store_pf_buf[95:0] : 96'd0;
             wire [223:0] nxt_win224 = st_wide_wrap
                 ? store_pf_buf[223:0]
