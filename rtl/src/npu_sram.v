@@ -10,11 +10,12 @@
 `include "npu_defines.vh"
 
 module npu_sram #(
-    parameter DATA_W   = 32,
-    parameter DEPTH    = 1024,
-    parameter ADDR_W   = $clog2(DEPTH),
-    parameter PORT_A_W = DATA_W,
-    parameter PORT_B_W = DATA_W
+    parameter DATA_W         = 32,
+    parameter DEPTH          = 1024,
+    parameter ADDR_W         = $clog2(DEPTH),
+    parameter PORT_A_W       = DATA_W,
+    parameter PORT_B_W       = DATA_W,
+    parameter EXTERNAL_ROT_A = 0
 )(
     input  wire                         clk,
 
@@ -66,18 +67,19 @@ module npu_sram #(
                 end
             end
 
-            // Hoist Port-A word rotation ONCE outside the 16 sub-banks (1x 4:1 vs 16x 4:1)
+            // Hoist Port-A word rotation ONCE outside the 16 sub-banks (1x 4:1 vs 16x 4:1),
+            // or bypass completely when upstream DMA pre-rotates a_wdata at its output FF.
             wire [PORT_A_W-1:0] a_wd_rot;
-            if (PORT_A_WORDS == 4) begin : g_pa_rot4
+            if ((EXTERNAL_ROT_A != 0) || (PORT_A_WORDS == 1)) begin : g_pa_rot1
+                assign a_wd_rot = a_wdata;
+            end else if (PORT_A_WORDS == 4) begin : g_pa_rot4
                 wire [PORT_A_W-1:0] a_rs0 = a_rot[0]
                     ? {a_wdata[3*DATA_W-1:0], a_wdata[4*DATA_W-1:3*DATA_W]} : a_wdata;
                 assign a_wd_rot = a_rot[1]
                     ? {a_rs0[2*DATA_W-1:0], a_rs0[4*DATA_W-1:2*DATA_W]} : a_rs0;
-            end else if (PORT_A_WORDS == 2) begin : g_pa_rot2
+            end else begin : g_pa_rot2
                 assign a_wd_rot = a_rot[0]
                     ? {a_wdata[DATA_W-1:0], a_wdata[2*DATA_W-1:DATA_W]} : a_wdata;
-            end else begin : g_pa_rot1
-                assign a_wd_rot = a_wdata;
             end
 
             genvar sb;

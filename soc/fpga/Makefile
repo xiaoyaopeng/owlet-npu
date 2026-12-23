@@ -14,6 +14,7 @@
 ARRAY_SIZE    ?= 8
 SPAD_KB       ?= 172
 ACC_WIDTH     ?= 44
+PPU_LANES     ?= 16
 DMA_BUS_WIDTH ?= 32
 DMA_BUS_PROTO ?= 0
 # CPU and DDR controller. 100 MHz -> DDR3-800 (400 MHz CK). The NPU clock
@@ -26,7 +27,7 @@ GATEWARE      := build/xilinx_zc706/gateware
 
 DMA_PROTO_FLAG = $(if $(filter 1 axi4,$(DMA_BUS_PROTO)),-DDMA_AXI4 -DDMA_BUS_PROTO=1,-DDMA_BUS_PROTO=0)
 HW_DEFINES     = -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
-                 -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG)
+                 -DPPU_LANES=$(PPU_LANES) -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG)
 
 SYNTH_LOG     ?= synth_xc7_w$(DMA_BUS_WIDTH)_p$(DMA_BUS_PROTO).log
 
@@ -47,6 +48,7 @@ zc706-gen:
 	python3 zc706_npu.py --build --no-compile-gateware --no-compile-software \
 		--sys-clk-freq $(SYS_CLK_FREQ) --npu-clk-freq $(NPU_CLK_FREQ) \
 		--dma-bus-width 128 --dma-bus-proto $(ZC706_DMA_PROTO) \
+		--ppu-lanes $(PPU_LANES) \
 		--vivado-max-threads $(VIVADO_MAX_THREADS)
 
 zc706-sim:
@@ -72,6 +74,7 @@ zc706-synth: zc706-gen
 zc706-build:
 	python3 zc706_npu.py --build --sys-clk-freq $(SYS_CLK_FREQ) --npu-clk-freq $(NPU_CLK_FREQ) \
 		--dma-bus-width 128 --dma-bus-proto $(ZC706_DMA_PROTO) \
+		--ppu-lanes $(PPU_LANES) \
 		--vivado-max-threads $(VIVADO_MAX_THREADS)
 
 clean:

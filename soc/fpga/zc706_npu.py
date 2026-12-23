@@ -75,11 +75,13 @@ class CRG(Module):
 
 class ZC706NPUSoC(SoCCore):
     def __init__(self, platform, sys_clk_freq=100e6, npu_clk_freq=80e6,
-                 dma_bus_width=128, dma_bus_proto="axi4", **kwargs):
+                 dma_bus_width=128, dma_bus_proto="axi4", ppu_lanes=16, **kwargs):
         if dma_bus_width not in (32, 64, 128):
             raise ValueError(f"Unsupported dma_bus_width={dma_bus_width}; must be 32, 64, or 128")
         if dma_bus_proto not in ("wb", "axi4"):
             raise ValueError(f"Unsupported dma_bus_proto={dma_bus_proto}; must be 'wb' or 'axi4'")
+        if ppu_lanes not in (8, 16):
+            raise ValueError(f"Unsupported ppu_lanes={ppu_lanes}; must be 8 or 16")
 
         # JTAGBone is how the host writes the model blob into DDR.
         kwargs["with_jtagbone"] = True
@@ -124,6 +126,7 @@ class ZC706NPUSoC(SoCCore):
         verilog_defines = [
             "TARGET_FPGA_XILINX=1",
             f"DMA_BUS_WIDTH={dma_bus_width}",
+            f"PPU_LANES={ppu_lanes}",
         ]
         if dma_bus_proto == "axi4":
             verilog_defines.extend(["DMA_AXI4=1", "DMA_BUS_PROTO=1"])
@@ -191,6 +194,8 @@ def main():
                                help="NPU DMA data width in bits (default: 128)")
     parser.add_target_argument("--dma-bus-proto", default="axi4", type=str, choices=["wb", "axi4"],
                                help="NPU DMA master bus protocol (default: axi4)")
+    parser.add_target_argument("--ppu-lanes", default=16, type=int, choices=[8, 16],
+                               help="Parallel PPU/Eltwise lanes (default: 16; 8 for compact LUT/DSP)")
     args = parser.parse_args()
 
     platform = Platform()
@@ -200,6 +205,7 @@ def main():
         npu_clk_freq=args.npu_clk_freq,
         dma_bus_width=args.dma_bus_width,
         dma_bus_proto=args.dma_bus_proto,
+        ppu_lanes=args.ppu_lanes,
         **parser.soc_argdict,
     )
     builder = Builder(soc, **parser.builder_argdict)

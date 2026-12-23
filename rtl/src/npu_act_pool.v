@@ -32,9 +32,11 @@ module npu_act_pool #(
     parameter ADDR_W      = $clog2(NUM_BANKS * BANK_DEPTH),
     parameter BEAT_W      = `SRAM_B_WIDTH,
     parameter PORT_A_W    = 32,
-    parameter RD_PIPE     = 0,    // 1 = add 1-cycle registered Port B read output (2-cycle read latency for 200 MHz)
-    parameter SHARED_B_WR = 0,    // 1 = p0_b_we and p1_b_we are mutually exclusive and share p0_b_wdata* (cuts 1x 512b rotator + 10x 512b mux)
-    parameter SHARED_A_WR = 0     // 1 = p0/p1/p2 Port A writes are mutually exclusive and share p0_a_wdata (hoists 1x 128b rotator for all 160 sub-banks)
+    parameter RD_PIPE        = 0, // 1 = add 1-cycle registered Port B read output (2-cycle read latency for 200 MHz)
+    parameter SHARED_B_WR    = 0, // 1 = p0_b_we and p1_b_we are mutually exclusive and share p0_b_wdata* (cuts 1x 512b rotator + 10x 512b mux)
+    parameter SHARED_A_WR    = 0, // 1 = p0/p1/p2 Port A writes are mutually exclusive and share p0_a_wdata (hoists 1x 128b rotator for all 160 sub-banks)
+    parameter PRE_ROT_A      = 0, // 1 = p0_a_wdata is already pre-rotated by a_addr[1:0] at DMA FF output (0 LUTs before 160 BRAM DIBDI pins)
+    parameter NO_SCALAR_B_WR = 0  // 1 = all Port B writes use non-zero b_wmask + b_wdata_wide (drops 512b wr_scalar mux)
 )(
     input  wire                     clk,
     input  wire                     rst_n,
@@ -202,16 +204,20 @@ module npu_act_pool #(
     wire [PORT_A_W-1:0] shared_a_wd_rot;
     generate
         if (USE_EXT_ROT_A) begin : gen_ext_rot_a
-            wire [1:0] wr_a_rot = p0_a_en ? p0_a_off[1:0]
-                                : p1_a_en ? p1_a_off[1:0]
-                                          : p2_a_off[1:0];
-            if (PORT_A_WORDS == 4) begin : g_rota4
-                wire [127:0] ra_s0 = wr_a_rot[0] ? {p0_a_wdata[95:0], p0_a_wdata[127:96]} : p0_a_wdata;
-                assign shared_a_wd_rot = wr_a_rot[1] ? {ra_s0[63:0], ra_s0[127:64]} : ra_s0;
-            end else if (PORT_A_WORDS == 2) begin : g_rota2
-                assign shared_a_wd_rot = wr_a_rot[0] ? {p0_a_wdata[31:0], p0_a_wdata[63:32]} : p0_a_wdata;
-            end else begin : g_rota1
+            if (PRE_ROT_A != 0) begin : g_rota_pre
                 assign shared_a_wd_rot = p0_a_wdata;
+            end else begin : g_rota_int
+                wire [1:0] wr_a_rot = p0_a_en ? p0_a_off[1:0]
+                                    : p1_a_en ? p1_a_off[1:0]
+                                              : p2_a_off[1:0];
+                if (PORT_A_WORDS == 4) begin : g_rota4
+                    wire [127:0] ra_s0 = wr_a_rot[0] ? {p0_a_wdata[95:0], p0_a_wdata[127:96]} : p0_a_wdata;
+                    assign shared_a_wd_rot = wr_a_rot[1] ? {ra_s0[63:0], ra_s0[127:64]} : ra_s0;
+                end else if (PORT_A_WORDS == 2) begin : g_rota2
+                    assign shared_a_wd_rot = wr_a_rot[0] ? {p0_a_wdata[31:0], p0_a_wdata[63:32]} : p0_a_wdata;
+                end else begin : g_rota1
+                    assign shared_a_wd_rot = p0_a_wdata;
+                end
             end
         end else begin : gen_no_ext_rot_a
             assign shared_a_wd_rot = {PORT_A_W{1'b0}};
@@ -276,7 +282,9 @@ module npu_act_pool #(
 
             wire [511:0] wr_wd_rot  = rotl512_w(p0_b_wdata_wide, wr_b_rot);
             wire [63:0]  wr_wm_rot  = rotl64_n(wr_b_wm_in,       wr_b_rot);
-            wire         wr_scalar  = (p0_b_we || p1_b_we) && (wr_b_wm_in == {BEAT_BYTES{1'b0}});
+            wire         wr_scalar  = (NO_SCALAR_B_WR != 0)
+                                    ? 1'b0
+                                    : ((p0_b_we || p1_b_we) && (wr_b_wm_in == {BEAT_BYTES{1'b0}}));
 
             assign p0_b_wd_sec = wr_wd_rot;
             assign p1_b_wd_sec = wr_wd_rot;

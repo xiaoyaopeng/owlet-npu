@@ -22,11 +22,13 @@ ARRAY_SIZE ?= 8
 SPAD_KB    ?= 172
 DMA_BUS_WIDTH ?= 32
 DMA_BUS_PROTO ?= 0
+PPU_LANES     ?= 16
 # Tests that size flattened operand buses read these back from the environment.
 export ARRAY_SIZE
 export SPAD_KB
 export DMA_BUS_WIDTH
 export DMA_BUS_PROTO
+export PPU_LANES
 ACC_WIDTH  ?= 44     # 40: narrow-channel; 44: default (k_depth up to 4608+); 48: future-proof
 TARGET     ?=        # Optional: TARGET_FPGA_XILINX | TARGET_FPGA_ALTERA | TARGET_ASIC
 TARGET_FLAG    = $(if $(TARGET),-D$(TARGET),)
@@ -105,7 +107,7 @@ endif
 # ─── Compile flags ───
 ifeq ($(SIM),verilator)
 COMPILE_ARGS = +incdir+$(INC_DIR) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
-               -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG) $(TARGET_FLAG) \
+               -DPPU_LANES=$(PPU_LANES) -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG) $(TARGET_FLAG) \
                -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-WIDTHCONCAT
 ifdef DEBUG
 COMPILE_ARGS += +define+DBG_ROW
@@ -118,7 +120,7 @@ COMPILE_ARGS += +define+SYNTHESIS
 endif
 else
 COMPILE_ARGS = -g2012 -I$(INC_DIR) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
-               -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG) $(TARGET_FLAG)
+               -DPPU_LANES=$(PPU_LANES) -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG) $(TARGET_FLAG)
 ifdef DBG_ROW
 COMPILE_ARGS += -DDBG_ROW
 endif

@@ -18,7 +18,8 @@ module npu_dma #(
     parameter ADDR_W      = 32,              // External memory byte address width
     parameter DATA_W      = `DMA_BUS_WIDTH,  // External data bus width: 32, 64, or 128
     parameter SRAM_ADDR_W = 16,              // Internal SRAM 32-bit word address width
-    parameter SRAM_RD_LAT = 1                // Wide Port B read latency in cycles (1 or 2)
+    parameter SRAM_RD_LAT = 1,               // Wide Port B read latency in cycles (1 or 2)
+    parameter PRE_ROT_A   = 0                // 1 = pre-rotate sram_wdata by r_sram_addr[1:0] before output FF
 )(
     input  wire                     clk,
     input  wire                     rst_n,
@@ -165,18 +166,6 @@ module npu_dma #(
         end
     endgenerate
 
-    // Burst continuation beats in S_STORE always have aligned ext_addr (nxt_loff == 0),
-    // reducing 19:1 + adder steering to a clean 16:1 per-lane word mux on base_idx[3:0].
-    function [DATA_W-1:0] extract_aligned_beat;
-        input [`SRAM_B_WIDTH+96-1:0] wide_ext;
-        input [3:0]                  base_idx;
-        integer bus_ln;
-        begin
-            for (bus_ln = 0; bus_ln < BUS_WORDS; bus_ln = bus_ln + 1)
-                extract_aligned_beat[32*bus_ln +: 32] = wide_ext[32*({1'b0, base_idx} + bus_ln[4:0]) +: 32];
-        end
-    endfunction
-
     // ─── FSM States ───
     localparam S_IDLE        = 3'd0;
     localparam S_LOAD        = 3'd1;
@@ -248,6 +237,24 @@ module npu_dma #(
     wire        ld_burst_end = ld_xfer_end || ld_row_end || non_contig_1d;
     wire [BUS_WORDS-1:0] ld_sram_we_comb = make_sram_we(ld_nwords);
     wire [DATA_W-1:0]    ld_wdata_comb   = unpack_load_beat(wb_dat_i, ld_loff);
+    wire [DATA_W-1:0]    ld_wdata_pre;
+    generate
+        if ((PRE_ROT_A != 0) && (BUS_WORDS == 4)) begin : g_ld_prerot4
+            // Combine wb_dat_i lane unpack (right-rotate by ld_loff) and SRAM
+            // Port-A sub-bank alignment (left-rotate by r_sram_addr[1:0]) into a
+            // single 4:1 cyclic right-rotate BEFORE sram_wdata FF so downstream
+            // BRAM DIBDI pins see zero combinational logic.
+            wire [1:0]   ld_rot_r = ld_loff[1:0] - r_sram_addr[1:0];
+            wire [127:0] ld_r0    = ld_rot_r[0] ? {wb_dat_i[31:0], wb_dat_i[127:32]} : wb_dat_i;
+            assign ld_wdata_pre   = ld_rot_r[1] ? {ld_r0[63:0],    ld_r0[127:64]}    : ld_r0;
+        end else if ((PRE_ROT_A != 0) && (BUS_WORDS == 2)) begin : g_ld_prerot2
+            assign ld_wdata_pre = (ld_loff[0] ^ r_sram_addr[0])
+                                ? {wb_dat_i[31:0], wb_dat_i[63:32]}
+                                : wb_dat_i;
+        end else begin : g_ld_noprerot
+            assign ld_wdata_pre = ld_wdata_comb;
+        end
+    endgenerate
 
     // ─── Combinational AXI4-friendly contiguous burst beat count (1..16, 4KB-safe) ───
     // Any single burst transfers at most 16 beats <= 64 words, so saturating
@@ -367,14 +374,36 @@ module npu_dma #(
     wire        nxt_burst_end = nxt_xfer_end || nxt_row_end || non_contig_1d
                               || (addr_lane_off(nxt2_ext[3:2]) != 3'd0)
                               || (nxt2_wrap && !nxt_pf_vld);
-    wire [`SRAM_B_WIDTH+96-1:0] cur_wide_concat = {
-        store_pf_valid ? store_pf_buf[95:0] : 96'd0,
-        store_wide_buf
-    };
-    wire [`SRAM_B_WIDTH+96-1:0] nxt_wide_concat = st_wide_wrap
-        ? {96'd0, store_pf_buf}
-        : cur_wide_concat;
-    wire [DATA_W-1:0] nxt_dat_comb = extract_aligned_beat(nxt_wide_concat, nxt_wide_idx[3:0]);
+    // Constant-stride shifted store_wide_buf invariant:
+    //   When !st_wide_wrap, store_wide_buf holds chunk words starting at
+    //   BUS_WORDS * (st_next_wide_raw / BUS_WORDS), so nxt_dat_comb only needs a
+    //   tiny 4:1 (BUS_WORDS=4), 2:1 (BUS_WORDS=2), or 1:1 (BUS_WORDS=1) mux on
+    //   nxt_wide_idx[1:0] instead of a 16:1 mux across 608 bits.
+    wire [DATA_W-1:0] nxt_dat_comb;
+    generate
+        if (BUS_WORDS == 4) begin : g_nxt_dat4
+            wire [95:0]  pf_head96  = store_pf_valid ? store_pf_buf[95:0] : 96'd0;
+            wire [223:0] nxt_win224 = st_wide_wrap
+                ? store_pf_buf[223:0]
+                : (st_next_wide_raw[3:2] == 2'd3)
+                    ? {pf_head96, store_wide_buf[127:0]}
+                    : store_wide_buf[223:0];
+            assign nxt_dat_comb = (nxt_wide_idx[1:0] == 2'd0) ? nxt_win224[127:0]  :
+                                  (nxt_wide_idx[1:0] == 2'd1) ? nxt_win224[159:32] :
+                                  (nxt_wide_idx[1:0] == 2'd2) ? nxt_win224[191:64] :
+                                                                nxt_win224[223:96];
+        end else if (BUS_WORDS == 2) begin : g_nxt_dat2
+            wire [31:0] pf_head32 = store_pf_valid ? store_pf_buf[31:0] : 32'd0;
+            wire [95:0] nxt_win96 = st_wide_wrap
+                ? store_pf_buf[95:0]
+                : (st_next_wide_raw[3:1] == 3'd7)
+                    ? {pf_head32, store_wide_buf[63:0]}
+                    : store_wide_buf[95:0];
+            assign nxt_dat_comb = nxt_wide_idx[0] ? nxt_win96[95:32] : nxt_win96[63:0];
+        end else begin : g_nxt_dat1
+            assign nxt_dat_comb = st_wide_wrap ? store_pf_buf[31:0] : store_wide_buf[31:0];
+        end
+    endgenerate
     wire [SEL_W-1:0]  nxt_sel_comb = make_write_sel(nxt_loff, nxt_nwords);
 
     // Wishbone-B4 Rule 3.20: wb_cti_o is registered per beat via r_st_burst_end /
@@ -524,7 +553,7 @@ module npu_dma #(
                             sram_en      <= 1'b1;
                             sram_we      <= ld_sram_we_comb;
                             sram_addr_o  <= r_sram_addr;
-                            sram_wdata   <= ld_wdata_comb;
+                            sram_wdata   <= ld_wdata_pre;
                             r_sram_addr  <= r_sram_addr + {{(SRAM_ADDR_W-3){1'b0}}, ld_nwords};
                             xfer_count   <= xfer_count + {13'd0, ld_nwords};
                             r_rem_tot    <= r_rem_tot - {13'd0, ld_nwords};
@@ -726,17 +755,26 @@ module npu_dma #(
 
     // Wide 512-bit store data buffers: intentionally omit async reset to keep
     // 1,024 pure-data FFs off the reset recovery tree (always written before read).
+    // Constant BUS_WORDS-word right shift per S_STORE beat keeps nxt_dat_comb a
+    // 4:1/2:1/1:1 mux without adding a variable shifter on the 512-bit register.
     wire store_buf_load_sram = (state == S_STORE_REQ) && !abort;
-    wire store_buf_load_pf   = (state == S_STORE) && !abort
+    wire store_buf_step      = (state == S_STORE) && !abort
                              && wb_cyc_o && wb_stb_o && wb_ack_i
-                             && !st_xfer_end && !r_st_burst_end && st_wide_wrap;
+                             && !st_xfer_end && !r_st_burst_end;
     wire store_pf_cap_en     = (state == S_STORE) && !abort
                              && ((SRAM_RD_LAT > 1) ? (pf_state == 2'd3) : pf_state[1]);
     always @(posedge clk) begin
-        if (store_buf_load_sram)
-            store_wide_buf <= sram_rdata_wide;
-        else if (store_buf_load_pf)
-            store_wide_buf <= store_pf_buf;
+        if (store_buf_load_sram) begin
+            if (req_nwords == BUS_WORDS[2:0])
+                store_wide_buf <= {{DATA_W{1'b0}}, sram_rdata_wide[`SRAM_B_WIDTH-1:DATA_W]};
+            else
+                store_wide_buf <= sram_rdata_wide;
+        end else if (store_buf_step) begin
+            if (st_wide_wrap)
+                store_wide_buf <= {{DATA_W{1'b0}}, store_pf_buf[`SRAM_B_WIDTH-1:DATA_W]};
+            else
+                store_wide_buf <= {{DATA_W{1'b0}}, store_wide_buf[`SRAM_B_WIDTH-1:DATA_W]};
+        end
         if (store_pf_cap_en)
             store_pf_buf <= sram_rdata_wide;
     end

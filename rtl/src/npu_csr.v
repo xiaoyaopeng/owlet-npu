@@ -618,11 +618,9 @@ module npu_csr #(
     endfunction
     wire [5:0]  super_wr_raddr = super_compact_addr(r_super_ctrl[9:8], wr_addr[7:4]);
     wire [5:0]  super_ld_raddr = super_compact_addr(ctrl_super_slot, super_ld_step);
-    wire [5:0]  super_wb_raddr = super_compact_addr(r_super_ctrl[9:8], addr[7:4]);
 `else
     wire [5:0]  super_wr_raddr = {r_super_ctrl[9:8], wr_addr[7:4]};
     wire [5:0]  super_ld_raddr = {ctrl_super_slot, super_ld_step};
-    wire [5:0]  super_wb_raddr = {r_super_ctrl[9:8], addr[7:4]};
 `endif
 
     always @(posedge clk) begin
@@ -640,11 +638,6 @@ module npu_csr #(
     wire [DATA_W-1:0] super_ld_d1 = r_super_mem_b1[super_ld_raddr];
     wire [DATA_W-1:0] super_ld_d2 = r_super_mem_b2[super_ld_raddr];
     wire [DATA_W-1:0] super_ld_d3 = r_super_mem_b3[super_ld_raddr];
-    wire [DATA_W-1:0] super_wb_rdata =
-        (addr[3:2] == 2'd0) ? r_super_mem_b0[super_wb_raddr] :
-        (addr[3:2] == 2'd1) ? r_super_mem_b1[super_wb_raddr] :
-        (addr[3:2] == 2'd2) ? r_super_mem_b2[super_wb_raddr] :
-                              r_super_mem_b3[super_wb_raddr];
 
     wire super_slot_mismatch = !r_eff_is_super || (r_eff_super_slot != ctrl_super_slot);
     wire super_need_ld       = super_mux && (super_slot_mismatch || r_super_dirty);
@@ -1177,6 +1170,21 @@ module npu_csr #(
                         12'h1CC: wb_dat_o <= hw_perf_mac_idle_cnt;
                         12'h1D0: wb_dat_o <= hw_perf_wait_store_cnt;
 
+                        // Status & live-pointer registers (always readable)
+                        12'h108: wb_dat_o <= r_dma_wgt_addr; // retained for soft_rst retention check
+                        12'h11C: wb_dat_o <= dma_status;
+                        12'h15C: wb_dat_o <= {PARAM_HALF_WORDS, 15'd0,
+                                              hw_next_param_ready};
+                        // bit0=implemented capability (0 for this isolated
+                        // foundation), bit1=frozen, [3:2]=active slot.
+                        12'h164: wb_dat_o <= {28'd0, ctrl_super_slot,
+                                              r_super_frozen, 1'b0};
+                        12'h1E4: wb_dat_o <= r_cmdq_addr;    // live CMDQ cursor read by firmware
+                        12'h1EC: wb_dat_o <= cmdq_status_reg;
+
+`ifndef TARGET_FPGA_XILINX
+                        // Write-only in FPGA builds to trim ~1,500 LUTs of unused
+                        // config readback mux; retained in sim for CSR RW unit tests.
                         // Group 1: Layer Parameters
                         12'h040: wb_dat_o <= r_layer_mode;
                         12'h044: wb_dat_o <= r_in_dim_hw;
@@ -1193,84 +1201,20 @@ module npu_csr #(
                         12'h070: wb_dat_o <= r_tile_cfg;
                         12'h074: wb_dat_o <= r_tile_count;
                         12'h078: wb_dat_o <= r_sram_base;
-                        12'h07C: wb_dat_o <= r_kernel_eff;
-                        12'h080: wb_dat_o <= r_kernel_vol;
-                        12'h084: wb_dat_o <= r_k_depth;
-                        12'h088: wb_dat_o <= r_in_hw_elems;
-                        12'h08C: wb_dat_o <= r_in_total_words;
-                        12'h090: wb_dat_o <= r_tile_tail_hw;
-                        12'h094: wb_dat_o <= r_tile_vol_00;
-                        12'h098: wb_dat_o <= r_tile_vol_01;
-                        12'h09C: wb_dat_o <= r_tile_vol_10;
-                        12'h0A0: wb_dat_o <= r_tile_vol_11;
-                        12'h0A4: wb_dat_o <= r_ctrl_load_cfg;
-                        12'h0A8: wb_dat_o <= r_ctrl_2d_xfer_0;
-                        12'h0AC: wb_dat_o <= r_ctrl_2d_xfer_1;
-                        12'h0B0: wb_dat_o <= r_ctrl_in_stride_b;
-                        12'h0B4: wb_dat_o <= r_ctrl_out_stride_b;
-                        12'h0B8: wb_dat_o <= r_ctrl_in_first_y;
-                        12'h0BC: wb_dat_o <= r_ctrl_in_step_y;
-                        12'h0C0: wb_dat_o <= r_ctrl_in_first_x;
-                        12'h0C4: wb_dat_o <= r_ctrl_in_step_x;
-                        12'h0C8: wb_dat_o <= r_ctrl_out_step_y;
-                        12'h0CC: wb_dat_o <= r_ctrl_out_step_x;
-                        12'h0D0: wb_dat_o <= r_ctrl_out_row_w;
-                        12'h0D4: wb_dat_o <= r_ctrl_out_xfer_0;
-                        12'h0D8: wb_dat_o <= r_ctrl_out_xfer_1;
-                        12'h0DC: wb_dat_o <= r_ctrl_last_wgt_w;
-                        12'h0E0: wb_dat_o <= r_ctrl_gm_xfer;
-                        12'h0E4: wb_dat_o <= r_pool_recip;
-                        12'h0E8: wb_dat_o <= r_rsz_scale_h_lo;
-                        12'h0EC: wb_dat_o <= r_rsz_scale_h_hi;
-                        12'h0F0: wb_dat_o <= r_rsz_scale_w_lo;
-                        12'h0F4: wb_dat_o <= r_rsz_scale_w_hi;
-                        12'h0F8: wb_dat_o <= r_rsz_tstep_h_lo;
-                        12'h0FC: wb_dat_o <= r_rsz_tstep_h_hi;
 
                         // Group 2: DMA Configuration
                         12'h100: wb_dat_o <= r_dma_in_addr;
                         12'h104: wb_dat_o <= r_dma_out_addr;
-                        12'h108: wb_dat_o <= r_dma_wgt_addr;
                         12'h10C: wb_dat_o <= r_dma_param_addr;
                         12'h110: wb_dat_o <= r_dma_in_stride;
                         12'h114: wb_dat_o <= r_dma_out_stride;
                         12'h118: wb_dat_o <= r_dma_ctrl;
-                        12'h11C: wb_dat_o <= dma_status;
                         12'h120: wb_dat_o <= r_dma_add_b_addr;
                         12'h124: wb_dat_o <= r_dma_add_param;
                         12'h128: wb_dat_o <= r_dma_in_size;
                         12'h12C: wb_dat_o <= r_dma_wgt_size;
                         12'h130: wb_dat_o <= r_dma_out_size;
-                        12'h134: wb_dat_o <= r_dma_tile_in_size;
-                        12'h138: wb_dat_o <= r_dma_tile_out_size;
-                        12'h140: wb_dat_o <= r_dma_store_mode;
-                        12'h144: wb_dat_o <= r_dma_row_cfg;
-                        12'h148: wb_dat_o <= r_dma_wgt_per_oc;
-                        12'h14C: wb_dat_o <= r_wgt_layout;
-                        12'h150: wb_dat_o <= r_next_param_addr;
-                        12'h154: wb_dat_o <= r_next_param_cfg;
-                        12'h158: wb_dat_o <= r_param_bank_ctrl;
-                        12'h15C: wb_dat_o <= {PARAM_HALF_WORDS, 15'd0,
-                                              hw_next_param_ready};
-                        12'h160: wb_dat_o <= r_super_ctrl;
-                        // bit0=implemented capability (0 for this isolated
-                        // foundation), bit1=frozen, [3:2]=active slot.
-                        12'h164: wb_dat_o <= {28'd0, ctrl_super_slot,
-                                              r_super_frozen, 1'b0};
-                        12'h13C: wb_dat_o <= r_tile_in_hw;
-                        12'h168: wb_dat_o <= r_rsz_tstep_w_lo;
-                        12'h16C: wb_dat_o <= r_rsz_tstep_w_hi;
-                        12'h170: wb_dat_o <= r_rsz_cstep_h_lo;
-                        12'h174: wb_dat_o <= r_rsz_cstep_h_hi;
-                        12'h178: wb_dat_o <= r_rsz_cstep_w_lo;
-                        12'h17C: wb_dat_o <= r_rsz_cstep_w_hi;
-                        12'h1D4: wb_dat_o <= r_super_in_xfer_0;
-                        12'h1D8: wb_dat_o <= r_super_in_xfer_1;
-                        12'h1DC: wb_dat_o <= r_super_in_row_w;
-                        12'h1E0: wb_dat_o <= r_super_in_col_w;
-                        12'h1E4: wb_dat_o <= r_cmdq_addr;
                         12'h1E8: wb_dat_o <= {30'd0, r_cmdq_ctrl[1], 1'b0};
-                        12'h1EC: wb_dat_o <= cmdq_status_reg;
 
                         // Group 3: Post-Processing Configuration
                         12'h180: wb_dat_o <= r_post_ctrl;
@@ -1281,13 +1225,7 @@ module npu_csr #(
                         12'h194: wb_dat_o <= r_dma_add_param;  // dual-map
                         12'h198: wb_dat_o <= r_dma_add_b_addr; // dual-map
                         12'h19C: wb_dat_o <= r_post_add_stride;
-
-                        12'b0100_????_????:
-                            if ((r_super_ctrl[3] || r_super_ctrl[9:8] < 2'd3)
-                                && addr[7:2] < 6'd44)
-                                wb_dat_o <= super_wb_rdata;
-                            else
-                                wb_dat_o <= 32'd0;
+`endif
 
                         default: wb_dat_o <= 32'd0;
                     endcase

@@ -937,10 +937,17 @@ module npu_top #(
     assign      dma_busy  = rd_dma_busy || wr_dma_busy;
     assign      dma_done  = rd_dma_done || (!st_dma_active && wr_dma_done);
 
+`ifdef SYNTHESIS
+    localparam DMA_PRE_ROT_A = 1;
+`else
+    localparam DMA_PRE_ROT_A = 0;
+`endif
+
     npu_dma #(
         .ADDR_W      (32),
         .DATA_W      (DMA_DATA_W),
-        .SRAM_ADDR_W (16)
+        .SRAM_ADDR_W (16),
+        .PRE_ROT_A   (DMA_PRE_ROT_A)
     ) u_dma_rd (
         .clk            (clk),
         .rst_n          (rst_n_dma_rd),
@@ -1235,13 +1242,15 @@ module npu_top #(
     wire [`SRAM_B_WIDTH-1:0] wgt_b_rdata;
 
     npu_act_pool #(
-        .BANK_DEPTH  (ACT_BANK_DEPTH),
-        .NUM_BANKS   (NUM_POOL_BANKS),
-        .ADDR_W      (ACT_ADDR_W),
-        .PORT_A_W    (DMA_DATA_W),
-        .RD_PIPE     (1),
-        .SHARED_B_WR (1),
-        .SHARED_A_WR (1)
+        .BANK_DEPTH     (ACT_BANK_DEPTH),
+        .NUM_BANKS      (NUM_POOL_BANKS),
+        .ADDR_W         (ACT_ADDR_W),
+        .PORT_A_W       (DMA_DATA_W),
+        .RD_PIPE        (1),
+        .SHARED_B_WR    (1),
+        .SHARED_A_WR    (1),
+        .PRE_ROT_A      (DMA_PRE_ROT_A),
+        .NO_SCALAR_B_WR (1)
     ) u_act_pool (
         .clk            (clk),
         .rst_n          (rst_n_pool),
@@ -1297,10 +1306,11 @@ module npu_top #(
     wire [`SRAM_B_WIDTH-1:0]    param_b_rdata;
 
     npu_sram #(
-        .DATA_W   (32),
-        .DEPTH    (PARAM_DEPTH),
-        .PORT_A_W (DMA_DATA_W),
-        .PORT_B_W (`SRAM_B_WIDTH)
+        .DATA_W         (32),
+        .DEPTH          (PARAM_DEPTH),
+        .PORT_A_W       (DMA_DATA_W),
+        .PORT_B_W       (`SRAM_B_WIDTH),
+        .EXTERNAL_ROT_A (DMA_PRE_ROT_A)
     ) u_sram_param (
         .clk    (clk),
         .a_en   (param_a_en),
