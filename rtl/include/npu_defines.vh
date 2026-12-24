@@ -66,10 +66,18 @@
 `define WEIGHT_BUF_SIZE (`WGT_KB * 1024)
 `define PARAM_BUF_SIZE  (`PARAM_KB * 1024)
 
+// ─── Precision configuration ───
+// HAS_INT16 = 1 (default): dual INT8 + INT16 datapath (16-bit lane storage, 44-bit acc)
+// HAS_INT16 = 0          : pure INT8 datapath (8-bit lane storage, 32-bit acc, 512b obuf,
+//                          narrower PPU/VecALU/ParamCache/Pool for minimal LUT/FF area)
+`ifndef HAS_INT16
+`define HAS_INT16      1
+`endif
+
 // ─── Data widths ───
-`define DATA_WIDTH     16     // Data port width (always 16-bit; INT8 sign-extends)
+`define DATA_WIDTH     (`HAS_INT16 ? 16 : 8)
 `ifndef ACC_WIDTH
-`define ACC_WIDTH      44     // Phase-1 baseline; supports INT16 model accumulation
+`define ACC_WIDTH      (`HAS_INT16 ? 44 : 32)
 `endif
 `define MULT_WIDTH     16     // Multiplier operand width (for M parameter)
 `define BIAS_WIDTH     64     // Per-channel bias width
@@ -164,7 +172,7 @@
 `define PARAM_BYTES_PER_CH  14
 `define PARAM_M_BITS        15
 `define PARAM_S_BITS        6
-`define PARAM_ZP_BITS       16
+`define PARAM_ZP_BITS       (`HAS_INT16 ? 16 : 8)
 `define PARAM_BIAS_BITS     64
 
 `endif // NPU_DEFINES_VH

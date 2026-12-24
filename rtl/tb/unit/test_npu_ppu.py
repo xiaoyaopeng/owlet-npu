@@ -4,6 +4,7 @@
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge, ClockCycles
+import os
 import random
 
 from utils.clock_reset import clock_reset
@@ -63,7 +64,7 @@ async def push_and_wait(dut, acc, bias, M, S, zp, mode=MODE_CONV_REQ,
     dut.bias.value = to_signed(bias, len(dut.bias))
     dut.mult_m.value = int(M) & 0x7FFF
     dut.shift_s.value = int(S) & 0x3F
-    dut.zero_point.value = to_signed(zp, 16)
+    dut.zero_point.value = to_signed(zp, len(dut.zero_point))
     dut.in_valid.value = 1
     await RisingEdge(dut.clk)
     dut.in_valid.value = 0
@@ -244,7 +245,7 @@ async def test_streaming_pipeline(dut):
             dut.bias.value = to_signed(bias, len(dut.bias))
             dut.mult_m.value = M & 0x7FFF
             dut.shift_s.value = S & 0x3F
-            dut.zero_point.value = to_signed(zp, 16)
+            dut.zero_point.value = to_signed(zp, len(dut.zero_point))
             dut.in_valid.value = 1
         else:
             dut.in_valid.value = 0
@@ -308,6 +309,9 @@ async def test_rounding(dut):
 @cocotb.test()
 async def test_int16_non_conv_saturation(dut):
     """Verify INT16 saturation in non-CONV modes when |acc_in| exceeds 17-bit range."""
+    if int(os.environ.get("HAS_INT16", "1")) == 0:
+        dut._log.info("Skipping INT16 saturation test under HAS_INT16=0")
+        return
     await reset_dut(dut)
     dut.int16_mode.value = 1
     dut.clamp_max.value = 32767

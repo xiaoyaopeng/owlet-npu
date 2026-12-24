@@ -23,7 +23,7 @@ module npu_csr #(
     parameter VERSION_MINOR = 8'd0,
     parameter VERSION_PATCH = 8'd0,
     // Hardware config
-    parameter HAS_INT16     = 1,
+    parameter HAS_INT16     = `HAS_INT16,
     parameter HAS_LUT       = 0,
     parameter HAS_IPU       = 0,
     parameter DMA_BUS_W_P   = `DMA_BUS_WIDTH,
@@ -817,7 +817,7 @@ module npu_csr #(
     assign reg_next_param_addr  = r_eff_desc[34];
     assign reg_next_param_cfg   = r_eff_desc[35];
     assign reg_param_bank_ctrl  = r_eff_desc[36];
-    assign reg_post_ctrl        = {24'd0, r_eff_int16, r_eff_desc[37][6:0]};
+    assign reg_post_ctrl        = {24'd0, ((HAS_INT16 != 0) ? r_eff_int16 : 1'b0), r_eff_desc[37][6:0]};
     assign reg_post_param_addr  = r_eff_desc[18]; // dual-mapped
     assign reg_post_param_count = {20'd0, r_eff_desc[38][11:0]};
     assign reg_post_clamp       = {16'd0, r_eff_desc[39][15:0]};

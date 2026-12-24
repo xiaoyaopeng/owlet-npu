@@ -22,6 +22,7 @@ include ../../configs/load.mk
 
 TARGET ?= $(HW_TARGET)
 # Tests that size flattened operand buses read these back from the environment.
+export HAS_INT16
 export ARRAY_SIZE
 export SPAD_KB
 export DMA_BUS_WIDTH
@@ -109,7 +110,7 @@ endif
 
 # ─── Compile flags ───
 ifeq ($(SIM),verilator)
-COMPILE_ARGS = +incdir+$(INC_DIR) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
+COMPILE_ARGS = +incdir+$(INC_DIR) -DHAS_INT16=$(HAS_INT16) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
                -DPPU_LANES=$(PPU_LANES) -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG) $(TARGET_FLAG) $(ALIGN_FLAGS) \
                -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-WIDTHCONCAT
 ifdef DEBUG
@@ -122,7 +123,7 @@ ifdef FAST_SIM
 COMPILE_ARGS += +define+SYNTHESIS
 endif
 else
-COMPILE_ARGS = -g2012 -I$(INC_DIR) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
+COMPILE_ARGS = -g2012 -I$(INC_DIR) -DHAS_INT16=$(HAS_INT16) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
                -DPPU_LANES=$(PPU_LANES) -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG) $(TARGET_FLAG) $(ALIGN_FLAGS)
 ifdef DBG_ROW
 COMPILE_ARGS += -DDBG_ROW

@@ -847,13 +847,14 @@ module tb_npu_bus_cfg;
         rst_n = 1'b1;
         repeat (4) @(posedge clk);
 
-        // 1. Check REG_HW_CONFIG [29:27]
+        // 1. Check REG_HW_CONFIG [29:27] and [24] (HAS_INT16)
         csr_read(12'h018, hw_cfg);
         exp_dw_enc = (BUS_W == 128) ? 2'd2 : (BUS_W == 64) ? 2'd1 : 2'd0;
         exp_proto  = (`DMA_BUS_PROTO != 0) ? 1'b1 : 1'b0;
-        if (hw_cfg[28:27] !== exp_dw_enc || hw_cfg[29] !== exp_proto)
-            $fatal(1, "FAIL: HW_CONFIG=0x%08x [29:27]=%b want {%b,%b}",
-                   hw_cfg, hw_cfg[29:27], exp_proto, exp_dw_enc);
+        if (hw_cfg[28:27] !== exp_dw_enc || hw_cfg[29] !== exp_proto
+            || hw_cfg[24] !== (`HAS_INT16 != 0))
+            $fatal(1, "FAIL: HW_CONFIG=0x%08x [29:27]=%b [24]=%b want {%b,%b} int16=%b",
+                   hw_cfg, hw_cfg[29:27], hw_cfg[24], exp_proto, exp_dw_enc, (`HAS_INT16 != 0));
 
         // 2. Aligned contiguous transfer & compute
         run_conv_test(32'h0000_1000, 32'h0000_2000, 32'h0000_3000, 32'h0000_4000, 32'd0, 32'd0);

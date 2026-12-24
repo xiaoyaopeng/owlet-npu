@@ -7,13 +7,14 @@
 `include "npu_defines.vh"
 
 module npu_ppu_bank #(
-    parameter N       = `ARRAY_SIZE,
-    parameter ACC_W   = `ACC_WIDTH,
-    parameter DATA_W  = `DATA_WIDTH,
-    parameter BIAS_W  = `BIAS_WIDTH,
-    parameter MULT_W  = `PARAM_M_BITS,
-    parameter SHIFT_W = `PARAM_S_BITS,
-    parameter ZP_W    = `PARAM_ZP_BITS
+    parameter N         = `ARRAY_SIZE,
+    parameter ACC_W     = `ACC_WIDTH,
+    parameter DATA_W    = `DATA_WIDTH,
+    parameter BIAS_W    = `BIAS_WIDTH,
+    parameter MULT_W    = `PARAM_M_BITS,
+    parameter SHIFT_W   = `PARAM_S_BITS,
+    parameter ZP_W      = `PARAM_ZP_BITS,
+    parameter HAS_INT16 = `HAS_INT16
 )(
     input  wire                         clk,
     input  wire                         rst_n,
@@ -33,7 +34,7 @@ module npu_ppu_bank #(
     input  wire [ACC_W*N-1:0]           bias_wide,
     input  wire [15*N-1:0]              mult_wide,
     input  wire [6*N-1:0]               shift_wide,
-    input  wire [16*N-1:0]              zp_wide,
+    input  wire [ZP_W*N-1:0]            zp_wide,
 
     // Legacy scalar feed (lane 0), used when valid_wide == 0
     input  wire signed [ACC_W-1:0]      acc_s,
@@ -41,7 +42,7 @@ module npu_ppu_bank #(
     input  wire signed [ACC_W-1:0]      bias_s,
     input  wire [14:0]                  mult_s,
     input  wire [5:0]                   shift_s,
-    input  wire signed [15:0]           zp_s,
+    input  wire signed [ZP_W-1:0]       zp_s,
 
     output wire [DATA_W*N-1:0]          out_wide,
     output wire [N-1:0]                 vout_wide,
@@ -51,6 +52,8 @@ module npu_ppu_bank #(
 
     assign out_s  = out_wide[DATA_W-1:0];
     assign vout_s = vout_wide[0];
+
+    wire eff_int16_mode = (HAS_INT16 != 0) ? int16_mode : 1'b0;
 
     // Single shared 4-stage layer-static control pipeline across all N lanes
     // (saves 22b x 4 x (N-1) = 1,320 FFs / ~150 SRLs in 16-lane bank).
@@ -63,12 +66,12 @@ module npu_ppu_bank #(
 
     always @(posedge clk) begin
         if (!stall) begin
-            s1_mode      <= mode;       s2a_mode      <= s1_mode;      s2_mode      <= s2a_mode;      s3_mode      <= s2_mode;
-            s1_relu_en   <= relu_en;    s2a_relu_en   <= s1_relu_en;   s2_relu_en   <= s2a_relu_en;   s3_relu_en   <= s2_relu_en;
-            s1_relu6_en  <= relu6_en;   s2a_relu6_en  <= s1_relu6_en;  s2_relu6_en  <= s2a_relu6_en;  s3_relu6_en  <= s2_relu6_en;
-            s1_zp_en     <= zp_en;      s2a_zp_en     <= s1_zp_en;     s2_zp_en     <= s2a_zp_en;     s3_zp_en     <= s2_zp_en;
-            s1_int16     <= int16_mode; s2a_int16     <= s1_int16;     s2_int16     <= s2a_int16;     s3_int16     <= s2_int16;
-            s1_clamp_max <= clamp_max;  s2a_clamp_max <= s1_clamp_max; s2_clamp_max <= s2a_clamp_max; s3_clamp_max <= s2_clamp_max;
+            s1_mode      <= mode;           s2a_mode      <= s1_mode;      s2_mode      <= s2a_mode;      s3_mode      <= s2_mode;
+            s1_relu_en   <= relu_en;        s2a_relu_en   <= s1_relu_en;   s2_relu_en   <= s2a_relu_en;   s3_relu_en   <= s2_relu_en;
+            s1_relu6_en  <= relu6_en;       s2a_relu6_en  <= s1_relu6_en;  s2_relu6_en  <= s2a_relu6_en;  s3_relu6_en  <= s2_relu6_en;
+            s1_zp_en     <= zp_en;          s2a_zp_en     <= s1_zp_en;     s2_zp_en     <= s2a_zp_en;     s3_zp_en     <= s2_zp_en;
+            s1_int16     <= eff_int16_mode; s2a_int16     <= s1_int16;     s2_int16     <= s2a_int16;     s3_int16     <= s2_int16;
+            s1_clamp_max <= clamp_max;      s2a_clamp_max <= s1_clamp_max; s2_clamp_max <= s2a_clamp_max; s3_clamp_max <= s2_clamp_max;
         end
     end
 
@@ -80,7 +83,7 @@ module npu_ppu_bank #(
             wire signed [ACC_W-1:0] bias_i;
             wire [14:0]             m_i;
             wire [5:0]              s_i;
-            wire signed [15:0]      zp_i;
+            wire signed [ZP_W-1:0]  zp_i;
 
             if (gi == 0) begin : lane0
                 assign val_i  = valid_wide[0] | valid_s;
@@ -88,19 +91,20 @@ module npu_ppu_bank #(
                 assign bias_i = valid_wide[0] ? bias_wide[ACC_W-1:0] : bias_s;
                 assign m_i    = valid_wide[0] ? mult_wide[14:0] : mult_s;
                 assign s_i    = valid_wide[0] ? shift_wide[5:0] : shift_s;
-                assign zp_i   = valid_wide[0] ? zp_wide[15:0] : zp_s;
+                assign zp_i   = valid_wide[0] ? zp_wide[ZP_W-1:0] : zp_s;
             end else begin : lanen
                 assign val_i  = valid_wide[gi];
                 assign acc_i  = acc_wide[ACC_W*gi +: ACC_W];
                 assign bias_i = bias_wide[ACC_W*gi +: ACC_W];
                 assign m_i    = mult_wide[15*gi +: 15];
                 assign s_i    = shift_wide[6*gi +: 6];
-                assign zp_i   = zp_wide[16*gi +: 16];
+                assign zp_i   = zp_wide[ZP_W*gi +: ZP_W];
             end
 
             npu_ppu_lane #(
                 .ACC_W(ACC_W), .DATA_W(DATA_W), .BIAS_W(BIAS_W),
-                .MULT_W(MULT_W), .SHIFT_W(SHIFT_W), .ZP_W(ZP_W)
+                .MULT_W(MULT_W), .SHIFT_W(SHIFT_W), .ZP_W(ZP_W),
+                .HAS_INT16(HAS_INT16)
             ) u_ppu (
                 .clk(clk), .rst_n(rst_n), .stall(stall),
                 .mode_s0(mode), .bias_en_s0(bias_en),

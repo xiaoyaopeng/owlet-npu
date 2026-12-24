@@ -80,14 +80,14 @@ module npu_compute_tb #(
     wire signed [ACC_W-1:0]            ppu_bias;
     wire [14:0]                         ppu_mult_m;
     wire [5:0]                          ppu_shift_s;
-    wire signed [15:0]                 ppu_zero_point;
+    wire signed [`PARAM_ZP_BITS-1:0]   ppu_zero_point;
     wire signed [DATA_W-1:0]           ppu_out_data;
     wire                                ppu_out_valid;
     wire [ACC_W*`PPU_LANES-1:0]        ppu_acc_w, ppu_bias_w;
     wire [`PPU_LANES-1:0]              ppu_valid_w, ppu_vout_w;
     wire [15*`PPU_LANES-1:0]           ppu_mult_w;
     wire [6*`PPU_LANES-1:0]            ppu_shift_w;
-    wire [16*`PPU_LANES-1:0]           ppu_zp_w;
+    wire [`PARAM_ZP_BITS*`PPU_LANES-1:0] ppu_zp_w;
     wire [DATA_W*`PPU_LANES-1:0]       ppu_out_w;
 
     // ═══════════════════════════════════════════════════════════════════
@@ -261,7 +261,7 @@ module npu_compute_tb #(
         .bias_en(ppu_bias_en),
         .zp_en(ppu_zp_en),
         .int16_mode(cfg_int16),
-        .clamp_max(16'sd127),
+        .clamp_max(`HAS_INT16 ? 16'sd127 : 8'sd127),
         .acc_wide(ppu_acc_w), .valid_wide(ppu_valid_w),
         .bias_wide(ppu_bias_w), .mult_wide(ppu_mult_w),
         .shift_wide(ppu_shift_w), .zp_wide(ppu_zp_w),

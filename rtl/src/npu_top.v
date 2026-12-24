@@ -27,7 +27,8 @@ module npu_top #(
     parameter OFM_DEPTH   = `OFM_DEPTH,
     parameter WGT_DEPTH   = `WGT_DEPTH_W,
     parameter PARAM_DEPTH = `PARAM_DEPTH_W,
-    parameter DMA_DATA_W  = `DMA_BUS_WIDTH
+    parameter DMA_DATA_W  = `DMA_BUS_WIDTH,
+    parameter HAS_INT16   = `HAS_INT16
 )(
     input  wire         clk,
     input  wire         rst_n,
@@ -526,6 +527,7 @@ module npu_top #(
 
     npu_csr #(
         .ARRAY_SZ     (ARRAY_SIZE),
+        .HAS_INT16    (HAS_INT16),
         .SPAD_KB_P    (SPAD_KB),
         .PARAM_DEPTH_P(PARAM_DEPTH),
         .DMA_BUS_W_P  (DMA_DATA_W),
@@ -708,7 +710,8 @@ module npu_top #(
         .IFM_DEPTH   (IFM_DEPTH),
         .OFM_DEPTH   (OFM_DEPTH),
         .WGT_DEPTH   (WGT_DEPTH),
-        .PARAM_DEPTH (PARAM_DEPTH)
+        .PARAM_DEPTH (PARAM_DEPTH),
+        .HAS_INT16   (HAS_INT16)
     ) u_ctrl (
         .clk            (clk),
         .rst_n          (rst_n_ctrl),
@@ -1397,17 +1400,18 @@ module npu_top #(
     wire [`PPU_LANES-1:0]              ppu_valid_w, ppu_vout_w;
     wire [15*`PPU_LANES-1:0]           ppu_mult_w;
     wire [6*`PPU_LANES-1:0]            ppu_shift_w;
-    wire [16*`PPU_LANES-1:0]           ppu_zp_w;
+    wire [`PARAM_ZP_BITS*`PPU_LANES-1:0] ppu_zp_w;
     wire [`DATA_WIDTH*`PPU_LANES-1:0] ppu_out_w;
 
     npu_ppu_bank #(
-        .N       (`PPU_LANES),
-        .ACC_W   (`ACC_WIDTH),
-        .DATA_W  (`DATA_WIDTH),
-        .BIAS_W  (`BIAS_WIDTH),
-        .MULT_W  (`PARAM_M_BITS),
-        .SHIFT_W (`PARAM_S_BITS),
-        .ZP_W    (`PARAM_ZP_BITS)
+        .N         (`PPU_LANES),
+        .ACC_W     (`ACC_WIDTH),
+        .DATA_W    (`DATA_WIDTH),
+        .BIAS_W    (`BIAS_WIDTH),
+        .MULT_W    (`PARAM_M_BITS),
+        .SHIFT_W   (`PARAM_S_BITS),
+        .ZP_W      (`PARAM_ZP_BITS),
+        .HAS_INT16 (HAS_INT16)
     ) u_ppu_bank (
         .clk        (clk),
         .rst_n      (rst_n_ppu),
@@ -1475,7 +1479,9 @@ module npu_top #(
         .WGT_ADDR_W   (WGT_ADDR_W),
         .PARAM_ADDR_W (PARAM_ADDR_W),
         .DATA_W       (`DATA_WIDTH),
-        .ACC_W        (`ACC_WIDTH)
+        .ACC_W        (`ACC_WIDTH),
+        .ZP_W         (`PARAM_ZP_BITS),
+        .HAS_INT16    (HAS_INT16)
     ) u_compute (
         .clk            (clk),
         .rst_n          (rst_n_compute),

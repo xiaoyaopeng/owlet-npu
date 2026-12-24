@@ -172,9 +172,10 @@ async def test_csr_hw_config_read(dut):
     # Dynamic: read ARRAY_SIZE from RTL parameter
     array_sz = int(dut.ARRAY_SIZE.value)
     spad_kb = int(dut.SPAD_KB.value)
-    import math
+    import math, os
     dw_ch_log2 = int(math.log2(array_sz))
-    expected = ((0 << 25) | (1 << 24) | (spad_kb << 16)
+    has_int16 = 1 if int(os.environ.get("HAS_INT16", "1")) != 0 else 0
+    expected = ((0 << 25) | (has_int16 << 24) | (spad_kb << 16)
                 | (dw_ch_log2 << 12) | (1 << 8) | 64)
     assert hw_cfg == expected, f"Expected HW_CONFIG=0x{expected:08X}, got 0x{hw_cfg:08X}"
 

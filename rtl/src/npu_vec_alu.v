@@ -12,73 +12,80 @@
 `include "npu_defines.vh"
 
 module npu_vec_alu #(
-    parameter PPU_N = `PPU_LANES,
-    parameter ACC_W = `ACC_WIDTH
+    parameter PPU_N      = `PPU_LANES,
+    parameter ACC_W      = `ACC_WIDTH,
+    parameter HAS_INT16  = `HAS_INT16,
+    parameter OP_AC_W    = (HAS_INT16 != 0) ? 17 : 9,
+    parameter OP_BD_W    = (HAS_INT16 != 0) ? 17 : 16,
+    parameter VEC_PROD_W = OP_AC_W + OP_BD_W,
+    parameter VEC_SH_W   = (HAS_INT16 != 0) ? 33 : 25,
+    parameter RSZ_TOP_W  = (HAS_INT16 != 0) ? 26 : 16,
+    parameter RSZ_RND_W  = (HAS_INT16 != 0) ? 37 : 26
 )(
-    input  wire                     clk,
-    input  wire                     rst_n,
-    input  wire                     stall,
+    input  wire                        clk,
+    input  wire                        rst_n,
+    input  wire                        stall,
 
-    // ─── Shared PPU_N-lane 17x17 DSP Multiplier Bank (Add/Mul/Concat/Resize) ───
-    input  wire [17*PPU_N-1:0]      op_a_flat,
-    input  wire [17*PPU_N-1:0]      op_b_flat,
-    input  wire [17*PPU_N-1:0]      op_c_flat,
-    input  wire [17*PPU_N-1:0]      op_d_flat,
+    // ─── Shared PPU_N-lane DSP Multiplier Bank (Add/Mul/Concat/Resize) ───
+    input  wire [OP_AC_W*PPU_N-1:0]    op_a_flat,
+    input  wire [OP_BD_W*PPU_N-1:0]    op_b_flat,
+    input  wire [OP_AC_W*PPU_N-1:0]    op_c_flat,
+    input  wire [OP_BD_W*PPU_N-1:0]    op_d_flat,
 
-    // ─── Shared PPU_N-lane 33-bit Rounding Right-Shifter Control ───
-    input  wire                     sh_active,     // state == S_ADD_VEC_COMPUTE
-    input  wire                     sh_s2_vld,     // av_s2_vld
-    input  wire                     sh_sel_b,      // av_s2_b_r (0=phase A, 1=phase B)
-    input  wire                     sh_need_b,     // !(is_mul || is_concat)
-    input  wire                     is_mul,
-    input  wire [5:0]               add_S_A,
-    input  wire [5:0]               add_S_B,
-    input  wire signed [32:0]       add_rnd_a,
-    input  wire signed [32:0]       add_rnd_b,
-    output wire [34*PPU_N-1:0]      av_ra34_flat,
-    output wire [34*PPU_N-1:0]      av_rb34_flat,
+    // ─── Shared PPU_N-lane Rounding Right-Shifter Control ───
+    input  wire                        sh_active,     // state == S_ADD_VEC_COMPUTE
+    input  wire                        sh_s2_vld,     // av_s2_vld
+    input  wire                        sh_sel_b,      // av_s2_b_r (0=phase A, 1=phase B)
+    input  wire                        sh_need_b,     // !(is_mul || is_concat)
+    input  wire                        is_mul,
+    input  wire [5:0]                  add_S_A,
+    input  wire [5:0]                  add_S_B,
+    input  wire signed [VEC_SH_W-1:0]  add_rnd_a,
+    input  wire signed [VEC_SH_W-1:0]  add_rnd_b,
+    output wire [VEC_PROD_W*PPU_N-1:0] av_ra34_flat,
+    output wire [VEC_PROD_W*PPU_N-1:0] av_rb34_flat,
 
     // ─── Bilinear Resize Combiner Outputs (lanes 0..1 of multiplier bank) ───
-    output wire signed [25:0]       rsz_ip_top,
-    output wire signed [25:0]       rsz_ip_bot,
-    output wire signed [36:0]       rsz_ip_rnd,
+    output wire signed [RSZ_TOP_W-1:0] rsz_ip_top,
+    output wire signed [RSZ_TOP_W-1:0] rsz_ip_bot,
+    output wire signed [RSZ_RND_W-1:0] rsz_ip_rnd,
 
     // ─── 5-Stage Pipelined AvgPool Reciprocal Divider (S0..S4) ───
-    input  wire                     pd_active,     // state == S_POOL_VEC_DIV
-    input  wire                     pd_s0_vld,
-    input  wire                     pd_s0_last,
-    input  wire [5:0]               pd_s0_lane,
-    input  wire signed [ACC_W-1:0]  pd_s0_src,
-    input  wire [15:0]              pool_count,
-    input  wire [31:0]              pool_div_rcp_u32,
-    output reg                      pd_s4_vld,
-    output reg                      pd_s4_last,
-    output reg  [5:0]               pd_s4_lane,
-    output reg  signed [ACC_W-1:0]  pd_s4_res
+    input  wire                        pd_active,     // state == S_POOL_VEC_DIV
+    input  wire                        pd_s0_vld,
+    input  wire                        pd_s0_last,
+    input  wire [5:0]                  pd_s0_lane,
+    input  wire signed [ACC_W-1:0]     pd_s0_src,
+    input  wire [15:0]                 pool_count,
+    input  wire [31:0]                 pool_div_rcp_u32,
+    output reg                         pd_s4_vld,
+    output reg                         pd_s4_last,
+    output reg  [5:0]                  pd_s4_lane,
+    output reg  signed [ACC_W-1:0]     pd_s4_res
 );
 
-    // ─── 1. Shared PPU_N-lane 2x 17x17 DSP48E1 Multiplier Bank ───
-    reg signed [33:0] mul_p0_r [0:PPU_N-1];
-    reg signed [33:0] mul_p1_r [0:PPU_N-1];
-    reg signed [33:0] ra34_r   [0:PPU_N-1];
-    reg signed [33:0] rb34_r   [0:PPU_N-1];
+    // ─── 1. Shared PPU_N-lane 2x Multiplier Bank (17x17 INT16 / 9x16 pure INT8) ───
+    reg signed [VEC_PROD_W-1:0] mul_p0_r [0:PPU_N-1];
+    reg signed [VEC_PROD_W-1:0] mul_p1_r [0:PPU_N-1];
+    reg signed [VEC_PROD_W-1:0] ra34_r   [0:PPU_N-1];
+    reg signed [VEC_PROD_W-1:0] rb34_r   [0:PPU_N-1];
 
-    wire [5:0]        sh_amt_w   = sh_sel_b ? add_S_B   : add_S_A;
-    wire signed [32:0] sh_rnd33_w = sh_sel_b ? add_rnd_b : add_rnd_a;
-    wire              sh_ra_en   = sh_active && sh_s2_vld && !sh_sel_b;
-    wire              sh_rb_en   = sh_active && sh_s2_vld &&  sh_sel_b;
-    wire              sh_rb_clr  = sh_ra_en && !sh_need_b;
+    wire [5:0]                 sh_amt_w = sh_sel_b ? add_S_B   : add_S_A;
+    wire signed [VEC_SH_W-1:0] sh_rnd_w = sh_sel_b ? add_rnd_b : add_rnd_a;
+    wire                       sh_ra_en = sh_active && sh_s2_vld && !sh_sel_b;
+    wire                       sh_rb_en = sh_active && sh_s2_vld &&  sh_sel_b;
+    wire                       sh_rb_clr = sh_ra_en && !sh_need_b;
 
     genvar ml;
     generate
         for (ml = 0; ml < PPU_N; ml = ml + 1) begin : g_vec_lane
-            wire signed [16:0] op_a_l = $signed(op_a_flat[17*ml +: 17]);
-            wire signed [16:0] op_b_l = $signed(op_b_flat[17*ml +: 17]);
-            wire signed [16:0] op_c_l = $signed(op_c_flat[17*ml +: 17]);
-            wire signed [16:0] op_d_l = $signed(op_d_flat[17*ml +: 17]);
+            wire signed [OP_AC_W-1:0]    op_a_l = $signed(op_a_flat[OP_AC_W*ml +: OP_AC_W]);
+            wire signed [OP_BD_W-1:0]    op_b_l = $signed(op_b_flat[OP_BD_W*ml +: OP_BD_W]);
+            wire signed [OP_AC_W-1:0]    op_c_l = $signed(op_c_flat[OP_AC_W*ml +: OP_AC_W]);
+            wire signed [OP_BD_W-1:0]    op_d_l = $signed(op_d_flat[OP_BD_W*ml +: OP_BD_W]);
 
-            wire signed [33:0] p0_w   = op_a_l * op_b_l;
-            wire signed [33:0] p1_w   = op_c_l * op_d_l;
+            wire signed [VEC_PROD_W-1:0] p0_w   = op_a_l * op_b_l;
+            wire signed [VEC_PROD_W-1:0] p1_w   = op_c_l * op_d_l;
 
             always @(posedge clk) begin
                 if (!stall) begin
@@ -87,40 +94,69 @@ module npu_vec_alu #(
                 end
             end
 
-            // ─── 2. Time-Shared 33-bit 5-Stage Rounding Right-Shifter ───
-            wire [31:0]        sh_p32_w   = sh_sel_b ? mul_p1_r[ml][31:0]
-                                                     : mul_p0_r[ml][31:0];
-            wire signed [32:0] sh_p33_w   = $signed({sh_p32_w[31], sh_p32_w});
-            wire signed [32:0] sh_sum33_w = sh_p33_w + sh_rnd33_w;
-            wire signed [32:0] sh_s5_w    = sh_sum33_w >>> sh_amt_w[4:0];
-            wire signed [32:0] sh_res33_w = (sh_amt_w == 6'd0) ? sh_p33_w
-                                          : sh_amt_w[5] ? ((sh_amt_w == 6'd32) ? 33'sd0 : {33{sh_p33_w[32]}})
-                                                        : sh_s5_w;
+            // ─── 2. Time-Shared 5-Stage Rounding Right-Shifter ───
+            wire signed [VEC_PROD_W-1:0] sh_res_ext_w;
+            if (HAS_INT16 != 0) begin : g_sh_i16
+                wire [31:0]        sh_p32_w   = sh_sel_b ? mul_p1_r[ml][31:0]
+                                                         : mul_p0_r[ml][31:0];
+                wire signed [32:0] sh_p33_w   = $signed({sh_p32_w[31], sh_p32_w});
+                wire signed [32:0] sh_sum33_w = sh_p33_w + sh_rnd_w;
+                wire signed [32:0] sh_s5_w    = sh_sum33_w >>> sh_amt_w[4:0];
+                wire signed [32:0] sh_res33_w = (sh_amt_w == 6'd0) ? sh_p33_w
+                                              : sh_amt_w[5] ? ((sh_amt_w == 6'd32) ? 33'sd0 : {33{sh_p33_w[32]}})
+                                                            : sh_s5_w;
+                assign sh_res_ext_w = {sh_res33_w[32], sh_res33_w};
+            end else begin : g_sh_i8
+                // Pure INT8: |a * M| <= 128 * 32767 = 4,194,176 < 2^22.
+                // 25-bit signed covers (p + 2^(S-1)) exactly for 1 <= S <= 23;
+                // for 24 <= S <= 32, (p + 2^(S-1)) >>> S is identically 0.
+                wire signed [24:0] sh_p25_w   = sh_sel_b ? mul_p1_r[ml][24:0]
+                                                         : mul_p0_r[ml][24:0];
+                wire signed [24:0] sh_sum25_w = sh_p25_w + sh_rnd_w;
+                wire signed [24:0] sh_s5_w    = sh_sum25_w >>> sh_amt_w[4:0];
+                assign sh_res_ext_w = (sh_amt_w == 6'd0)   ? sh_p25_w
+                                    : (sh_amt_w > 6'd32)   ? {25{sh_p25_w[24]}}
+                                    : (sh_amt_w >= 6'd24)  ? 25'sd0
+                                                           : sh_s5_w;
+            end
 
             always @(posedge clk) begin
                 if (!stall) begin
                     if (sh_ra_en)
-                        ra34_r[ml] <= is_mul ? mul_p0_r[ml] : {sh_res33_w[32], sh_res33_w};
+                        ra34_r[ml] <= is_mul ? mul_p0_r[ml] : sh_res_ext_w;
                     if (sh_rb_clr)
-                        rb34_r[ml] <= 34'sd0;
+                        rb34_r[ml] <= {VEC_PROD_W{1'b0}};
                     else if (sh_rb_en)
-                        rb34_r[ml] <= {sh_res33_w[32], sh_res33_w};
+                        rb34_r[ml] <= sh_res_ext_w;
                 end
             end
 
-            assign av_ra34_flat[34*ml +: 34] = ra34_r[ml];
-            assign av_rb34_flat[34*ml +: 34] = rb34_r[ml];
+            assign av_ra34_flat[VEC_PROD_W*ml +: VEC_PROD_W] = ra34_r[ml];
+            assign av_rb34_flat[VEC_PROD_W*ml +: VEC_PROD_W] = rb34_r[ml];
         end
     endgenerate
 
     // ─── 3. Bilinear Resize Interpolation Combiners ───
-    assign rsz_ip_top = mul_p0_r[0][25:0] + mul_p1_r[0][25:0];
-    assign rsz_ip_bot = mul_p0_r[1][25:0] + mul_p1_r[1][25:0];
-    wire signed [36:0] rsz_ip2_t_w = ($signed({{3{mul_p0_r[0][33]}}, mul_p0_r[0]}) <<< 15)
-                                   + $signed({{3{mul_p1_r[0][33]}}, mul_p1_r[0]});
-    wire signed [36:0] rsz_ip2_b_w = ($signed({{3{mul_p0_r[1][33]}}, mul_p0_r[1]}) <<< 15)
-                                   + $signed({{3{mul_p1_r[1][33]}}, mul_p1_r[1]});
-    assign rsz_ip_rnd = (rsz_ip2_t_w + rsz_ip2_b_w + 37'sd32768) >>> 16;
+    generate
+        if (HAS_INT16 != 0) begin : g_rsz_i16
+            assign rsz_ip_top = mul_p0_r[0][25:0] + mul_p1_r[0][25:0];
+            assign rsz_ip_bot = mul_p0_r[1][25:0] + mul_p1_r[1][25:0];
+            wire signed [36:0] rsz_ip2_t_w = ($signed({{3{mul_p0_r[0][33]}}, mul_p0_r[0]}) <<< 15)
+                                           + $signed({{3{mul_p1_r[0][33]}}, mul_p1_r[0]});
+            wire signed [36:0] rsz_ip2_b_w = ($signed({{3{mul_p0_r[1][33]}}, mul_p0_r[1]}) <<< 15)
+                                           + $signed({{3{mul_p1_r[1][33]}}, mul_p1_r[1]});
+            assign rsz_ip_rnd = (rsz_ip2_t_w + rsz_ip2_b_w + 37'sd32768) >>> 16;
+        end else begin : g_rsz_i8
+            // Pure INT8: top/bot fit in 16-bit signed (split [15:8] hi + [7:0] lo -> <<< 8)
+            assign rsz_ip_top = mul_p0_r[0][15:0] + mul_p1_r[0][15:0];
+            assign rsz_ip_bot = mul_p0_r[1][15:0] + mul_p1_r[1][15:0];
+            wire signed [25:0] rsz_ip2_t_w = ($signed({mul_p0_r[0][24], mul_p0_r[0]}) <<< 8)
+                                           + $signed({mul_p1_r[0][24], mul_p1_r[0]});
+            wire signed [25:0] rsz_ip2_b_w = ($signed({mul_p0_r[1][24], mul_p0_r[1]}) <<< 8)
+                                           + $signed({mul_p1_r[1][24], mul_p1_r[1]});
+            assign rsz_ip_rnd = (rsz_ip2_t_w + rsz_ip2_b_w + 26'sd32768) >>> 16;
+        end
+    endgenerate
 
     // ─── 4. 5-Stage Pipelined AvgPool Reciprocal Divider (S1..S4) ───
     reg                    pd_s1_vld, pd_s2_vld, pd_s3_vld;
@@ -149,7 +185,14 @@ module npu_vec_alu #(
         (pool_count == 16'd32) ? (pd_s2_rnd >> 5) :
         (pool_count == 16'd64) ? (pd_s2_rnd >> 6) :
                                  pd_s2_prod64_w[63:32];
-    wire signed [ACC_W-1:0] pd_s3_quot_s = $signed({{(ACC_W-32){1'b0}}, pd_s3_quot});
+    wire signed [ACC_W-1:0] pd_s3_quot_s;
+    generate
+        if (ACC_W > 32) begin : g_pd_q_ext
+            assign pd_s3_quot_s = $signed({{(ACC_W-32){1'b0}}, pd_s3_quot});
+        end else begin : g_pd_q_eq
+            assign pd_s3_quot_s = $signed(pd_s3_quot[ACC_W-1:0]);
+        end
+    endgenerate
     wire signed [ACC_W-1:0] pd_s3_res_w  = pd_s3_is1 ? pd_s3_src
                                          : (pd_s3_neg ? (-pd_s3_quot_s) : pd_s3_quot_s);
 

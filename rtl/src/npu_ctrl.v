@@ -21,7 +21,8 @@ module npu_ctrl #(
     parameter integer IFM_DEPTH   = `IFM_DEPTH,
     parameter integer OFM_DEPTH   = `OFM_DEPTH,
     parameter integer WGT_DEPTH   = `WGT_DEPTH_W,
-    parameter integer PARAM_DEPTH = `PARAM_DEPTH_W
+    parameter integer PARAM_DEPTH = `PARAM_DEPTH_W,
+    parameter integer HAS_INT16   = `HAS_INT16
 )(
     input  wire         clk,
     input  wire         rst_n,
@@ -319,11 +320,12 @@ module npu_ctrl #(
                              && (cfg_tile_w == 0);
 
     // Element byte scaling helper: x * (cfg_int16 ? 2 : 1) without inferring $mul
+    wire eff_int16 = (HAS_INT16 != 0) ? cfg_int16 : 1'b0;
     function [31:0] sh_esz32;
         input [31:0] v;
         input        is16;
         begin
-            sh_esz32 = is16 ? {v[30:0], 1'b0} : v;
+            sh_esz32 = ((HAS_INT16 != 0) && is16) ? {v[30:0], 1'b0} : v;
         end
     endfunction
 
@@ -474,7 +476,7 @@ module npu_ctrl #(
                                 : (swap_next ? p1_depth_w : p0_depth_w);
     wire [31:0] ofm_cap = db_en ? {16'd0, ofm_half_chk}
                                 : (swap_next ? p0_depth_w : p1_depth_w);
-    wire [15:0] full_ks_cap = cfg_int16 ? eff_wgt_depth[20:5]
+    wire [15:0] full_ks_cap = eff_int16 ? eff_wgt_depth[20:5]
                                         : eff_wgt_depth[19:4];
     wire [15:0] half_ks_cap = {1'b0, full_ks_cap[15:1]};
     wire [15:0] row_ks_cap_c = ks_pp_en_c ? half_ks_cap : full_ks_cap;
@@ -532,7 +534,7 @@ module npu_ctrl #(
     // S_RELOAD_WGT_MUL, and S_WAIT_COMP prefetch step 1 (0 DSPs).
     // Under S1 (WGT_ALIGN_64B=1), each K-step uses a power-of-two byte slot
     // (8/16/32/64/128B = 1<<3..7) and each group load is rounded up to 64B (16 words).
-    wire [7:0]  r_mul_nch_b_w   = cfg_int16 ? {r_mul_nch, 1'b0} : {1'b0, r_mul_nch};
+    wire [7:0]  r_mul_nch_b_w   = eff_int16 ? {r_mul_nch, 1'b0} : {1'b0, r_mul_nch};
     wire [2:0]  r_mul_slot_sh_w = (r_mul_nch_b_w > 8'd64) ? 3'd7
                                 : (r_mul_nch_b_w > 8'd32) ? 3'd6
                                 : (r_mul_nch_b_w > 8'd16) ? 3'd5
@@ -570,11 +572,11 @@ module npu_ctrl #(
     wire        pool_vec_stream  = r_pool_vec_stream;
     wire        slice_stream     = r_dw_stream | r_pool_stream;
     wire [15:0] dws_row_len      = pool_vec_stream ? 16'd16
-                                 : (cfg_int16 ? (`ARRAY_SIZE >> 1) : (`ARRAY_SIZE >> 2));
+                                 : (eff_int16 ? (`ARRAY_SIZE >> 1) : (`ARRAY_SIZE >> 2));
     wire [15:0] dws_row_count    = in_hw_elems[15:0];
     wire [31:0] dws_stride       = in_pixel_bytes;
     wire [31:0] dws_act_words32  = pool_vec_stream ? (in_hw_elems << 4)
-                                 : (cfg_int16 ? (in_hw_elems << (ASZ_SH - 1))
+                                 : (eff_int16 ? (in_hw_elems << (ASZ_SH - 1))
                                               : (in_hw_elems << (ASZ_SH - 2)));
     wire [31:0] dws_wgt_words32  = sh_esz32(dw_k_elems << (ASZ_SH - 2), cfg_int16);
     wire [15:0] dws_wgt_words    = dws_wgt_words32[15:0];
@@ -594,12 +596,12 @@ module npu_ctrl #(
     wire [15:0] param_grp_words_c = row_param_grp_c
                                   ? ({9'd0, row_ctrl_group_c} << 2)
                                   : pool_vec_stream_c
-                                  ? (cfg_int16 ? 16'd128 : 16'd256)
+                                  ? (eff_int16 ? 16'd128 : 16'd256)
                                   : (`ARRAY_SIZE * 4);
     wire [15:0] param_grp_words   = row_param_grp
                                   ? ({9'd0, row_ctrl_group} << 2)
                                   : pool_vec_stream
-                                  ? (cfg_int16 ? 16'd128 : 16'd256)
+                                  ? (eff_int16 ? 16'd128 : 16'd256)
                                   : (`ARRAY_SIZE * 4);
     wire [31:0] initial_param_words = param_needs_reload ? {16'd0, param_grp_words}
                                                          : {16'd0, param_words};
@@ -2968,13 +2970,13 @@ module npu_ctrl #(
                     wend = r_super_wend;
                     pend = r_super_pend;
                     if (super_load_slot == 2'd3)
-                        mode_bad = !ctrl_super_has_add || cfg_int16
+                        mode_bad = !ctrl_super_has_add || eff_int16
                                  || (cfg_dma_ctrl[3:0] != 4'd0)
                                  || cfg_dma_store_mode[1]
                                  || (cfg_dma_wgt_per_oc != 0)
                                  || (cfg_dma_add_b_addr == 32'd0);
                     else
-                        mode_bad = cfg_int16 || (cfg_dma_ctrl[3:0] != 4'd0)
+                        mode_bad = eff_int16 || (cfg_dma_ctrl[3:0] != 4'd0)
                                  || cfg_dma_store_mode[1]
                                  || (cfg_dma_wgt_per_oc != 0) || !cfg_wgt_layout
                                  || (cfg_dma_add_b_addr != 0)

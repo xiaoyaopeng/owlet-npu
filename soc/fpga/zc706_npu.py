@@ -76,7 +76,7 @@ class CRG(Module):
 class ZC706NPUSoC(SoCCore):
     def __init__(self, platform, sys_clk_freq=100e6, npu_clk_freq=80e6,
                  dma_bus_width=128, dma_bus_proto="axi4", ppu_lanes=16,
-                 wgt_align_64b=1, ch_align_4b=1, dma_align_16b=1, **kwargs):
+                 has_int16=1, wgt_align_64b=1, ch_align_4b=1, dma_align_16b=1, **kwargs):
         if dma_bus_width not in (32, 64, 128):
             raise ValueError(f"Unsupported dma_bus_width={dma_bus_width}; must be 32, 64, or 128")
         if dma_bus_proto not in ("wb", "axi4"):
@@ -126,6 +126,7 @@ class ZC706NPUSoC(SoCCore):
 
         verilog_defines = [
             "TARGET_FPGA_XILINX=1",
+            f"HAS_INT16={has_int16}",
             f"DMA_BUS_WIDTH={dma_bus_width}",
             f"PPU_LANES={ppu_lanes}",
             f"WGT_ALIGN_64B={wgt_align_64b}",
@@ -200,6 +201,8 @@ def main():
                                help="NPU DMA master bus protocol (default: axi4)")
     parser.add_target_argument("--ppu-lanes", default=16, type=int, choices=[8, 16],
                                help="Parallel PPU/Eltwise lanes (default: 16; 8 for compact LUT/DSP)")
+    parser.add_target_argument("--has-int16", default=1, type=int, choices=[0, 1],
+                               help="Enable INT16 datapath (default: 1; 0 for compact pure-INT8)")
     parser.add_target_argument("--wgt-align-64b", default=1, type=int, choices=[0, 1],
                                help="S1: 64B-aligned weight groups (default: 1)")
     parser.add_target_argument("--ch-align-4b", default=1, type=int, choices=[0, 1],
@@ -216,6 +219,7 @@ def main():
         dma_bus_width=args.dma_bus_width,
         dma_bus_proto=args.dma_bus_proto,
         ppu_lanes=args.ppu_lanes,
+        has_int16=args.has_int16,
         wgt_align_64b=args.wgt_align_64b,
         ch_align_4b=args.ch_align_4b,
         dma_align_16b=args.dma_align_16b,

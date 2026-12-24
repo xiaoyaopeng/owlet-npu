@@ -11,12 +11,18 @@
 # HW_TARGET: (empty -> TARGET_ASIC default in npu_defines.vh)
 #            | TARGET_ASIC | TARGET_FPGA_XILINX | TARGET_FPGA_ALTERA
 HW_TARGET      ?=
+# Precision mode: 1 = INT8+INT16 (default, backward compatible), 0 = pure INT8 (compact)
+HAS_INT16      ?= 1
 # PPU & Eltwise vector width: 16 (default, peak throughput) or 8 (compact: -7K LUT / -32 DSP)
 PPU_LANES      ?= 16
 # Legacy DW fallback lane width alias (dense MAC array is always 64 lanes)
 ARRAY_SIZE     ?= 8
-# Accumulator width in bits (40, 44, or 48; 44 supports INT16 models)
+# Accumulator width in bits (44 default for INT16+INT8; 32 default for pure INT8)
+ifeq ($(HAS_INT16),0)
+ACC_WIDTH      ?= 32
+else
 ACC_WIDTH      ?= 44
+endif
 
 # ─── 1b. Software/Hardware Alignment Contracts (Architecture Spec) ───
 # WGT_ALIGN_64B: 1 = S1 (64B-aligned weight groups, pow2 K-step slot 8/16/32/64B)

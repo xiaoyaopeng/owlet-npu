@@ -16,7 +16,7 @@ TARGET     ?= $(HW_TARGET)
 
 TARGET_FLAG    = $(if $(TARGET),-D$(TARGET),)
 DMA_PROTO_FLAG = $(if $(filter 1 axi4,$(DMA_BUS_PROTO)),-DDMA_AXI4 -DDMA_BUS_PROTO=1,-DDMA_BUS_PROTO=0)
-HW_DEFINES     = -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
+HW_DEFINES     = -DHAS_INT16=$(HAS_INT16) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
                  -DIFM_KB=$(IFM_KB) -DOFM_KB=$(OFM_KB) -DWGT_KB=$(WGT_KB) -DPOOL_BANK_KB=$(POOL_BANK_KB) -DPARAM_KB=$(PARAM_KB) \
                  -DPPU_LANES=$(PPU_LANES) -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG) $(TARGET_FLAG) \
                  -DWGT_ALIGN_64B=$(WGT_ALIGN_64B) -DCH_ALIGN_4B=$(CH_ALIGN_4B) -DDMA_ALIGN_16B=$(DMA_ALIGN_16B)
@@ -82,7 +82,7 @@ test-bus-cfg:
 	@for w in 32 64 128; do \
 		for p in 0 1; do \
 			pflag=$$( [ $$p -eq 1 ] && echo "-DDMA_AXI4 -DDMA_BUS_PROTO=1" || echo "-DDMA_BUS_PROTO=0" ); \
-			$(IVERILOG) -g2012 -I$(INC_DIR) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
+			$(IVERILOG) -g2012 -I$(INC_DIR) -DHAS_INT16=$(HAS_INT16) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
 				-DPPU_LANES=$(PPU_LANES) $(TARGET_FLAG) -DDMA_BUS_WIDTH=$$w $$pflag \
 				-o $(SIM_DIR)/bus_cfg_w$${w}_p$${p}.vvp \
 				-s tb_npu_bus_cfg $(SRCS) $(TB_DIR)/bus_cfg/tb_npu_bus_cfg.v && \

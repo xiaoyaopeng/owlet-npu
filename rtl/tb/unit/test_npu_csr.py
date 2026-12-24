@@ -1,6 +1,7 @@
 # Open-NPU RTL — cocotb Tests for npu_csr (CSR Register File)
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import cocotb
 from cocotb.triggers import RisingEdge, Timer
 from cocotb.clock import Clock
@@ -73,9 +74,10 @@ async def test_hw_config_register(dut):
     # NUM_ARRAYS=1 → [11:8]=1
     num_arr = (val >> 8) & 0xF
     assert num_arr == 1, f"NUM_ARRAYS: got {num_arr}, expected 1"
-    # HAS_INT16=1 → bit 24
+    # HAS_INT16 → bit 24
+    expected_int16 = 1 if int(os.environ.get("HAS_INT16", "1")) != 0 else 0
     has_int16 = (val >> 24) & 1
-    assert has_int16 == 1, f"HAS_INT16: got {has_int16}, expected 1"
+    assert has_int16 == expected_int16, f"HAS_INT16: got {has_int16}, expected {expected_int16}"
     # HAS_LUT=0 → bit 25 (retired dead LUT RAM)
     has_lut = (val >> 25) & 1
     assert has_lut == 0, f"HAS_LUT: got {has_lut}, expected 0"

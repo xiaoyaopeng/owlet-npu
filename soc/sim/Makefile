@@ -39,6 +39,7 @@ VERILATOR_FLAGS = --cc --exe -O3 \
     --top-module $(VERILOG_TOP) \
     --Mdir $(OBJ_DIR) \
     -I$(NPU_INC_DIR) \
+    +define+HAS_INT16=$(HAS_INT16) \
     +define+ACC_WIDTH=$(ACC_WIDTH) \
     +define+SYNTHESIS
 
@@ -54,6 +55,9 @@ VERILATOR_FLAGS += +define+POOL_BANK_KB=$(POOL_BANK_KB)
 VERILATOR_FLAGS += +define+PARAM_KB=$(PARAM_KB)
 VERILATOR_FLAGS += +define+DMA_BUS_WIDTH=$(DMA_BUS_WIDTH)
 VERILATOR_FLAGS += +define+DDR_TIMING_DEFAULT=1
+ifneq ($(HAS_INT16),1)
+OBJ_DIR := $(OBJ_DIR)_i8
+endif
 ifneq ($(PPU_LANES),16)
 OBJ_DIR := $(OBJ_DIR)_p$(PPU_LANES)
 endif
