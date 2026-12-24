@@ -973,6 +973,7 @@ module npu_top #(
         .sram_wide_addr (),
         .sram_rdata_wide({`SRAM_B_WIDTH{1'b0}}),
         .sram_wide_wait (1'b0),
+        .sram_wide_pipe_wait(1'b0),
         .la_valid_o     (rd_la_valid),
         .la_addr_o      (rd_la_addr),
         .la_beats_o     (rd_la_beats),
@@ -1026,7 +1027,8 @@ module npu_top #(
         .sram_wide_en   (dma_sram_wide_en),
         .sram_wide_addr (dma_sram_wide_addr),
         .sram_rdata_wide(dma_sram_rdata_wide),
-        .sram_wide_wait (compute_uses_ofm_b),
+        .sram_wide_wait (compute_uses_ofm_b || compute_stall),
+        .sram_wide_pipe_wait(compute_stall),
         .la_valid_o     (),
         .la_addr_o      (),
         .la_beats_o     (),
@@ -1222,6 +1224,8 @@ module npu_top #(
     wire                    wgt_b_en;
     wire [WGT_ADDR_W-1:0]   wgt_b_addr;
     wire [`SRAM_B_WIDTH-1:0] wgt_b_rdata;
+    wire                    pool_p0_b_busy, pool_p1_b_busy, pool_p2_b_busy;
+    wire                    compute_stall = pool_p0_b_busy || pool_p1_b_busy || pool_p2_b_busy;
 
     npu_act_pool #(
         .BANK_DEPTH     (ACT_BANK_DEPTH),
@@ -1273,7 +1277,13 @@ module npu_top #(
         .p2_a_rdata     (),
         .p2_b_en        (wgt_b_en),
         .p2_b_addr      (wgt_b_addr),
-        .p2_b_rdata     (wgt_b_rdata)
+        .p2_b_rdata     (wgt_b_rdata),
+        .p0_b_freeze    (compute_stall && !pool_p0_b_busy),
+        .p1_b_freeze    (compute_stall && !pool_p1_b_busy),
+        .p2_b_freeze    (compute_stall && !pool_p2_b_busy),
+        .p0_b_busy      (pool_p0_b_busy),
+        .p1_b_busy      (pool_p1_b_busy),
+        .p2_b_busy      (pool_p2_b_busy)
     );
 
     // --- Parameter SRAM (pure 1W1R SDP: Port A DMA write-only, Port B PPU read-only) ---
@@ -1300,7 +1310,7 @@ module npu_top #(
         .a_addr (param_a_addr),
         .a_wdata(param_a_wdata),
         .a_rdata(),
-        .b_en   (param_b_en),
+        .b_en   (param_b_en && !compute_stall),
         .b_we   (1'b0),
         .b_addr (param_b_addr),
         .b_wdata(32'd0),
@@ -1401,6 +1411,7 @@ module npu_top #(
     ) u_ppu_bank (
         .clk        (clk),
         .rst_n      (rst_n_ppu),
+        .stall      (compute_stall),
         .mode       (reg_post_ctrl[1:0]),
         .relu_en    (reg_post_ctrl[2]),
         .relu6_en   (reg_post_ctrl[3]),
@@ -1468,6 +1479,7 @@ module npu_top #(
     ) u_compute (
         .clk            (clk),
         .rst_n          (rst_n_compute),
+        .stall          (compute_stall),
         .start          (compute_start),
         .done           (compute_done_w),
         // Layer config from CSR

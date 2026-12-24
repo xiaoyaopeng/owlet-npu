@@ -68,6 +68,7 @@ module npu_dma #(
     output reg  [SRAM_ADDR_W-1:0]   sram_wide_addr,
     input  wire [`SRAM_B_WIDTH-1:0] sram_rdata_wide,
     input  wire                     sram_wide_wait,
+    input  wire                     sram_wide_pipe_wait,
 
     // ─── Lookahead / Prefetch Interface (4-Outstanding AXI4 + Multi-Bank DDR) ───
     output wire                     la_valid_o,
@@ -634,7 +635,7 @@ module npu_dma #(
                         wb_cyc_o <= 1'b0;
                         wb_stb_o <= 1'b0;
                         state    <= S_DONE;
-                    end else begin
+                    end else if (!sram_wide_pipe_wait) begin
                         state <= S_STORE_REQ;
                     end
                 end
@@ -683,7 +684,8 @@ module npu_dma #(
                             else
                                 pf_state <= 2'd2;
                         end else if ((SRAM_RD_LAT > 1) && (pf_state == 2'd2)) begin
-                            pf_state <= 2'd3;
+                            if (!sram_wide_pipe_wait)
+                                pf_state <= 2'd3;
                         end else begin
                             pf_state       <= 2'd0;
                             store_pf_valid <= 1'b1;

@@ -22,7 +22,7 @@
 | `npu_compute.v` | `~5,160` | 核心计算微定序器：64-bank 缓冲、64-lane K-major 行引擎（复用 `g_sh_mul17` 承载 Conv2D/FC/DWConv/Deconv）、影子累加器后台排空、512b 宽向量 Pool / Add / Mul / Resize / Concat |
 | `npu_ppu_bank.v` | `96` | 16-lane 后处理阵列封装（`PPU_LANES = 16`） |
 | `npu_ppu.v` | `317` | 单通道 4 级后处理流水线（INT64 bias 对齐累加、15-bit 乘数 + 6-bit 算术右移舍入、零点与钳位） |
-| `npu_sram_wide.v` | `~185` | 混合位宽双端口同步 SRAM（`SYNTHESIS` 下自动展平为 16 个标准双端口 32-bit 物理 subbank 宏，Port A `32/64/128-bit` 字掩码 DMA 写，Port B 512-bit 计算读写） |
+| `npu_sram_wide.v` | `~210` | 混合位宽双端口同步 SRAM（`SYNTHESIS` 下自动展平为 `4 x 128-bit` 标准物理 subbank 宏，Port A `32/64/128-bit` 字掩码 DMA 写，Port B 512-bit 计算读写） |
 | `npu_sram.v` | `~120` | 参数化 Port A `32/64/128-bit` 字掩码写 + Port B 32/512-bit 读双端口同步 SRAM |
 
 > 已退役模块：历史版本的 `npu_systolic.v`、`npu_pe.v`、`npu_dw_conv.v`、`npu_dw_bank.v` 均已彻底移除；稠密卷积、全连接与深度可分离卷积统一由 `npu_compute.v` 的 64-lane 行引擎承载。
@@ -130,7 +130,7 @@ CPU 只配置 CSR 并写 `CTRL_START`，层内所有分块与重载均由硬件�
 | **组合除法 / 取模（`$div` / `$mod`）** | `18` | **`0` / `0`** | **`0` / `0`** | 100% 消除 |
 | **锁存器（`$dlatch`）** | — | **`0`** | **`0`** | 零 Latch |
 | **行引擎分库存储（`$mem_v2`）** | — | **`192`** | **`192`** | `64 wrow + 64 avec + 64 abuf` 独立 1D 库 |
-| **物理 SRAM 宏结构** | — | `10` 个 `npu_sram_wide` + `1` 个 `npu_sram` | 同左 | `-DSYNTHESIS` 下各展平为 16 个标准双端口 32-bit subbank 宏 |
+| **物理 SRAM 宏结构** | — | `5` 个 `npu_sram_wide` + `1` 个 `npu_sram` | 同左 | `-DSYNTHESIS` 下各展平为 `4 x 128-bit` 标准物理 subbank 宏（全片仅 `24` 宏） |
 
 ### 5.2 Xilinx 7-Series (`xc7`) 零黑盒 FPGA 综合（`make -C soc/fpga synth-xc7`）
 
@@ -192,7 +192,7 @@ RTL 已内置三档综合目标切换宏，未指定时**默认启用 `TARGET_AS
 |---|---|---|---|---|
 | 1 | `rtl/src/npu_compute.v`：`abuf_mem[0:31]`（64 路 × `32x16-bit`，**1W+8R**） | Xilinx 自动复制 3 份 `RAM32M`（1W+3R）凑齐 8 读口，成本极低。 | 标准 SRAM/RF Compiler 通常仅支持 1R1W/2R1W；用标准单元 FF 综合会生成 64×8 = 512 组 32:1×16-bit 读出 mux，面积与布线拥塞偏高。 | 在 `TARGET_ASIC` 下替换为定制 Latch-based Multi-Read RF，或按 8 个像素槽拆分为 8 组独立 1W+1R 小库以彻底消除 8 读口复制。 |
 | 2 | `rtl/src/npu_compute.v`：`wrow_mem[0:63]`（64×`64x16`）与 `avec_mem[0:15]`（64×`16x16`）（均为 **1W+1R**） | 映射为 `RAM64M` / `RAM32M` 分布式 LUTRAM。 | 合计 80 KiB 暂存（约 655 Kbit），若不换宏直接综合为标准单元 FF，会消耗过多触发器面积与时钟树功耗。 | 因 128 个数组均为严格单写单读（1W+1R），在 `TARGET_ASIC` 下统一封装为 `npu_rf_1r1w` 并替换为 Foundry Register File / Latch Array 宏。 |
-| 3 | `rtl/src/npu_sram_dp_bank.v`：16-subbank 物理拆库（共 176 个 `32-bit` 小 DP-SRAM） | 1:1 贴合 Xilinx `RAMB36E1`（176 块），零浪费。 | 176 个 1 KiB 级微型 Dual-Port SRAM 的外围电路（译码、感放、BIST、电源环）占比过高，面积效率通常仅 30–40%。 | 在 `TARGET_ASIC` 下将 16 个 32-bit subbank 合并为更宽字宽的 Foundry DP-SRAM 宏（如 `256x128` 或 `256x512` 带字节写使能），宏数量由 176 降至 11–44 个。 |
+| 3 | `rtl/src/npu_sram_dp_bank.v`：**已升级为 `4 x 128-bit` 物理拆库（全片仅 24 个宏：`20 x 512x128b` + `4 x 192x128b`）** | 100% 映射为 `96` 个 `RAMB36E1`（`0` 个 `RAMB18E1`），零浪费。 | 已解决早期 `16 x 32-bit` 微型宏过多（96~176 个）导致的 ASIC 外围电路占比过高问题；且通过 `npu_act_pool` 2 拍拆分 + `compute_stall` 完整保留 4B 通道对齐。 | ASIC 后端直接将 `npu_sram_dp_bank` 替换为标准 Foundry `512x128`（TDP / 1W1R SDP，16-bit BWEB）与 `192x128`（1W1R SDP）SRAM Compiler 宏即可。 |
 | 4 | `rtl/src/npu_csr.v`：`r_super_mem_b0..b3`（4 × `44x32-bit`，**1W+2R** 读） | `TARGET_FPGA_*` 下用 64 深度映射到 `RAM64M` / `MLAB`。 | **`TARGET_ASIC` 已切换为精确 44 深度（零空位，比 64 深度省 2,560 FF）**；总容量 5,632 bit，若追求更小面积仍可换宏。 | 可直接留标准单元 FF + ICG（容量不大且省去宏间距），或替换为 4 个 `44x32` 1R1W RF 宏（读端口 WB 调试回读与硬件加载互斥，可复用单读口）。 |
 | 5 | `rtl/src/npu_param_cache.v`：`mem_rest[0:3]`（16×`4x65`）与 `mem_zp[0:3]`（16×`4x16`） | 映射为 1,088 个分布式 LUTRAM。 | 总量仅 5,184 bit（4 深度小阵列），无需也不适合换 SRAM 宏。 | ASIC 下直接保留标准单元 FF + ICG 综合即可，4:1 读出 mux 面积与时序均很轻。 |
 

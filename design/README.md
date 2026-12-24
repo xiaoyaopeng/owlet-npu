@@ -9,7 +9,7 @@ Hardware architecture, microarchitecture datapath, offline `NPU1` binary format,
 | Document | Description |
 |----------|-------------|
 | [open_npu_overview.md](open_npu_overview.md) | Full-stack system map — ONNX -> CSIM -> VexRiscv SoC RTL, `npu_cmdq`, tiling, super-block fusion, and public benchmark matrix |
-| [rtl_design_overview.md](rtl_design_overview.md) | Signal-level RTL implementation guide (`npu_top`, `npu_cmdq`, 64-lane Row, 16-lane PPU + shadow accumulators, 16-subbank 512-bit SRAM, synthesis & FPGA metrics) |
+| [rtl_design_overview.md](rtl_design_overview.md) | Signal-level RTL implementation guide (`npu_top`, `npu_cmdq`, 64-lane Row, 16-lane PPU + shadow accumulators, `4 x 128-bit` 512-bit SRAM, synthesis & FPGA metrics) |
 | [mac_array_and_datapath.md](mac_array_and_datapath.md) | 64-lane K-major Row Engine, 192 independent 1D LUTRAM banks (`wrow/abuf/avec`), 64-lane DW sliding-window reuse, and activation feed datapath |
 | [interface-spec.md](interface-spec.md) | Authoritative offline `NPU1` binary format and descriptor layout specification (V1.4) |
 | [npu-register-spec.md](npu-register-spec.md) | Complete CSR register map (`0x000-0x4AF`), `CMDQ` & Super-Block registers, performance counters, and programming examples (V1.4) |
@@ -22,7 +22,7 @@ Hardware architecture, microarchitecture datapath, offline `NPU1` binary format,
 - **Post-Processing**: 16-lane time-multiplexed PPU (`PPU_LANES=16`, 4-stage pipeline, INT64 bias + per-channel multiply-shift-clamp) with `racc_sh[0:63]` background zero-bubble shadow drain + 512-bit vectorized Add / Mul / Concat / Nearest-Resize
 - **Autonomous Execution (`npu_cmdq`)**: Hardware command queue engine prefetching differential CSR packets from main memory (`CMDQ_START`, `0x1E4-0x1EC`, `IRQ_CMDQ_DONE`) for zero-CPU whole-network execution plus `CMDQ_STEP_EN` layer stepping
 - **Precision**: Signed INT8 and INT16 activations/weights with 44-bit signed accumulators
-- **Scratchpad SRAM**: `172 KiB` on-chip physical 16-subbank scratchpad (`160 KiB` unified `5x32 KiB` `IFM/OFM/WGT` elastic pool dynamically configurable per layer, default `32:64:64 KiB`, `WGT` `32..96 KiB`, Port-A DMA write-only with top WGT bank as pure 1W1R SDP + `12 KiB PARAM` pure 1W1R SDP with `>768ch` parameter half-bank ping-pong prefetch; 512-bit compute ports, parameterized `32/64/128-bit` DMA ports)
+- **Scratchpad SRAM**: `172 KiB` on-chip physical `4 x 128-bit` scratchpad (`24` macros total: `160 KiB` unified `5 x 32 KiB` `IFM/OFM/WGT` elastic pool dynamically configurable per layer, default `32:64:64 KiB`, `WGT` `32..96 KiB`, Port-A DMA write-only with top WGT bank as pure 1W1R SDP + `12 KiB PARAM` pure 1W1R SDP with `>768ch` parameter half-bank ping-pong prefetch; 512-bit compute ports with automatic 2-cycle non-16B-aligned split + `compute_stall` preserving 4B alignment, parameterized `32/64/128-bit` DMA ports)
 - **Bus Interface**: Wishbone-B4 32-bit CSR slave + compile-time configurable `32 / 64 / 128-bit` 4-Outstanding decoupled dual-channel DMA master (`Wishbone-B4` or `AXI4 INCR` burst)
 
 ## Supported Operators (RTL Bit-Exact Verified)

@@ -12,7 +12,7 @@
 - **16-Lane Time-Multiplexed PPU + Shadow Accumulators** — `racc_sh[0:63]` background zero-bubble drain with INT64 bias accumulation, per-channel multiply-shift-clamp requantization, and vectorized Elementwise Add / Mul / Concat / Resize.
 - **Autonomous Hardware Command Queue (`npu_cmdq`)** — single-shot `CMDQ_START` whole-network execution with zero per-layer CPU intervention (`0x1E4-0x1EC`, `IRQ_CMDQ_DONE`), plus optional `CMDQ_STEP_EN` layer-by-layer verification mode.
 - **4-Outstanding Decoupled DMA (`32 / 64 / 128-bit`, Wishbone-B4 or AXI4)** — compile-time selectable bus width and protocol (`npu_dma` + `npu_wb_to_axi4`) with 1D/2D strided transfers, 4-outstanding burst pipelining, and DDR4 multi-bank timing simulation.
-- **172 KB Physical 16-Subbank Scratchpad SRAM** — `160 KB` elastic `5 x 32 KB` unified `IFM / OFM / WGT` pool (dynamically re-partitionable per layer, default `32 / 64 / 64 KB`, Port-A DMA write-only, top WGT bank pure 1W1R SDP) + `12 KB PARAM` (pure 1W1R SDP with `>768ch` parameter-only ping-pong prefetch), decomposing cleanly into 16 independent standard dual-port SRAM sub-banks under `SYNTHESIS`.
+- **172 KB Physical `4 x 128-bit` Scratchpad SRAM (24 Macros Total)** — `160 KB` elastic `5 x 32 KB` unified `IFM / OFM / WGT` pool (dynamically re-partitionable per layer, default `32 / 64 / 64 KB`, Port-A DMA write-only, top WGT bank pure 1W1R SDP) + `12 KB PARAM` (pure 1W1R SDP with `>768ch` parameter-only ping-pong prefetch), decomposing cleanly into `4 x 128-bit` standard SRAM sub-banks per bank under `SYNTHESIS` (`24` physical macros total vs `96` with `16 x 32-bit`), while preserving 4B channel alignment via automatic 2-cycle non-16B-aligned Port-B split + lockstep `compute_stall`.
 - **Full-Chip Zero-Black-Box Yosys & FPGA Synthesis** — 12 synthesizable Verilog modules, `0` problems, `$div = 0`, `$mod = 0`, `$dlatch = 0`:
   - Generic (`make -C rtl syn`): `47,632` cells (`32-bit Wishbone`) / `48,945` cells (`128-bit AXI4`), `$mul = 124`, `192 $mem_v2`
   - Xilinx 7-Series (`make -C soc/fpga synth-xc7`): `176 RAMB36E1` (100% SRAM), `159 DSP48E1`, `39,737 FF`, `2,304 RAM32M/64M` (100% row-engine LUTRAM)
@@ -82,7 +82,7 @@ Post-processing: INT64 bias accumulation, per-channel multiply-shift-round, zero
 
 ## Public Benchmark Verification (128-bit DDR4 Verilator SoC)
 
-All public benchmark models (**YOLO-Tiny**, **ResNet-18**, and **MobileNetV2** in both INT8 and INT16) pass layer-by-layer **100% bit-exact** verification between `csim` and full-system VexRiscv SoC Verilator simulation (`+define+SYNTHESIS`, 16-subbank physical SRAM, autonomous `CMDQ_START`, 4-outstanding 128-bit DDR4):
+All public benchmark models (**YOLO-Tiny**, **ResNet-18**, and **MobileNetV2** in both INT8 and INT16) pass layer-by-layer **100% bit-exact** verification between `csim` and full-system VexRiscv SoC Verilator simulation (`+define+SYNTHESIS`, `4 x 128-bit` physical SRAM, autonomous `CMDQ_START`, 4-outstanding 128-bit DDR4):
 
 | Model (Suite ID) | Input Shape | Layers | Precision | Wall Cycles (`CMDQ_START`, 128-bit DDR4) | Est. Latency @ 200 MHz | Bit-Exact |
 |------------------|-------------|-------:|:---------:|-----------------------------------------:|-----------------------:|:---------:|

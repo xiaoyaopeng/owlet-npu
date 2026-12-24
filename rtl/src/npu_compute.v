@@ -37,10 +37,11 @@ module npu_compute #(
 )(
     input  wire                         clk,
     input  wire                         rst_n,
+    input  wire                         stall,
 
     // ─── Controller handshake ───
     input  wire                         start,
-    output reg                          done,
+    output wire                         done,
     output wire                         tile_done,  // 1-cycle pulse at non-final tile boundary
     output reg                          oc_group_done, // 1-cycle pulse: oc_group finished, request weight reload
     output wire [15:0]                  oc_group_out,   // Current oc_group index (for controller weight reload)
@@ -260,7 +261,30 @@ module npu_compute #(
     reg        tile_done_r;
     reg        tile_wait_delay;  // DB_EN wait: skip 1 cycle, then wait for prefetch
     reg        pool_stream_r;    // Registered pool_stream (breaks r_eff_desc -> u_ctrl path)
-    assign tile_done = tile_done_r;
+    // Latch 1-cycle controller handshake pulses across any 1-cycle SRAM split stall
+    reg  done_r;
+    reg  r_pend_start, r_pend_wgt_done, r_pend_db_done;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            r_pend_start    <= 1'b0;
+            r_pend_wgt_done <= 1'b0;
+            r_pend_db_done  <= 1'b0;
+        end else if (stall) begin
+            if (start)            r_pend_start    <= 1'b1;
+            if (wgt_reload_done)  r_pend_wgt_done <= 1'b1;
+            if (db_prefetch_done) r_pend_db_done  <= 1'b1;
+        end else begin
+            r_pend_start    <= 1'b0;
+            r_pend_wgt_done <= 1'b0;
+            r_pend_db_done  <= 1'b0;
+        end
+    end
+    wire start_eff            = start            | r_pend_start;
+    wire wgt_reload_done_eff  = wgt_reload_done  | r_pend_wgt_done;
+    wire db_prefetch_done_eff = db_prefetch_done | r_pend_db_done;
+
+    assign done      = done_r      && !stall;
+    assign tile_done = tile_done_r && !stall;
     // Pool stream iterates pool_ch (not oc_group) — report the pool group
     // base so the controller reloads the right slice.
     assign oc_group_out = pool_stream_r ? pool_grp_base : oc_group;
@@ -680,7 +704,7 @@ module npu_compute #(
     reg        mac1d_fire;
     reg [6:0]  mac1d_lanes;
     reg signed [DATA_W-1:0] mac1d_act /* verilator public */; // first active lane, test trace
-    assign mac_fire  = mac1d_fire;
+    assign mac_fire  = mac1d_fire && !stall;
     assign mac_lanes = mac1d_lanes;
 
     // The dedicated depthwise bank processes ARRAY_SIZE channels per group.
@@ -1063,7 +1087,7 @@ module npu_compute #(
             dec_org_w_add_pl_r <= 19'sd0;
             giss_max_1beat_r   <= 5'd1;
             cur_tile_vol_r     <= 32'd0;
-        end else begin
+        end else if (!stall) begin
             inh_add_pt_r       <= $signed({3'd0, cfg_in_h}) + $signed({11'd0, cfg_pad_top});
             inw_add_pl_r       <= $signed({3'd0, cfg_in_w}) + $signed({11'd0, cfg_pad_left});
             inw_add_pl_m8_r    <= $signed({3'd0, cfg_in_w}) + $signed({11'd0, cfg_pad_left}) - 19'sd8;
@@ -1161,7 +1185,7 @@ module npu_compute #(
         .ZP_W   (16)
     ) u_param_cache (
         .clk         (clk),
-        .we          (pc_we_w),
+        .we          (pc_we_w && !stall),
         .wgrp        (pc_wgrp_w),
         .wdata_flat  (pc_wd_flat_w),
         .rblk        (pc_rblk_w),
@@ -1389,18 +1413,20 @@ module npu_compute #(
 `endif
 
             always @(posedge clk) begin
-                if (dw_wgt_we_w) begin
-                    if ((gb < 32) && (gb[2:0] == dw_ch_idx[2:0]) && (gb[4:3] == dw_cnt[7:6]))
-                        wrow_mem[dw_cnt[5:0]] <= dw_wgt_val_w;
-                end else if (wrow_we_any_w) begin
-                    if ((gb[6:0] >= wrow_wr_c0_w) && ((gb[6:0] - wrow_wr_c0_w) < wrow_wr_nch_w)) begin
-                        wrow_mem[wrow_wr_k_w] <= wrow_din_w;
+                if (!stall) begin
+                    if (dw_wgt_we_w) begin
+                        if ((gb < 32) && (gb[2:0] == dw_ch_idx[2:0]) && (gb[4:3] == dw_cnt[7:6]))
+                            wrow_mem[dw_cnt[5:0]] <= dw_wgt_val_w;
+                    end else if (wrow_we_any_w) begin
+                        if ((gb[6:0] >= wrow_wr_c0_w) && ((gb[6:0] - wrow_wr_c0_w) < wrow_wr_nch_w)) begin
+                            wrow_mem[wrow_wr_k_w] <= wrow_din_w;
+                        end
                     end
                 end
             end
 
             always @(posedge clk) begin
-                if (ga_smp_en_w && row_dw) begin
+                if (!stall && ga_smp_en_w && row_dw) begin
                     if (act_hit_w)
                         avec_mem[ga_f_slot[4]] <= act_din_w;
                 end
@@ -1408,7 +1434,7 @@ module npu_compute #(
 
 `ifndef TARGET_FPGA_XILINX
             always @(posedge clk) begin
-                if (ga_smp_en_w && !row_dw) begin
+                if (!stall && ga_smp_en_w && !row_dw) begin
                     if (act_hit_w)
                         abuf_mem[abuf_wr_full_w[10:6]] <= act_din_w;
                 end
@@ -1757,6 +1783,7 @@ module npu_compute #(
     ) u_vec_alu (
         .clk              (clk),
         .rst_n            (rst_n),
+        .stall            (stall),
         .op_a_flat        (vec_op_a_flat),
         .op_b_flat        (vec_op_b_flat),
         .op_c_flat        (vec_op_c_flat),
@@ -1826,7 +1853,7 @@ module npu_compute #(
         if (!rst_n) begin
             ifm_row_elems_tile_r <= 24'd0;
             out_tile_row_c       <= 24'd0;
-        end else if (tile_setup_mul_w) begin
+        end else if (!stall && tile_setup_mul_w) begin
             ifm_row_elems_tile_r <= ifm_m_term_c_w[23:0];
             out_tile_row_c       <= sh_ofm_term_w_w[23:0];
         end
@@ -1843,7 +1870,7 @@ module npu_compute #(
             sh_ifm_row_stride_r <= 24'd0;
             sh_ifm_pc_r         <= 16'd0;
             act_base_elem_r     <= {(ACT_ADDR_W+2){1'b0}};
-        end else begin
+        end else if (!stall) begin
             sh_ifm_row_stride_r <= sh_ifm_row_stride_w;
             sh_ifm_pc_r         <= sh_ifm_pc_w;
             act_base_elem_r     <= cfg_int16 ? {1'b0, act_base, 1'b0} : {act_base, 2'b00};
@@ -1868,8 +1895,10 @@ module npu_compute #(
     wire [31:0] ifm_m_term_c_w = ifm_c_op_a_w * ifm_c_op_b_w + ifm_c_add_w;
 `endif
     always @(posedge clk) begin
-        ifm_a1_term_r <= ifm_m_term_r_w[ACT_ADDR_W+1:0];
-        ifm_a1_term_c <= ifm_m_term_c_w[ACT_ADDR_W+1:0];
+        if (!stall) begin
+            ifm_a1_term_r <= ifm_m_term_r_w[ACT_ADDR_W+1:0];
+            ifm_a1_term_c <= ifm_m_term_c_w[ACT_ADDR_W+1:0];
+        end
     end
     wire [ACT_ADDR_W+1:0] ifm_a1_tot_w   = ifm_a1_term_r + ifm_a1_term_c;
     wire [ACT_ADDR_W-1:0] ifm_a1_waddr_w = cfg_int16 ? ifm_a1_tot_w[ACT_ADDR_W:1]
@@ -2105,20 +2134,24 @@ module npu_compute #(
             integer bi_ab0, bi_ab1;
 
             always @(posedge clk) begin
-                for (bi_ab0 = 0; bi_ab0 < 8; bi_ab0 = bi_ab0 + 1) begin
-                    if (bwe_s0_w[bi_ab0])
-                        bram_s0[waddr_s0_w][8*bi_ab0 +: 8] <= wdata_s0_w[8*bi_ab0 +: 8];
+                if (!stall) begin
+                    for (bi_ab0 = 0; bi_ab0 < 8; bi_ab0 = bi_ab0 + 1) begin
+                        if (bwe_s0_w[bi_ab0])
+                            bram_s0[waddr_s0_w][8*bi_ab0 +: 8] <= wdata_s0_w[8*bi_ab0 +: 8];
+                    end
                 end
-                if (abuf_rd_en_w)
+                if (abuf_rd_en_w && !stall)
                     q_s0_r <= bram_s0[abuf_raddr_w];
             end
 
             always @(posedge clk) begin
-                for (bi_ab1 = 0; bi_ab1 < 8; bi_ab1 = bi_ab1 + 1) begin
-                    if (bwe_s1_w[bi_ab1])
-                        bram_s1[waddr_s1_w][8*bi_ab1 +: 8] <= wdata_s1_w[8*bi_ab1 +: 8];
+                if (!stall) begin
+                    for (bi_ab1 = 0; bi_ab1 < 8; bi_ab1 = bi_ab1 + 1) begin
+                        if (bwe_s1_w[bi_ab1])
+                            bram_s1[waddr_s1_w][8*bi_ab1 +: 8] <= wdata_s1_w[8*bi_ab1 +: 8];
+                    end
                 end
-                if (abuf_rd_en_w)
+                if (abuf_rd_en_w && !stall)
                     q_s1_r <= bram_s1[abuf_raddr_w];
             end
 
@@ -2196,7 +2229,8 @@ module npu_compute #(
             // Vivado packs m_act_l_r cleanly into DSP48E1 AREG.
             reg m_act_nz_l_r;
             always @(posedge clk)
-                m_act_nz_l_r <= (m_act_l != {DATA_W{1'b0}});
+                if (!stall)
+                    m_act_nz_l_r <= (m_act_l != {DATA_W{1'b0}});
             assign row_nz_bmp_w[gl_acc] = lane_act_l && m_act_nz_l_r;
 
             // Pure 3-stage DSP48E1 MACC template (AREG/BREG + MREG + 44-bit PREG):
@@ -2215,14 +2249,16 @@ module npu_compute #(
             wire signed [ACC_W-1:0] m_prod_ext_l =
                 $signed({{(ACC_W-32){m_prod_l_r[31]}}, m_prod_l_r});
             always @(posedge clk) begin
-                m_act_l_r  <= m_act_l;
-                m_wgt_l_r  <= m_wgt_l;
-                m_prod_l_r <= m_act_l_r * m_wgt_l_r;
-                if (m_acc_en_l) begin
-                    if (m_acc_clr_l)
-                        m_acc_l_r <= m_prod_ext_l;
-                    else
-                        m_acc_l_r <= m_acc_l_r + m_prod_ext_l;
+                if (!stall) begin
+                    m_act_l_r  <= m_act_l;
+                    m_wgt_l_r  <= m_wgt_l;
+                    m_prod_l_r <= m_act_l_r * m_wgt_l_r;
+                    if (m_acc_en_l) begin
+                        if (m_acc_clr_l)
+                            m_acc_l_r <= m_prod_ext_l;
+                        else
+                            m_acc_l_r <= m_acc_l_r + m_prod_ext_l;
+                    end
                 end
             end
             assign racc_w[gl_acc] = m_acc_l_r;
@@ -2243,7 +2279,7 @@ module npu_compute #(
                 assign pv_acc_ext_l  =
                     $signed({{(ACC_W-PV_W){pv_acc_lo[gl_acc][PV_W-1]}}, pv_acc_lo[gl_acc]});
                 always @(posedge clk) begin
-                    if (pv_acc_we_l)
+                    if (!stall && pv_acc_we_l)
                         pv_acc_lo[gl_acc] <= pv_acc_nxt_l;
                 end
             end else begin : g_pv_reg_hi
@@ -2255,7 +2291,7 @@ module npu_compute #(
                 assign pv_acc_ext_l  =
                     $signed({{(ACC_W-PV_HI_W){pv_acc_hi[gl_acc-32][PV_HI_W-1]}}, pv_acc_hi[gl_acc-32]});
                 always @(posedge clk) begin
-                    if (pv_acc_we_l)
+                    if (!stall && pv_acc_we_l)
                         pv_acc_hi[gl_acc-32] <= pv_acc_nxt_l;
                 end
             end
@@ -2266,7 +2302,7 @@ module npu_compute #(
                                   : pv_acc_ext_l;
 
             always @(posedge clk) begin
-                if (racc_sh_we_w)
+                if (!stall && racc_sh_we_w)
                     racc_sh[gl_acc] <= racc_sh_nxt_l;
             end
         end
@@ -2324,20 +2360,22 @@ module npu_compute #(
             always @(posedge clk or negedge rst_n) begin
                 if (!rst_n)
                     ppu_valid_w[gp_wf] <= 1'b0;
-                else
+                else if (!stall)
                     ppu_valid_w[gp_wf] <= wf_vld_nxt;
             end
 
             always @(posedge clk) begin
-                if (ppu_w_acc_en)
-                    ppu_acc_w[ACC_W*gp_wf +: ACC_W] <= wf_acc_nxt;
-                if (ppu_w_pc_en || ppu_w_mul_msb_en) begin
-                    ppu_mult_w[15*gp_wf +: 15]       <= wf_mult_nxt;
-                    ppu_shift_w[6*gp_wf +: 6]        <= wf_shift_nxt;
-                    ppu_bias_w[ACC_W*gp_wf +: ACC_W] <= wf_bias_nxt;
+                if (!stall) begin
+                    if (ppu_w_acc_en)
+                        ppu_acc_w[ACC_W*gp_wf +: ACC_W] <= wf_acc_nxt;
+                    if (ppu_w_pc_en || ppu_w_mul_msb_en) begin
+                        ppu_mult_w[15*gp_wf +: 15]       <= wf_mult_nxt;
+                        ppu_shift_w[6*gp_wf +: 6]        <= wf_shift_nxt;
+                        ppu_bias_w[ACC_W*gp_wf +: ACC_W] <= wf_bias_nxt;
+                    end
+                    if (ppu_w_pc_en || ppu_w_mul_zp_en)
+                        ppu_zp_w[16*gp_wf +: 16] <= wf_zp_nxt;
                 end
-                if (ppu_w_pc_en || ppu_w_mul_zp_en)
-                    ppu_zp_w[16*gp_wf +: 16] <= wf_zp_nxt;
             end
         end
     endgenerate
@@ -2463,10 +2501,12 @@ module npu_compute #(
     endgenerate
 
     always @(posedge clk) begin
-        if (obuf_cap_any_w)
-            obuf[511:0] <= obuf_merged_lo_w;
-        if (obuf_is_row_cap_w && cfg_int16)
-            obuf[1023:512] <= obuf_merged_hi_w;
+        if (!stall) begin
+            if (obuf_cap_any_w)
+                obuf[511:0] <= obuf_merged_lo_w;
+            if (obuf_is_row_cap_w && cfg_int16)
+                obuf[1023:512] <= obuf_merged_hi_w;
+        end
     end
 
     // Shared 0..3-byte alignment shifter + row_pack word combiner for act_wr_wide
@@ -2554,13 +2594,15 @@ module npu_compute #(
     wire wb_wide_en_w    = wb_from_obuf_w || wb_from_cap_w || wb_from_shift_w;
 
     always @(posedge clk) begin
-        if (wb_wide_en_w) begin
-            act_wr_wide <= wb_from_obuf_w ? obuf[511:0]
-                         : wb_from_cap_w  ? obuf_merged_lo_w
-                                          : wb_sh_out_w;
-        end else if (wb_from_pk_w || wb_from_sc_w) begin
-            act_wr_wide[31:0] <= wb_from_pk_w ? (pk_pwrote_w ? pk_pmword_w : pk_pnword_w)
-                                              : wb_sc_merged_w;
+        if (!stall) begin
+            if (wb_wide_en_w) begin
+                act_wr_wide <= wb_from_obuf_w ? obuf[511:0]
+                             : wb_from_cap_w  ? obuf_merged_lo_w
+                                              : wb_sh_out_w;
+            end else if (wb_from_pk_w || wb_from_sc_w) begin
+                act_wr_wide[31:0] <= wb_from_pk_w ? (pk_pwrote_w ? pk_pmword_w : pk_pnword_w)
+                                                  : wb_sc_merged_w;
+            end
         end
     end
 
@@ -2665,7 +2707,7 @@ module npu_compute #(
     wire        row_grp_go_w      = (state == S_ROW_GRP) && !row_grp_pf && !(!row_dw && px_step_busy);
     wire        row_fill_go_w     = (state == S_ROW_FILL) && !ga_busy && (ga_f_vld == 5'd0)
                                   && gs_p_done_r && !px_step_busy;
-    wire        row_ks_go_w       = (state == S_WAIT_WGT_RELOAD) && wgt_reload_done && row_ks_reload;
+    wire        row_ks_go_w       = (state == S_WAIT_WGT_RELOAD) && wgt_reload_done_eff && row_ks_reload;
     wire        ga_launch_dw_w    = row_grp_go_w && row_dw;
     wire        ga_l_sl_grp_w     = row_grp_go_w && !row_dw && row_slice;
     wire        ga_l_sl_more_w    = row_fill_go_w && row_slice && ga_has_more_k_r;
@@ -2942,7 +2984,7 @@ module npu_compute #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= S_IDLE;
-            done  <= 1'b0;
+            done_r <= 1'b0;
             tile_done_r <= 1'b0;
             oc_group_done <= 1'b0;
             tile_wait_delay <= 1'b0;
@@ -3285,9 +3327,9 @@ module npu_compute #(
             rsz_pf_wrap_r  <= 1'b0;  rsz_wrap_r     <= 1'b0;
             rsz_tile_ih_origin <= 16'd0; rsz_tile_iw_origin <= 16'd0;
             rsz_top_r <= 26'sd0; rsz_bot_r <= 26'sd0;
-        end else begin
+        end else if (!stall) begin
             // ─── Default pulse deassertion ───
-            done         <= 1'b0;
+            done_r       <= 1'b0;
             tile_done_r  <= 1'b0;
             wgt_rd_en   <= 1'b0;
             act_rd_en   <= 1'b0;
@@ -3997,7 +4039,7 @@ module npu_compute #(
 
             // ══════════════════════════════════════════════════════════════
             S_IDLE: begin
-                if (start) begin
+                if (start_eff) begin
                     cached_param_vld <= 1'b0;
                     pc_rd_pipe       <= 2'b00;
                     use_row_r        <= use_row_c;
@@ -4797,7 +4839,7 @@ module npu_compute #(
                 // (DW stream mode: act slice + weight block for next 16-ch group)
                 // (Pool stream mode: act slice only)
                 cached_param_vld <= 1'b0;
-                if (wgt_reload_done) begin
+                if (wgt_reload_done_eff) begin
                     oc_group_done <= 1'b0;
                     if (row_ks_reload) begin
                         row_ks_reload <= 1'b0;
@@ -4873,7 +4915,7 @@ module npu_compute #(
             //   - If db_prefetch_done=0 (prefetch in flight): wait for reassert
             S_TILE_WAIT_DB: begin
                 if (tile_wait_delay) begin
-                    if (db_prefetch_done) begin
+                    if (db_prefetch_done_eff) begin
                         tile_wait_delay <= 1'b0;
                         if (cfg_op_type == 8'd4 || cfg_op_type == 8'd7 || cfg_op_type == 8'd8) begin
                             // Add/Mul/Concat: clip tile dims for new tile, then read
@@ -4906,8 +4948,8 @@ module npu_compute #(
             end
 
             S_DONE: begin
-                done  <= 1'b1;
-                state <= S_IDLE;
+                done_r <= 1'b1;
+                state  <= S_IDLE;
             end
 
             // ══════════════════════════════════════════════════════════════

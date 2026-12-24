@@ -178,7 +178,7 @@ module npu_compute_tb #(
         .DATA_W       (DATA_W),
         .ACC_W        (ACC_W)
     ) u_compute (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .stall(1'b0),
         .start(start), .done(done), .tile_done(tile_done),
         .oc_group_done(), .oc_group_out(),
         .wgt_reload_done(1'b1), .cfg_wgt_per_oc(32'd0),
@@ -254,7 +254,7 @@ module npu_compute_tb #(
         .BIAS_W(`BIAS_WIDTH), .MULT_W(`PARAM_M_BITS),
         .SHIFT_W(`PARAM_S_BITS), .ZP_W(`PARAM_ZP_BITS)
     ) u_ppu_bank (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .stall(1'b0),
         .mode(ppu_mode),
         .relu_en(ppu_relu_en),
         .relu6_en(1'b0),

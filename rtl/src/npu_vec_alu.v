@@ -17,6 +17,7 @@ module npu_vec_alu #(
 )(
     input  wire                     clk,
     input  wire                     rst_n,
+    input  wire                     stall,
 
     // ─── Shared PPU_N-lane 17x17 DSP Multiplier Bank (Add/Mul/Concat/Resize) ───
     input  wire [17*PPU_N-1:0]      op_a_flat,
@@ -80,8 +81,10 @@ module npu_vec_alu #(
             wire signed [33:0] p1_w   = op_c_l * op_d_l;
 
             always @(posedge clk) begin
-                mul_p0_r[ml] <= p0_w;
-                mul_p1_r[ml] <= p1_w;
+                if (!stall) begin
+                    mul_p0_r[ml] <= p0_w;
+                    mul_p1_r[ml] <= p1_w;
+                end
             end
 
             // ─── 2. Time-Shared 33-bit 5-Stage Rounding Right-Shifter ───
@@ -95,12 +98,14 @@ module npu_vec_alu #(
                                                         : sh_s5_w;
 
             always @(posedge clk) begin
-                if (sh_ra_en)
-                    ra34_r[ml] <= is_mul ? mul_p0_r[ml] : {sh_res33_w[32], sh_res33_w};
-                if (sh_rb_clr)
-                    rb34_r[ml] <= 34'sd0;
-                else if (sh_rb_en)
-                    rb34_r[ml] <= {sh_res33_w[32], sh_res33_w};
+                if (!stall) begin
+                    if (sh_ra_en)
+                        ra34_r[ml] <= is_mul ? mul_p0_r[ml] : {sh_res33_w[32], sh_res33_w};
+                    if (sh_rb_clr)
+                        rb34_r[ml] <= 34'sd0;
+                    else if (sh_rb_en)
+                        rb34_r[ml] <= {sh_res33_w[32], sh_res33_w};
+                end
             end
 
             assign av_ra34_flat[34*ml +: 34] = ra34_r[ml];
@@ -159,6 +164,8 @@ module npu_vec_alu #(
             pd_s1_rnd  <= 32'd0; pd_s2_rnd <= 32'd0; pd_s1_rcp <= 32'd0;
             pd_s2_p00  <= 32'd0; pd_s2_p01 <= 32'd0; pd_s2_p10 <= 32'd0; pd_s2_p11 <= 32'd0;
             pd_s3_quot <= 32'd0; pd_s4_res <= {ACC_W{1'b0}};
+        end else if (stall) begin
+            // Freeze divider pipeline in lockstep with compute_stall
         end else if (pd_active) begin
             pd_s1_vld <= pd_s0_vld;
             if (pd_s0_vld) begin

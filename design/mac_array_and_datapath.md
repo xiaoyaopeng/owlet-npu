@@ -10,7 +10,7 @@
 | 统一三分区弹性池 | `rtl/src/npu_act_pool.v` | `5 x 32 KiB` 物理 `npu_sram_wide` 统一池，A 口只写 + `bank[4]` 纯 1W1R SDP，运行时按层动态划分 `IFM / OFM / WGT` 三区并支持跨 Bank 512-bit 单周期拼接 |
 | 计算微定序器与行引擎 | `rtl/src/npu_compute.v` | 激活 gather、`192` 个独立 1D 单写口分库缓冲、64-lane MAC 行、DW 折叠复用与 3x3 列滑窗缓存、Deconv / Pool / Add / Mul / Resize / Concat |
 | 后处理单元组 | `rtl/src/npu_ppu_bank.v` + `npu_ppu.v` | 16 条并行 4 级后处理流水线（`PPU_LANES = 16`），4 拍即可排空 64 路影子累加结果 |
-| 16-Subbank 双端口 SRAM | `rtl/src/npu_sram_wide.v` / `npu_sram.v` | `SYNTHESIS` 下自动拆分为 16 个标准双端口 32-bit 物理 subbank 宏，Port A `32/64/128-bit` DMA 读写，Port B 512-bit 计算读写 |
+| `4 x 128-bit` 双端口 SRAM | `rtl/src/npu_sram_wide.v` / `npu_sram.v` | `SYNTHESIS` 下自动拆分为 `4 x 128-bit` 标准双端口物理 subbank 宏（全片共 `24` 宏），Port A `32/64/128-bit` DMA 写，Port B 512-bit 计算读写（非 16B 对齐自动 2 拍拆分） |
 
 ---
 
@@ -75,7 +75,7 @@
 | `WGT`（`npu_act_pool` 分区 2） | `5 x 32 KiB` 弹性池后段（`bank[4]` 纯 1W1R SDP） | `64 KiB`（`32..96 KiB`） | `32/64/128-bit` 写 | 512-bit 读（每拍 64 INT8 / 32 INT16） |
 | `PARAM`（`u_sram_param`） | 独立 `npu_sram`（`3,072 x 32b` 纯 1W1R SDP） | `12 KiB` | `32/64/128-bit` 写 | 512-bit 读（支持 ping/pong 与 `>768ch` 半区预取） |
 
-- **16-Subbank 物理宏可综合结构**：`npu_sram_wide.v` 与 `npu_sram.v` 在 `-DSYNTHESIS` 下不再使用混合位宽单数组，而是自动展平为 **16 个独立的标准双端口 32-bit 物理 subbank 宏**（每个 subbank 严格 1W/1R + 1R/1W，零多写口）。在 Xilinx 7-Series FPGA 综合下 100% 自动映射为硬核 `RAMB18E1 / RAMB36E1`，在 ASIC 流程下可直接替换为标准 Dual-Port SRAM Compiler 宏。
+- **`4 x 128-bit` 物理宏可综合结构**：`npu_sram_wide.v` 与 `npu_sram.v` 在 `-DSYNTHESIS` 下不再使用混合位宽单数组，而是自动展平为 **4 个独立的标准双端口 128-bit 物理 subbank 宏**（每 Bank `512 x 128-bit` / PARAM `192 x 128-bit`，全片共 `24` 个物理宏，严格 1W/1R + 1R/1W，零多写口）。对于非 16B 对齐的 Port-B 512-bit 读写，`npu_act_pool` 自动拆分为 2 拍并拉高 `compute_stall` 同步冻结计算流水线，完整保留 4B 通道对齐且 `<=52B` 写（如 16B/32B PPU 写）保持单拍零停顿。在 Xilinx 7-Series FPGA 综合下 100% 自动映射为硬核 `RAMB36E1`，在 ASIC 流程下可直接替换为标准 `512x128` / `192x128` SRAM Compiler 宏。
 - SRAM 为同步读（发出读地址后下一拍锁存输出，计算侧按标准两拍流水消费）。
 
 ### 2.2 独立 1D 单写口分库暂存阵列：`wrow_mem / abuf_mem / avec_mem`

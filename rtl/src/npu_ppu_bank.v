@@ -17,6 +17,7 @@ module npu_ppu_bank #(
 )(
     input  wire                         clk,
     input  wire                         rst_n,
+    input  wire                         stall,
 
     input  wire [1:0]                   mode,
     input  wire                         relu_en,
@@ -61,12 +62,14 @@ module npu_ppu_bank #(
     reg signed [ZP_W-1:0] s1_clamp_max, s2a_clamp_max, s2_clamp_max, s3_clamp_max;
 
     always @(posedge clk) begin
-        s1_mode      <= mode;       s2a_mode      <= s1_mode;      s2_mode      <= s2a_mode;      s3_mode      <= s2_mode;
-        s1_relu_en   <= relu_en;    s2a_relu_en   <= s1_relu_en;   s2_relu_en   <= s2a_relu_en;   s3_relu_en   <= s2_relu_en;
-        s1_relu6_en  <= relu6_en;   s2a_relu6_en  <= s1_relu6_en;  s2_relu6_en  <= s2a_relu6_en;  s3_relu6_en  <= s2_relu6_en;
-        s1_zp_en     <= zp_en;      s2a_zp_en     <= s1_zp_en;     s2_zp_en     <= s2a_zp_en;     s3_zp_en     <= s2_zp_en;
-        s1_int16     <= int16_mode; s2a_int16     <= s1_int16;     s2_int16     <= s2a_int16;     s3_int16     <= s2_int16;
-        s1_clamp_max <= clamp_max;  s2a_clamp_max <= s1_clamp_max; s2_clamp_max <= s2a_clamp_max; s3_clamp_max <= s2_clamp_max;
+        if (!stall) begin
+            s1_mode      <= mode;       s2a_mode      <= s1_mode;      s2_mode      <= s2a_mode;      s3_mode      <= s2_mode;
+            s1_relu_en   <= relu_en;    s2a_relu_en   <= s1_relu_en;   s2_relu_en   <= s2a_relu_en;   s3_relu_en   <= s2_relu_en;
+            s1_relu6_en  <= relu6_en;   s2a_relu6_en  <= s1_relu6_en;  s2_relu6_en  <= s2a_relu6_en;  s3_relu6_en  <= s2_relu6_en;
+            s1_zp_en     <= zp_en;      s2a_zp_en     <= s1_zp_en;     s2_zp_en     <= s2a_zp_en;     s3_zp_en     <= s2_zp_en;
+            s1_int16     <= int16_mode; s2a_int16     <= s1_int16;     s2_int16     <= s2a_int16;     s3_int16     <= s2_int16;
+            s1_clamp_max <= clamp_max;  s2a_clamp_max <= s1_clamp_max; s2_clamp_max <= s2a_clamp_max; s3_clamp_max <= s2_clamp_max;
+        end
     end
 
     genvar gi;
@@ -99,7 +102,7 @@ module npu_ppu_bank #(
                 .ACC_W(ACC_W), .DATA_W(DATA_W), .BIAS_W(BIAS_W),
                 .MULT_W(MULT_W), .SHIFT_W(SHIFT_W), .ZP_W(ZP_W)
             ) u_ppu (
-                .clk(clk), .rst_n(rst_n),
+                .clk(clk), .rst_n(rst_n), .stall(stall),
                 .mode_s0(mode), .bias_en_s0(bias_en),
                 .mode_s2a(s2a_mode), .mode_s2(s2_mode), .mode_s3(s3_mode),
                 .relu_en_s3(s3_relu_en), .relu6_en_s3(s3_relu6_en),

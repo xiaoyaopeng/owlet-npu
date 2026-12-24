@@ -44,7 +44,7 @@ module npu_compute_single_tile_tb;
         .WGT_ADDR_W(WGT_AW),
         .PARAM_ADDR_W(PARAM_AW)
     ) dut (
-        .clk(clk), .rst_n(rst_n), .start(start), .done(done),
+        .clk(clk), .rst_n(rst_n), .stall(1'b0), .start(start), .done(done),
         .tile_done(tile_done), .oc_group_done(), .oc_group_out(),
         .wgt_k_start(), .wgt_reload_done(1'b1), .cfg_wgt_per_oc(32'd0),
         .cfg_wgt_layout(wgt_layout), .cfg_group_major(1'b0), .cfg_ks_pp_en(1'b0),

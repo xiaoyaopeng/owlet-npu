@@ -125,7 +125,7 @@ NPU 计算核 (rtl/src/npu_compute.v)
 | `WGT` | `80 KiB`（`1..8` Bank，`16..128 KiB`） | A 口 `32/64/128-bit` DMA 写，B 口 512-bit 计算读；存放 K-major 打包权重或 DW/Deconv 权重 |
 | `PARAM` | `12 KiB`（独立 `npu_sram`） | A 口 `32/64/128-bit` DMA 写，B 口 512-bit 读；支持层间与 `>768ch` 层内前后半区 ping/pong 预取 |
 
-在 `-DSYNTHESIS` 下，每块 SRAM 内部自动展平为 **16 个标准双端口 32-bit 物理 subbank 宏**，在 Xilinx 7-Series FPGA 上 100% 推断为硬核 `RAMB18E1 / RAMB36E1`。
+在 `-DSYNTHESIS` 下，每块 SRAM 内部自动展平为 **4 个标准双端口 128-bit 物理 subbank 宏**（全片总计 `24` 个物理宏：`5 x 4 = 20` 个 32 KiB 池子宏 + `4` 个 PARAM 宏），非 16B 对齐的 512-bit B 口访存由 `npu_act_pool` 自动 2 拍拆分并通过 `compute_stall` 无缝保序（4B 通道对齐零精度/容量损失）；在 Xilinx 7-Series FPGA 上 100% 推断为硬核 `RAMB36E1`。
 
 ### 3.2 统一 64-Lane K-Major 行引擎与乘法器复用
 

@@ -35,6 +35,7 @@ module npu_ppu_lane #(
 )(
     input  wire                         clk,
     input  wire                         rst_n,
+    input  wire                         stall,
 
     // ─── Shared layer-static control pipeline (hoisted in npu_ppu_bank / npu_ppu) ───
     input  wire [1:0]                   mode_s0,
@@ -101,7 +102,7 @@ module npu_ppu_lane #(
             s2_valid  <= 1'b0;
             s3_valid  <= 1'b0;
             out_valid <= 1'b0;
-        end else begin
+        end else if (!stall) begin
             s1_valid  <= in_valid;
             s2a_valid <= s1_valid;
             s2_valid  <= s2a_valid;
@@ -129,6 +130,7 @@ module npu_ppu_lane #(
         reg signed [ZP_W:0]     clamp_hi;
         reg signed [DATA_W-1:0] clamped_v;
 
+        if (!stall) begin
         // ─── Stage 4: zero-point add + unified [clamp_lo, clamp_hi] clamp ───
         clamp_hi = relu6_en_s3 ? $signed({1'b0, clamp_max_s3})
                  : int16_s3    ? 17'sd32767
@@ -250,6 +252,7 @@ module npu_ppu_lane #(
         s1_mult_m  <= mult_m;
         s1_shift_s <= shift_s;
         s1_zp      <= zero_point;
+        end
     end
 
 endmodule
@@ -303,7 +306,7 @@ module npu_ppu #(
         .ACC_W(ACC_W), .DATA_W(DATA_W), .BIAS_W(BIAS_W),
         .MULT_W(MULT_W), .SHIFT_W(SHIFT_W), .ZP_W(ZP_W)
     ) u_lane (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .stall(1'b0),
         .mode_s0(mode), .bias_en_s0(bias_en),
         .mode_s2a(s2a_mode), .mode_s2(s2_mode), .mode_s3(s3_mode),
         .relu_en_s3(s3_relu_en), .relu6_en_s3(s3_relu6_en),

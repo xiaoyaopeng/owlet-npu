@@ -2,7 +2,7 @@
 #
 # Maps the entire npu_top hierarchy (12 synthesizable Verilog-2005 modules,
 # ZERO black boxes) directly to Xilinx 7-Series hardware primitives:
-#   - 172 KiB 16-subbank physical SRAM -> RAMB36E1 / RAMB18E1
+#   - 172 KiB 4x128-bit physical SRAM (24 macros) -> RAMB36E1
 #   - 64-bank row-engine buffers       -> RAM64M / RAM32M distributed LUTRAM
 #   - 124 MAC / PPU / vector multipliers -> DSP48E1
 #   - Control, DMA, CMDQ, datapath     -> LUT1..LUT6, MUXF7/F8, CARRY4, FDRE/FDCE
