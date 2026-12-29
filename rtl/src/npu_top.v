@@ -1229,6 +1229,11 @@ module npu_top #(
     wire [`SRAM_B_WIDTH-1:0] wgt_b_rdata;
     wire                    pool_p0_b_busy, pool_p1_b_busy, pool_p2_b_busy;
     wire                    compute_stall = pool_p0_b_busy || pool_p1_b_busy || pool_p2_b_busy;
+`ifdef SYNTHESIS
+    localparam POOL_MERGE_RD = (`DMA_ALIGN_16B != 0) && (DMA_DATA_W == 128);
+`else
+    localparam POOL_MERGE_RD = 0;
+`endif
 
     npu_act_pool #(
         .BANK_DEPTH     (ACT_BANK_DEPTH),
@@ -1240,7 +1245,8 @@ module npu_top #(
         .SHARED_A_WR    (1),
         .PRE_ROT_A      (DMA_PRE_ROT_A),
         .NO_SCALAR_B_WR (1),
-        .PORT_A_WR_ONLY (1)
+        .PORT_A_WR_ONLY (1),
+        .MERGE_ACT_RD   (POOL_MERGE_RD)
     ) u_act_pool (
         .clk            (clk),
         .rst_n          (rst_n_pool),
@@ -1286,7 +1292,11 @@ module npu_top #(
         .p2_b_freeze    (compute_stall && !pool_p2_b_busy),
         .p0_b_busy      (pool_p0_b_busy),
         .p1_b_busy      (pool_p1_b_busy),
-        .p2_b_busy      (pool_p2_b_busy)
+        .p2_b_busy      (pool_p2_b_busy),
+        .act_role_swap  (act_role_swap),
+        .comp_rd_en     (act_b_rd_en),
+        .comp_rd_ofm    (act_rd_ofm),
+        .dma_rd_en      (dma_sram_wide_en && !compute_uses_ofm_b)
     );
 
     // --- Parameter SRAM (pure 1W1R SDP: Port A DMA write-only, Port B PPU read-only) ---
@@ -1403,6 +1413,7 @@ module npu_top #(
     wire [6*`PPU_LANES-1:0]            ppu_shift_w;
     wire [`PARAM_ZP_BITS*`PPU_LANES-1:0] ppu_zp_w;
     wire [`DATA_WIDTH*`PPU_LANES-1:0] ppu_out_w;
+    wire [1:0]                         ppu_add_phase;
 
     npu_ppu_bank #(
         .N         (`PPU_LANES),
@@ -1418,6 +1429,7 @@ module npu_top #(
         .rst_n      (rst_n_ppu),
         .stall      (compute_stall),
         .mode       (reg_post_ctrl[1:0]),
+        .add_phase  (ppu_add_phase),
         .relu_en    (reg_post_ctrl[2]),
         .relu6_en   (reg_post_ctrl[3]),
         .bias_en    (reg_post_ctrl[6]),
@@ -1574,6 +1586,7 @@ module npu_top #(
         .ppu_zp_w       (ppu_zp_w),
         .ppu_out_w      (ppu_out_w),
         .ppu_vout_w     (ppu_vout_w),
+        .ppu_add_phase  (ppu_add_phase),
         // DB_EN
         .tile_done          (tile_done),
         .oc_group_done      (oc_group_done),
@@ -1622,10 +1635,10 @@ module npu_top #(
     assign ofm_phys1_b_we  = act_role_swap ? 1'b0 : act_b_wr_en;
     assign ofm_b_addr      = act_role_swap ? act_b_rd_addr : ofm_b_addr_log;
 
-    wire [`SRAM_B_WIDTH-1:0] ifm_b_rdata = act_role_swap ? ofm_b_rdata : act_b_rdata;
+    wire [`SRAM_B_WIDTH-1:0] ifm_b_rdata     = act_role_swap ? ofm_b_rdata : act_b_rdata;
     wire [`SRAM_B_WIDTH-1:0] ofm_b_rdata_log = act_role_swap ? act_b_rdata : ofm_b_rdata;
-    assign act_rd_mux = act_rd_ofm ? ofm_b_rdata_log : ifm_b_rdata;
-    assign dma_sram_rdata_wide = ofm_b_rdata_log;
+    assign act_rd_mux          = POOL_MERGE_RD ? act_b_rdata : (act_rd_ofm ? ofm_b_rdata_log : ifm_b_rdata);
+    assign dma_sram_rdata_wide = POOL_MERGE_RD ? ofm_b_rdata : ofm_b_rdata_log;
 
 `ifdef VCD_TRACE
 // Minimal VCD: selected row-engine signals only

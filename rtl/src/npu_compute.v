@@ -168,7 +168,8 @@ module npu_compute #(
     output reg  [6*`PPU_LANES-1:0]     ppu_shift_w,
     output reg  [ZP_W*`PPU_LANES-1:0]  ppu_zp_w,
     input  wire [DATA_W*`PPU_LANES-1:0] ppu_out_w,
-    input  wire [`PPU_LANES-1:0]       ppu_vout_w
+    input  wire [`PPU_LANES-1:0]       ppu_vout_w,
+    output reg  [1:0]                  ppu_add_phase
 );
 
 `ifndef NPU_COMPUTE_BLACKBOX
@@ -436,11 +437,13 @@ module npu_compute #(
 `ifndef TARGET_FPGA_XILINX
     wire [8*DATA_W-1:0]       abuf_rd_w    [0:ROW_N-1];
 `endif
-    localparam PV_W       = (HAS_INT16 != 0) ? 34 : 26; // Vector Pool lo-lane acc width (34b INT16 / 26b pure INT8)
-    localparam PV_HI_W    = 26;    // Vector Pool hi-lane (32..63, INT8-only) width (holds 512x512 INT8 sum)
-    wire signed [ACC_W-1:0] racc_w    [0:ROW_N-1];    // 64-lane DSP48E1 MACC PREG outputs
-    reg signed [PV_W-1:0]   pv_acc_lo [0:31];         // decoupled Vector Pool accumulators (lanes 0..31, INT8/INT16)
-    reg signed [PV_HI_W-1:0] pv_acc_hi [0:31];        // decoupled Vector Pool accumulators (lanes 32..63, INT8 only)
+    localparam PV_W        = (HAS_INT16 != 0) ? 16 : 8;  // Vector MaxPool / AvgPool post-div lo-lane width
+    localparam PV_HI_W     = 8;                          // Vector MaxPool / AvgPool post-div hi-lane width (INT8-only)
+    localparam PV_SUM_W    = (HAS_INT16 != 0) ? 34 : 26; // DSP48E2 AvgPool sum read slice (lanes 0..31)
+    localparam PV_SUM_HI_W = 26;                         // DSP48E2 AvgPool sum read slice (lanes 32..63, INT8-only)
+    wire signed [ACC_W-1:0] racc_w    [0:ROW_N-1];    // 64-lane DSP48E1/E2 MACC PREG outputs (shared by AvgPool/SumPool)
+    reg signed [PV_W-1:0]   pv_acc_lo [0:31];         // decoupled Vector MaxPool / post-div regs (lanes 0..31, 16b/8b)
+    reg signed [PV_HI_W-1:0] pv_acc_hi [0:31];        // decoupled Vector MaxPool / post-div regs (lanes 32..63, 8b)
     reg signed [ACC_W-1:0]  racc_sh   [0:ROW_N-1];    // shadow accumulators for async PPU drain
     reg        row_slot_full_r; // 1 when (row_nch << row_pix_sh) == ROW_N (contiguous DW burst OK)
     reg [6:0]  row_nch;      // G: channels per pixel in this OC group
@@ -580,16 +583,17 @@ module npu_compute #(
     reg        giss_gt64_r;
     reg [3:0]  giss_multi_by_skip_r;
     reg [15:0] giss_left_by_skip_r [0:3];
-    reg signed [VEC_OP_AC_W-1:0] add_op_a_r [0:PPU_N-1];
-    reg signed [VEC_OP_BD_W-1:0] add_op_b_r [0:PPU_N-1];
-    reg signed [VEC_OP_AC_W-1:0] add_op_c_r [0:PPU_N-1];
-    reg signed [VEC_OP_BD_W-1:0] add_op_d_r [0:PPU_N-1];
+    localparam VEC_N = 4;
+    localparam [1:0] VEC_SLOT_MAX = (PPU_N == 8) ? 2'd1 : 2'd3;
+    reg signed [VEC_OP_AC_W-1:0] add_op_a_r [0:VEC_N-1];
+    reg signed [VEC_OP_BD_W-1:0] add_op_b_r [0:VEC_N-1];
     reg        av_iss_done, av_s1_vld, av_s2_vld, av_s3_vld;
-    reg        av_iss_hold_r, av_s2_b_r;
+    reg        av_iss_ph_b;
+    reg        av_s1_blast, av_s2_blast;
+    reg [1:0]  av_iss_slot, av_s1_slot, av_s2_slot;
     reg        halo_output_pad_r;
     reg [2:0]  av_s1_sub, av_s2_sub, av_s3_sub;
-    wire signed [VEC_PROD_W-1:0] av_ra34_r [0:PPU_N-1];
-    wire signed [VEC_PROD_W-1:0] av_rb34_r [0:PPU_N-1];
+    wire signed [VEC_PROD_W-1:0] av_acc_r [0:PPU_N-1];
     reg        av_pf_has_nx_r;
     reg [ACT_ADDR_W-1:0] av_pf_act_addr_r;
     reg [WGT_ADDR_W-1:0] av_pf_wgt_addr_r;
@@ -696,7 +700,6 @@ module npu_compute #(
 `else
     reg [10:0] mac_koff_r;
 `endif
-    reg signed [VEC_SH_W-1:0] add_rnd_a_r, add_rnd_b_r;
     reg [15:0] ga_next_tap, ga_next_ch, ga_next_fh, ga_next_fw; // next slice coords
     reg [15:0] ks0_tap_r, ks0_ch_r, ks0_fh_r, ks0_fw_r;         // saved coords at row_ks0
     reg [15:0] ga_tap0;        // first spatial tap of the chunk being gathered
@@ -895,6 +898,11 @@ module npu_compute #(
     reg [3:0]              pv_q_nb   [0:3];
     reg [1:0]              pv_q_wptr, pv_q_rptr;
     reg [2:0]              pv_q_cnt, pv_inflight_cnt;
+    // Vector AvgPool/SumPool 3-stage DSP48E2 accumulation pipeline control
+    reg                    pv_avg_first_r;
+    reg                    pv_avg_s1_vld, pv_avg_s1_clr, pv_avg_s1_sum_snap;
+    reg                    pv_avg_s2_vld, pv_avg_s2_clr, pv_avg_s2_sum_snap;
+    reg                    pv_avg_s3_sum_snap;
     // Vector Pool reuses racc[0:63] for accumulation and obuf[1023:0] for PPU output.
     // Narrow-channel max-pool fills the 512-bit vector with adjacent output
     // pixels: INT8 4x16ch / 2x32ch, or INT16 2x16ch (32 INT16 lanes = 64B).
@@ -1820,20 +1828,23 @@ module npu_compute #(
     // ─── AvgPool Offline Reciprocal Selector & 5-Stage Pipeline Wires ───
     wire [8:0]               rsz_omw_w        = 9'd256 - {1'b0, rsz_frac_w};
     wire [8:0]               rsz_omh_w        = 9'd256 - {1'b0, rsz_frac_h};
-    wire signed [PV_HI_W-1:0] pv_div_hi_w     = pv_acc_hi[pool_vec_div_lane[4:0]];
-    wire signed [PV_W-1:0]    pv_div_lane_w;
+    // AvgPool sums accumulate on the 64 idle DSP48E2 PREGs (racc_w); slice only the
+    // live signed width (34b lo / 26b hi) to keep the divider source mux compact.
+    wire signed [PV_SUM_W-1:0]    pv_div_lo_w = racc_w[{1'b0, pool_vec_div_lane[4:0]}][PV_SUM_W-1:0];
+    wire signed [PV_SUM_HI_W-1:0] pv_div_hi_w = racc_w[{1'b1, pool_vec_div_lane[4:0]}][PV_SUM_HI_W-1:0];
+    wire signed [PV_SUM_W-1:0]    pv_div_lane_w;
     generate
-        if (PV_W > PV_HI_W) begin : g_pv_div_ext
+        if (PV_SUM_W > PV_SUM_HI_W) begin : g_pv_div_ext
             assign pv_div_lane_w = pool_vec_div_lane[5]
-                ? {{(PV_W-PV_HI_W){pv_div_hi_w[PV_HI_W-1]}}, pv_div_hi_w}
-                : pv_acc_lo[pool_vec_div_lane[4:0]];
+                ? {{(PV_SUM_W-PV_SUM_HI_W){pv_div_hi_w[PV_SUM_HI_W-1]}}, pv_div_hi_w}
+                : pv_div_lo_w;
         end else begin : g_pv_div_eq
             assign pv_div_lane_w = pool_vec_div_lane[5]
                 ? pv_div_hi_w
-                : pv_acc_lo[pool_vec_div_lane[4:0]];
+                : pv_div_lo_w;
         end
     endgenerate
-    wire signed [ACC_W-1:0]  pool_div_src_w   = {{(ACC_W-PV_W){pv_div_lane_w[PV_W-1]}}, pv_div_lane_w};
+    wire signed [ACC_W-1:0]  pool_div_src_w   = {{(ACC_W-PV_SUM_W){pv_div_lane_w[PV_SUM_W-1]}}, pv_div_lane_w};
     wire [31:0]              pool_div_rcp_u32 = (cfg_pool_recip != 32'd0) ? cfg_pool_recip
                                               : (pool_count == 16'd3)     ? 32'h5555_5556
                                               : (pool_count == 16'd6)     ? 32'h2AAA_AAAB
@@ -1923,23 +1934,50 @@ module npu_compute #(
         end
     endgenerate
 
-    wire signed [VEC_OP_AC_W-1:0] add_def_a_w [0:PPU_N-1];
-    wire signed [VEC_OP_BD_W-1:0] add_def_b_w [0:PPU_N-1];
-    wire signed [VEC_OP_AC_W-1:0] add_def_c_w [0:PPU_N-1];
-    wire signed [VEC_OP_BD_W-1:0] add_def_d_w [0:PPU_N-1];
-    wire [VEC_OP_AC_W*PPU_N-1:0]  vec_op_a_flat, vec_op_c_flat;
-    wire [VEC_OP_BD_W*PPU_N-1:0]  vec_op_b_flat, vec_op_d_flat;
-    wire [VEC_PROD_W*PPU_N-1:0]   vec_ra34_flat, vec_rb34_flat;
+    // 4-lane time-shared slice of active PPU_N-lane sub-beat (feeds compact VEC_N=4 ALU)
+    wire [31:0] av_a8_4w,  av_b8_4w;
+    wire [63:0] av_a16_4w, av_b16_4w;
+    generate
+        if (PPU_N == 8) begin : g_av_sl8
+            assign av_a8_4w  = av_iss_slot[0] ? add_veca_sub8_w[63:32]   : add_veca_sub8_w[31:0];
+            assign av_b8_4w  = av_iss_slot[0] ? add_vecb_sub8_w[63:32]   : add_vecb_sub8_w[31:0];
+            assign av_a16_4w = av_iss_slot[0] ? add_veca_sub16_w[127:64] : add_veca_sub16_w[63:0];
+            assign av_b16_4w = av_iss_slot[0] ? add_vecb_sub16_w[127:64] : add_vecb_sub16_w[63:0];
+        end else begin : g_av_sl16
+            assign av_a8_4w  = (av_iss_slot == 2'd0) ? add_veca_sub8_w[ 31:  0]
+                             : (av_iss_slot == 2'd1) ? add_veca_sub8_w[ 63: 32]
+                             : (av_iss_slot == 2'd2) ? add_veca_sub8_w[ 95: 64]
+                                                     : add_veca_sub8_w[127: 96];
+            assign av_b8_4w  = (av_iss_slot == 2'd0) ? add_vecb_sub8_w[ 31:  0]
+                             : (av_iss_slot == 2'd1) ? add_vecb_sub8_w[ 63: 32]
+                             : (av_iss_slot == 2'd2) ? add_vecb_sub8_w[ 95: 64]
+                                                     : add_vecb_sub8_w[127: 96];
+            assign av_a16_4w = (av_iss_slot == 2'd0) ? add_veca_sub16_w[ 63:  0]
+                             : (av_iss_slot == 2'd1) ? add_veca_sub16_w[127: 64]
+                             : (av_iss_slot == 2'd2) ? add_veca_sub16_w[191:128]
+                                                     : add_veca_sub16_w[255:192];
+            assign av_b16_4w = (av_iss_slot == 2'd0) ? add_vecb_sub16_w[ 63:  0]
+                             : (av_iss_slot == 2'd1) ? add_vecb_sub16_w[127: 64]
+                             : (av_iss_slot == 2'd2) ? add_vecb_sub16_w[191:128]
+                                                     : add_vecb_sub16_w[255:192];
+        end
+    endgenerate
+
+    wire signed [VEC_OP_AC_W-1:0] add_def_a_w [0:VEC_N-1];
+    wire signed [VEC_OP_BD_W-1:0] add_def_b_w [0:VEC_N-1];
+    wire [VEC_OP_AC_W*VEC_N-1:0]  vec_op_a_flat;
+    wire [VEC_OP_BD_W*VEC_N-1:0]  vec_op_b_flat;
+    wire [VEC_PROD_W*PPU_N-1:0]   vec_acc_flat;
     generate
         genvar ml;
-        for (ml = 0; ml < PPU_N; ml = ml + 1) begin : g_sh_mul17
+        for (ml = 0; ml < VEC_N; ml = ml + 1) begin : g_sh_mul17
             if (HAS_INT16 != 0) begin : g_mul_ops_i16
                 wire signed [15:0] m_va16 = cfg_int16
-                    ? $signed(add_veca_sub16_w[16*ml +: 16])
-                    : $signed({{8{add_veca_sub8_w[8*ml + 7]}}, add_veca_sub8_w[8*ml +: 8]});
+                    ? $signed(av_a16_4w[16*ml +: 16])
+                    : $signed({{8{av_a8_4w[8*ml + 7]}}, av_a8_4w[8*ml +: 8]});
                 wire signed [15:0] m_vb16 = cfg_int16
-                    ? $signed(add_vecb_sub16_w[16*ml +: 16])
-                    : $signed({{8{add_vecb_sub8_w[8*ml + 7]}}, add_vecb_sub8_w[8*ml +: 8]});
+                    ? $signed(av_b16_4w[16*ml +: 16])
+                    : $signed({{8{av_b8_4w[8*ml + 7]}}, av_b8_4w[8*ml +: 8]});
                 wire signed [17:0] m_da18 = $signed({{2{m_va16[15]}}, m_va16})
                                           - $signed({{2{mul_zp_a[15]}}, mul_zp_a});
                 wire signed [17:0] m_db18 = $signed({{2{m_vb16[15]}}, m_vb16})
@@ -1948,28 +1986,23 @@ module npu_compute #(
                                           : (m_da18 < -18'sd65536) ? -17'sd65536 : m_da18[16:0];
                 wire signed [16:0] m_db17 = (m_db18 > 18'sd65535)  ? 17'sd65535
                                           : (m_db18 < -18'sd65536) ? -17'sd65536 : m_db18[16:0];
-                assign add_def_a_w[ml] = is_mul ? m_da17 : {m_va16[15], m_va16};
-                assign add_def_b_w[ml] = is_mul ? m_db17 : {2'b00, add_M_A};
-                assign add_def_c_w[ml] = {m_vb16[15], m_vb16};
-                assign add_def_d_w[ml] = {2'b00, add_M_B};
+                assign add_def_a_w[ml] = m_da17;
+                assign add_def_b_w[ml] = m_db17;
             end else begin : g_mul_ops_i8
-                wire signed [7:0] m_va8 = $signed(add_veca_sub8_w[8*ml +: 8]);
-                wire signed [7:0] m_vb8 = $signed(add_vecb_sub8_w[8*ml +: 8]);
+                wire signed [7:0] m_va8 = $signed(av_a8_4w[8*ml +: 8]);
+                wire signed [7:0] m_vb8 = $signed(av_b8_4w[8*ml +: 8]);
                 wire signed [8:0] m_da9 = $signed({m_va8[7], m_va8})
                                         - $signed({mul_zp_a[7], mul_zp_a[7:0]});
                 wire signed [8:0] m_db9 = $signed({m_vb8[7], m_vb8})
                                         - $signed({mul_zp_b[7], mul_zp_b[7:0]});
-                assign add_def_a_w[ml] = is_mul ? m_da9 : {m_va8[7], m_va8};
-                assign add_def_b_w[ml] = is_mul ? {{7{m_db9[8]}}, m_db9} : {1'b0, add_M_A};
-                assign add_def_c_w[ml] = {m_vb8[7], m_vb8};
-                assign add_def_d_w[ml] = {1'b0, add_M_B};
+                assign add_def_a_w[ml] = m_da9;
+                assign add_def_b_w[ml] = {{7{m_db9[8]}}, m_db9};
             end
             assign vec_op_a_flat[VEC_OP_AC_W*ml +: VEC_OP_AC_W] = add_op_a_r[ml];
             assign vec_op_b_flat[VEC_OP_BD_W*ml +: VEC_OP_BD_W] = add_op_b_r[ml];
-            assign vec_op_c_flat[VEC_OP_AC_W*ml +: VEC_OP_AC_W] = add_op_c_r[ml];
-            assign vec_op_d_flat[VEC_OP_BD_W*ml +: VEC_OP_BD_W] = add_op_d_r[ml];
-            assign av_ra34_r[ml] = $signed(vec_ra34_flat[VEC_PROD_W*ml +: VEC_PROD_W]);
-            assign av_rb34_r[ml] = $signed(vec_rb34_flat[VEC_PROD_W*ml +: VEC_PROD_W]);
+        end
+        for (ml = 0; ml < PPU_N; ml = ml + 1) begin : g_vec_acc_unpack
+            assign av_acc_r[ml] = $signed(vec_acc_flat[VEC_PROD_W*ml +: VEC_PROD_W]);
         end
     endgenerate
 
@@ -2019,10 +2052,10 @@ module npu_compute #(
     wire signed [RSZ_TOP_W-1:0] rsz_ip_top_w;
     wire signed [RSZ_TOP_W-1:0] rsz_ip_bot_w;
     wire signed [RSZ_RND_W-1:0] rsz_ip_rnd_w;
-    wire                        av_need_b_w = !(is_mul || is_concat);
 
     npu_vec_alu #(
         .PPU_N      (PPU_N),
+        .VEC_N      (VEC_N),
         .ACC_W      (ACC_W),
         .HAS_INT16  (HAS_INT16),
         .OP_AC_W    (VEC_OP_AC_W),
@@ -2037,19 +2070,9 @@ module npu_compute #(
         .stall            (stall),
         .op_a_flat        (vec_op_a_flat),
         .op_b_flat        (vec_op_b_flat),
-        .op_c_flat        (vec_op_c_flat),
-        .op_d_flat        (vec_op_d_flat),
-        .sh_active        (state == S_ADD_VEC_COMPUTE),
-        .sh_s2_vld        (av_s2_vld),
-        .sh_sel_b         (av_s2_b_r),
-        .sh_need_b        (av_need_b_w),
-        .is_mul           (is_mul),
-        .add_S_A          (add_S_A),
-        .add_S_B          (add_S_B),
-        .add_rnd_a        (add_rnd_a_r),
-        .add_rnd_b        (add_rnd_b_r),
-        .av_ra34_flat     (vec_ra34_flat),
-        .av_rb34_flat     (vec_rb34_flat),
+        .mul_we           ((state == S_ADD_VEC_COMPUTE) && is_mul && av_s2_vld),
+        .mul_slot         (av_s2_slot),
+        .av_acc_flat      (vec_acc_flat),
         .rsz_ip_top       (rsz_ip_top_w),
         .rsz_ip_bot       (rsz_ip_bot_w),
         .rsz_ip_rnd       (rsz_ip_rnd_w),
@@ -2177,16 +2200,18 @@ module npu_compute #(
     wire        pv_inf_inc_w  = pv_iss_go_w && pv_bend_w;
     wire [15:0] pv_next_cnt_w = pv_f_oob[4] ? pool_count : (pool_count + 16'd1);
     wire        pv_smp_act_w  = ((state == S_POOL_VEC_READ) || (state == S_POOL_VEC_WAIT)) && pv_f_vld[4];
+    wire        pv_avg_iss_w  = pv_smp_act_w && pool_mode;
     wire        pv_smp_div_w  = pv_smp_act_w && pv_f_bend[4] && pool_need_div && (pool_cnt_nz_r || !pv_f_oob[4]);
-    wire        pv_smp_snap_w = pv_smp_act_w && pv_f_bend[4] && !pv_smp_div_w;
+    wire        pv_smp_snap_w = pv_smp_act_w && pv_f_bend[4] && !pool_mode;
+    wire        pv_sum_snap_w = pv_avg_s3_sum_snap;
     wire        pv_div_last_w = (pool_vec_div_lane + 7'd1 >= pv_cur_nch_w);
     wire        pv_div_snap_w = (state == S_POOL_VEC_DIV) && pd_wb_done && !bg_push_on;
-    wire        pv_q_push_w   = pv_smp_snap_w || pv_div_snap_w;
+    wire        pv_q_push_w   = pv_smp_snap_w || pv_div_snap_w || pv_sum_snap_w;
     wire        pv_q_pop_w    = (!use_row) && (pv_q_cnt != 3'd0) && ppu_vout_w[0]
                               && (({1'b0, vec_cap_sub} + 4'd1) >= pv_q_nb[pv_q_rptr]);
-    wire [2:0]  pv_snap_bn_w  = pv_div_snap_w ? 3'd1      : pv_f_bn[4];
-    wire [15:0] pv_snap_oh_w  = pv_div_snap_w ? pv_div_oh : pv_f_oh[4];
-    wire [15:0] pv_snap_ow_w  = pv_div_snap_w ? pv_div_ow : pv_f_ow[4];
+    wire [2:0]  pv_snap_bn_w  = (pv_div_snap_w || pv_sum_snap_w) ? 3'd1      : pv_f_bn[4];
+    wire [15:0] pv_snap_oh_w  = (pv_div_snap_w || pv_sum_snap_w) ? pv_div_oh : pv_f_oh[4];
+    wire [15:0] pv_snap_ow_w  = (pv_div_snap_w || pv_sum_snap_w) ? pv_div_ow : pv_f_ow[4];
     wire [15:0] pv_snap_mch_w = (pv_snap_bn_w[0] ? cfg_out_c : 16'd0)
                               + (pv_snap_bn_w[1] ? (cfg_out_c << 1) : 16'd0)
                               + (pv_snap_bn_w[2] ? (cfg_out_c << 2) : 16'd0);
@@ -2195,17 +2220,15 @@ module npu_compute #(
     wire [8:0]  pv_snap_nb9_w = (PPU_N == 8) ? ((pv_snap_tot_w + 9'd7) >> 3)
                                              : ((pv_snap_tot_w + 9'd15) >> 4);
     wire [3:0]  pv_snap_nb_w  = (pv_snap_nb9_w == 9'd0) ? 4'd1 : pv_snap_nb9_w[3:0];
-    wire signed [PV_W-1:0]    pv_init_acc_lo_w = pool_mode
-        ? $signed({PV_W{1'b0}})
-        : ((HAS_INT16 != 0) ? -34'sd32768 : -26'sd256);
-    wire signed [PV_HI_W-1:0] pv_init_acc_hi_w = pool_mode
-        ? $signed({PV_HI_W{1'b0}}) : -26'sd256;
+    wire signed [PV_W-1:0]    pv_init_acc_lo_w = (HAS_INT16 != 0) ? -16'sd32768 : -8'sd128;
+    wire signed [PV_HI_W-1:0] pv_init_acc_hi_w = -8'sd128;
     wire signed [PV_W-1:0]    pv_next_acc_lo_w [0:31];
     wire signed [PV_HI_W-1:0] pv_next_acc_hi_w [0:31];
     generate
         genvar pvl;
         for (pvl = 0; pvl < `MAC_LANES; pvl = pvl + 1) begin : g_pv_acc
-            // Explicit 3-way constant byte mux avoids 96 per-lane 512-bit dynamic shifters.
+            // Pure MaxPool comparator (AvgPool/SumPool accumulate on the 64 DSP48E2s):
+            // zero fabric adders, 16b lo-lanes (8b pure INT8) and 8b hi-lanes.
             wire [7:0] pv_b8 = pool_vec_multi
                 ? (pool_vec_pix_cap[2] ? act_rd_data[8*pvl[3:0] +: 8]
                                        : act_rd_data[8*pvl[4:0] +: 8])
@@ -2223,41 +2246,29 @@ module npu_compute #(
                         : act_rd_data[16*pvl[4:0] +: 16];
                     wire signed [15:0]      pv_val16 = cfg_int16
                         ? $signed(pv_h16) : $signed({{8{pv_b8[7]}}, pv_b8});
-                    wire signed [PV_W-1:0]  pv_val   = {{(PV_W-16){pv_val16[15]}}, pv_val16};
-                    wire signed [PV_W-1:0]  pv_sum   = pv_acc_lo[pvl] + pv_val;
-                    // MaxPool values are always signed 16-bit (initialized to -32768), so a
-                    // 16-bit comparator is bit-exact with a 44-bit compare while cutting LUTs.
-                    wire                    pv_gt    = (pv_val16 > $signed(pv_acc_lo[pvl][15:0]));
-                    assign pv_next_acc_lo_w[pvl] = (!pv_f_oob[4] && pv_pen)
-                        ? (pool_mode ? pv_sum : (pv_gt ? pv_val : pv_acc_lo[pvl]))
-                        : pv_acc_lo[pvl];
+                    wire                    pv_gt    = (pv_val16 > pv_acc_lo[pvl]);
+                    assign pv_next_acc_lo_w[pvl] = (!pv_f_oob[4] && pv_pen && pv_gt)
+                        ? pv_val16 : pv_acc_lo[pvl];
                 end else begin : g_pv_lo_i8
                     wire                    pv_pen  = pool_vec_multi
                         ? (pool_vec_pix_cap[2] ? (pv_f_pix[4] == {1'b0, pvl[5:4]})
                                                : (pv_f_pix[4] == {2'd0, pvl[5]}))
                         : 1'b1;
-                    wire signed [8:0]       pv_val9 = $signed({pv_b8[7], pv_b8});
-                    wire signed [PV_W-1:0]  pv_val  = {{(PV_W-9){pv_val9[8]}}, pv_val9};
-                    wire signed [PV_W-1:0]  pv_sum  = pv_acc_lo[pvl] + pv_val;
-                    wire                    pv_gt   = (pv_val9 > $signed(pv_acc_lo[pvl][8:0]));
-                    assign pv_next_acc_lo_w[pvl] = (!pv_f_oob[4] && pv_pen)
-                        ? (pool_mode ? pv_sum : (pv_gt ? pv_val : pv_acc_lo[pvl]))
-                        : pv_acc_lo[pvl];
+                    wire signed [7:0]       pv_val8 = $signed(pv_b8);
+                    wire                    pv_gt   = (pv_val8 > pv_acc_lo[pvl]);
+                    assign pv_next_acc_lo_w[pvl] = (!pv_f_oob[4] && pv_pen && pv_gt)
+                        ? pv_val8 : pv_acc_lo[pvl];
                 end
             end else begin : g_pv_hi
-                // Lanes 32..63 are INT8-only (never read in INT16): 26-bit AvgPool sum +
-                // 9-bit MaxPool compare (initialized to -256, saturates identically to -128).
+                // Lanes 32..63 are INT8-only (never read in INT16): 8-bit MaxPool compare.
                 wire                       pv_pen  = pool_vec_multi
                     ? (!cfg_int16 && (pool_vec_pix_cap[2] ? (pv_f_pix[4] == {1'b0, pvl[5:4]})
                                                           : (pv_f_pix[4] == {2'd0, pvl[5]})))
                     : !cfg_int16;
-                wire signed [8:0]          pv_val9 = $signed({pv_b8[7], pv_b8});
-                wire signed [PV_HI_W-1:0]  pv_val  = {{(PV_HI_W-9){pv_val9[8]}}, pv_val9};
-                wire signed [PV_HI_W-1:0]  pv_sum  = pv_acc_hi[pvl-32] + pv_val;
-                wire                       pv_gt   = (pv_val9 > $signed(pv_acc_hi[pvl-32][8:0]));
-                assign pv_next_acc_hi_w[pvl-32] = (!pv_f_oob[4] && pv_pen)
-                    ? (pool_mode ? pv_sum : (pv_gt ? pv_val : pv_acc_hi[pvl-32]))
-                    : pv_acc_hi[pvl-32];
+                wire signed [7:0]          pv_val8 = $signed(pv_b8);
+                wire                       pv_gt   = (pv_val8 > pv_acc_hi[pvl-32]);
+                assign pv_next_acc_hi_w[pvl-32] = (!pv_f_oob[4] && pv_pen && pv_gt)
+                    ? pv_val8 : pv_acc_hi[pvl-32];
             end
         end
     endgenerate
@@ -2296,11 +2307,10 @@ module npu_compute #(
     wire        pv_fast_path_w  = (state == S_POOL_SETUP) && pv_fast_cache_hit_r;
     reg         pv_cap_last_r;
     wire        pv_param_done_w = (state == S_POOL_VEC_PARAM) && pc_rd_pipe[1] && pv_cap_last_r;
-    wire        pv_racc_acc_w   = pv_smp_act_w && (!pv_f_bend[4] || pv_smp_div_w);
-    wire        pv_racc_clr_w   = pv_fast_path_w || pv_param_done_w
-                               || pv_smp_snap_w || pv_div_snap_w;
+    wire        pv_racc_acc_w   = pv_smp_act_w && !pool_mode && !pv_f_bend[4];
+    wire        pv_racc_clr_w   = pv_fast_path_w || pv_param_done_w || pv_smp_snap_w;
     wire        pv_div_step_w   = (state == S_POOL_VEC_DIV) && pd_s4_vld;
-    wire        racc_sh_we_w    = row_push_snap_w
+    wire        racc_sh_we_w    = row_push_snap_w || pv_sum_snap_w
                                || pv_smp_snap_w || pv_div_snap_w;
 
     wire signed [DATA_W-1:0] row_pix_act_w [0:7];
@@ -2477,6 +2487,22 @@ module npu_compute #(
             wire                     lane_act_l = ({1'b0, lane_c_l} < row_nch)
                                                && ({2'd0, lane_p_l} < row_pv);
             wire                     div_hit_l  = (pd_s4_lane == gl_acc[5:0]);
+            // Direct AvgPool/SumPool activation feed (pool_vec_multi is always 0 when pool_mode==1)
+            wire signed [DATA_W-1:0] pv_avg_val_l;
+            if ((HAS_INT16 != 0) && (gl_acc < 32)) begin : g_pv_avg_i16
+                wire [7:0]  pv_ab8_l  = act_rd_data[8*gl_acc +: 8];
+                wire [15:0] pv_ah16_l = act_rd_data[16*gl_acc +: 16];
+                assign pv_avg_val_l   = pv_f_oob[4] ? {DATA_W{1'b0}}
+                    : (cfg_int16 ? $signed(pv_ah16_l) : $signed({{8{pv_ab8_l[7]}}, pv_ab8_l}));
+            end else if (HAS_INT16 != 0) begin : g_pv_avg_hi
+                wire [7:0] pv_ab8_l = act_rd_data[8*gl_acc +: 8];
+                assign pv_avg_val_l = pv_f_oob[4] ? {DATA_W{1'b0}}
+                    : $signed({{8{pv_ab8_l[7]}}, pv_ab8_l});
+            end else begin : g_pv_avg_i8
+                assign pv_avg_val_l = pv_f_oob[4] ? {DATA_W{1'b0}}
+                    : $signed(act_rd_data[8*gl_acc +: 8]);
+            end
+
             wire signed [DATA_W-1:0] m_act_l;
             wire signed [DATA_W-1:0] m_wgt_l;
             wire                     m_acc_en_l;
@@ -2484,15 +2510,21 @@ module npu_compute #(
 
             if (gl_acc < ARRAY_SIZE) begin : g_mac_dw_mux
                 wire dw_stream_l = (state == S_DW_ACT_STREAM);
-                assign m_act_l     = dw_stream_l ? dw_fb_val_w[gl_acc] : row_m_act_l;
-                assign m_wgt_l     = dw_stream_l ? dw_fb_wgt_w[gl_acc] : row_m_wgt_l;
-                assign m_acc_en_l  = dw_mac_fire_w || (mac_s2_vld && lane_act_l);
-                assign m_acc_clr_l = dw_mac_fire_w ? dw_clr_w : mac_s2_clr;
+                assign m_act_l     = pv_avg_iss_w ? pv_avg_val_l
+                                   : dw_stream_l  ? dw_fb_val_w[gl_acc]
+                                                  : row_m_act_l;
+                assign m_wgt_l     = pv_avg_iss_w ? {{(DATA_W-1){1'b0}}, 1'b1}
+                                   : dw_stream_l  ? dw_fb_wgt_w[gl_acc]
+                                                  : row_m_wgt_l;
+                assign m_acc_en_l  = dw_mac_fire_w || pv_avg_s2_vld || (mac_s2_vld && lane_act_l);
+                assign m_acc_clr_l = dw_mac_fire_w ? dw_clr_w
+                                   : pv_avg_s2_vld ? pv_avg_s2_clr
+                                                   : mac_s2_clr;
             end else begin : g_mac_row_only
-                assign m_act_l     = row_m_act_l;
-                assign m_wgt_l     = row_m_wgt_l;
-                assign m_acc_en_l  = mac_s2_vld && lane_act_l;
-                assign m_acc_clr_l = mac_s2_clr;
+                assign m_act_l     = pv_avg_iss_w ? pv_avg_val_l : row_m_act_l;
+                assign m_wgt_l     = pv_avg_iss_w ? {{(DATA_W-1){1'b0}}, 1'b1} : row_m_wgt_l;
+                assign m_acc_en_l  = pv_avg_s2_vld || (mac_s2_vld && lane_act_l);
+                assign m_acc_clr_l = pv_avg_s2_vld ? pv_avg_s2_clr : mac_s2_clr;
             end
 
             // 1-bit registered non-zero flag avoids external fanout on m_act_l_r so
@@ -2567,9 +2599,10 @@ module npu_compute #(
             end
 
             wire signed [ACC_W-1:0] racc_sh_nxt_l =
-                  row_push_snap_w ? (lane_act_l ? racc_w[gl_acc] : $signed({ACC_W{1'b0}}))
-                : pv_smp_snap_w   ? pv_next_ext_l
-                                  : pv_acc_ext_l;
+                  (row_push_snap_w || pv_sum_snap_w)
+                    ? ((pv_sum_snap_w || lane_act_l) ? racc_w[gl_acc] : $signed({ACC_W{1'b0}}))
+                : pv_smp_snap_w ? pv_next_ext_l
+                                : pv_acc_ext_l;
 
             always @(posedge clk) begin
                 if (!stall && racc_sh_we_w)
@@ -2584,22 +2617,35 @@ module npu_compute #(
     // native FDRE clock enables eliminates giant FSM priority-mux trees and
     // redundant per-bit lane-active zero-gating (inactive lanes are gated by
     // ppu_valid_w[l] == 0 inside npu_ppu).
-    wire ppu_w_from_bg    = bg_push_on;
-    wire ppu_w_from_dw    = !bg_push_on && (state == S_DW_PPU_WAIT) && (ppu_wait_cnt == 0);
-    wire ppu_w_from_add   = !bg_push_on && (state == S_ADD_VEC_COMPUTE) && av_s3_vld;
-    wire ppu_w_from_rsz   = !bg_push_on && (state == S_RSZ_VEC_PPU);
-    wire ppu_w_acc_en     = ppu_w_from_bg || ppu_w_from_dw || ppu_w_from_add || ppu_w_from_rsz;
-    wire ppu_w_pc_en      = ppu_w_from_bg || ppu_w_from_dw || ppu_w_from_rsz;
-    wire ppu_w_mul_msb_en = (state == S_ADD_PARAM) && (add_param_phase == 2'd2)
-                         && is_mul && (add_param_idx == 2'd2);
-    wire ppu_w_mul_zp_en  = (state == S_ADD_PARAM) && (add_param_phase == 2'd2)
-                         && is_mul && (add_param_idx == 2'd3);
+    wire ppu_w_from_bg      = bg_push_on;
+    wire ppu_w_from_dw      = !bg_push_on && (state == S_DW_PPU_WAIT) && (ppu_wait_cnt == 0);
+    wire ppu_w_from_add_ppu = !bg_push_on && (state == S_ADD_VEC_COMPUTE) && !is_mul && !av_iss_done;
+    wire ppu_w_from_mul_alu = !bg_push_on && (state == S_ADD_VEC_COMPUTE) &&  is_mul && av_s3_vld;
+    wire ppu_w_from_add     = ppu_w_from_add_ppu || ppu_w_from_mul_alu;
+    wire ppu_w_from_rsz     = !bg_push_on && (state == S_RSZ_VEC_PPU);
+    wire ppu_w_acc_en       = ppu_w_from_bg || ppu_w_from_dw || ppu_w_from_add || ppu_w_from_rsz;
+    wire ppu_w_pc_en        = ppu_w_from_bg || ppu_w_from_dw || ppu_w_from_rsz;
+    wire ppu_w_mul_msb_en   = (state == S_ADD_PARAM) && (add_param_phase == 2'd2)
+                           && is_mul && (add_param_idx == 2'd2);
+    wire ppu_w_mul_zp_en    = (state == S_ADD_PARAM) && (add_param_phase == 2'd2)
+                           && is_mul && (add_param_idx == 2'd3);
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            ppu_add_phase <= 2'd0;
+        else if (!stall)
+            ppu_add_phase <= ppu_w_from_add_ppu
+                           ? (is_concat ? 2'd3 : (av_iss_ph_b ? 2'd2 : 2'd1))
+                           : 2'd0;
+    end
+
+    wire [2:0] wf_av_sub_w = is_mul ? av_s3_sub : vec_ppu_sub;
 
     genvar gp_wf;
     generate
         for (gp_wf = 0; gp_wf < PPU_N; gp_wf = gp_wf + 1) begin : g_ppu_wfeed
             wire [5:0] wf_bg_idx  = (PPU_N == 8) ? {bg_push_sub[2:0], gp_wf[2:0]} : {bg_push_sub[1:0], gp_wf[3:0]};
-            wire [5:0] wf_add_idx = (PPU_N == 8) ? {av_s3_sub[2:0],   gp_wf[2:0]} : {av_s3_sub[1:0],   gp_wf[3:0]};
+            wire [5:0] wf_add_idx = (PPU_N == 8) ? {wf_av_sub_w[2:0], gp_wf[2:0]} : {wf_av_sub_w[1:0], gp_wf[3:0]};
             wire [5:0] wf_rsz_idx = (PPU_N == 8) ? {vec_ppu_sub[2:0], gp_wf[2:0]} : {vec_ppu_sub[1:0], gp_wf[3:0]};
 
             wire wf_vld_nxt = ppu_w_from_bg  ? ({3'd0, wf_bg_idx}  < ppu_nlane)
@@ -2608,29 +2654,40 @@ module npu_compute #(
                             : ppu_w_from_rsz ? ({1'b0, wf_rsz_idx} < rsz_vec_nch)
                                              : 1'b0;
 
-            wire signed [VEC_PROD_W-1:0] wf_sum34 = av_ra34_r[gp_wf] + av_rb34_r[gp_wf];
-            wire signed [ACC_W-1:0] wf_add_acc = {{(ACC_W-VEC_PROD_W){wf_sum34[VEC_PROD_W-1]}}, wf_sum34};
-            wire signed [ACC_W-1:0] wf_rsz_acc;
+            wire signed [ACC_W-1:0] wf_mul_acc = {{(ACC_W-VEC_PROD_W){av_acc_r[gp_wf][VEC_PROD_W-1]}}, av_acc_r[gp_wf]};
+            wire signed [ACC_W-1:0] wf_veca_acc;
+            wire signed [ACC_W-1:0] wf_vecb_acc;
             if (HAS_INT16 != 0) begin : g_wf_rsz_i16
-                assign wf_rsz_acc = cfg_int16
+                assign wf_veca_acc = cfg_int16
                     ? $signed({{(ACC_W-16){add_veca_sub16_w[16*gp_wf + 15]}}, add_veca_sub16_w[16*gp_wf +: 16]})
                     : $signed({{(ACC_W-8){add_veca_sub8_w[8*gp_wf + 7]}},     add_veca_sub8_w[8*gp_wf +: 8]});
+                assign wf_vecb_acc = cfg_int16
+                    ? $signed({{(ACC_W-16){add_vecb_sub16_w[16*gp_wf + 15]}}, add_vecb_sub16_w[16*gp_wf +: 16]})
+                    : $signed({{(ACC_W-8){add_vecb_sub8_w[8*gp_wf + 7]}},     add_vecb_sub8_w[8*gp_wf +: 8]});
             end else begin : g_wf_rsz_i8
-                assign wf_rsz_acc = $signed({{(ACC_W-8){add_veca_sub8_w[8*gp_wf + 7]}}, add_veca_sub8_w[8*gp_wf +: 8]});
+                assign wf_veca_acc = $signed({{(ACC_W-8){add_veca_sub8_w[8*gp_wf + 7]}}, add_veca_sub8_w[8*gp_wf +: 8]});
+                assign wf_vecb_acc = $signed({{(ACC_W-8){add_vecb_sub8_w[8*gp_wf + 7]}}, add_vecb_sub8_w[8*gp_wf +: 8]});
             end
             wire signed [ACC_W-1:0] wf_dw_acc  = (gp_wf < ARRAY_SIZE) ? racc_w[gp_wf] : {ACC_W{1'b0}};
             wire signed [ACC_W-1:0] wf_bg_acc  = racc_sh[wf_bg_idx];
 
             wire signed [ACC_W-1:0] wf_acc_nxt =
-                  ppu_w_from_bg  ? wf_bg_acc
-                : ppu_w_from_dw  ? wf_dw_acc
-                : ppu_w_from_add ? wf_add_acc
-                                 : wf_rsz_acc;
+                  ppu_w_from_bg                       ? wf_bg_acc
+                : ppu_w_from_dw                       ? wf_dw_acc
+                : ppu_w_from_mul_alu                  ? wf_mul_acc
+                : (ppu_w_from_add_ppu && av_iss_ph_b) ? wf_vecb_acc
+                                                      : wf_veca_acc;
 
-            wire [14:0]      wf_mult_nxt  = ppu_w_mul_msb_en ? param_rd_data[14:0]     : pc_rd_flat_w[PC_W*gp_wf +  0 +: 15];
-            wire [5:0]       wf_shift_nxt = ppu_w_mul_msb_en ? param_rd_data[21:16]    : pc_rd_flat_w[PC_W*gp_wf + 15 +: 6];
-            wire [ACC_W-1:0] wf_bias_nxt  = ppu_w_mul_msb_en ? {ACC_W{1'b0}}           : pc_rd_flat_w[PC_W*gp_wf + (21+ZP_W) +: ACC_W];
-            wire [ZP_W-1:0]  wf_zp_nxt    = ppu_w_mul_zp_en  ? param_rd_data[ZP_W-1:0] : pc_rd_flat_w[PC_W*gp_wf + 21 +: ZP_W];
+            wire [14:0]      wf_mult_nxt  = ppu_w_from_add_ppu ? (av_iss_ph_b ? add_M_B : add_M_A)
+                                          : ppu_w_mul_msb_en   ? param_rd_data[14:0]
+                                                               : pc_rd_flat_w[PC_W*gp_wf +  0 +: 15];
+            wire [5:0]       wf_shift_nxt = ppu_w_from_add_ppu ? (av_iss_ph_b ? add_S_B : add_S_A)
+                                          : ppu_w_mul_msb_en   ? param_rd_data[21:16]
+                                                               : pc_rd_flat_w[PC_W*gp_wf + 15 +: 6];
+            wire [ACC_W-1:0] wf_bias_nxt  = ppu_w_mul_msb_en   ? {ACC_W{1'b0}}
+                                                               : pc_rd_flat_w[PC_W*gp_wf + (21+ZP_W) +: ACC_W];
+            wire [ZP_W-1:0]  wf_zp_nxt    = ppu_w_mul_zp_en    ? param_rd_data[ZP_W-1:0]
+                                                               : pc_rd_flat_w[PC_W*gp_wf + 21 +: ZP_W];
 
             always @(posedge clk or negedge rst_n) begin
                 if (!rst_n)
@@ -2643,11 +2700,12 @@ module npu_compute #(
                 if (!stall) begin
                     if (ppu_w_acc_en)
                         ppu_acc_w[ACC_W*gp_wf +: ACC_W] <= wf_acc_nxt;
-                    if (ppu_w_pc_en || ppu_w_mul_msb_en) begin
+                    if (ppu_w_pc_en || ppu_w_mul_msb_en || ppu_w_from_add_ppu) begin
                         ppu_mult_w[15*gp_wf +: 15]       <= wf_mult_nxt;
                         ppu_shift_w[6*gp_wf +: 6]        <= wf_shift_nxt;
-                        ppu_bias_w[ACC_W*gp_wf +: ACC_W] <= wf_bias_nxt;
                     end
+                    if (ppu_w_pc_en || ppu_w_mul_msb_en)
+                        ppu_bias_w[ACC_W*gp_wf +: ACC_W] <= wf_bias_nxt;
                     if (ppu_w_pc_en || ppu_w_mul_zp_en)
                         ppu_zp_w[ZP_W*gp_wf +: ZP_W] <= wf_zp_nxt;
                 end
@@ -2758,7 +2816,8 @@ module npu_compute #(
     wire       obuf_use_halo_w = obuf_is_row_cap_w && halo_output_pad_r;
 
     wire [8*PPU_N-1:0]  obuf_chunk8_w;
-    wire [511:0] obuf_base_lo_w = (obuf_cap_sub_w == 3'd0) ? 512'd0 : obuf[511:0];
+    wire [511:0] obuf_base_lo_w = (`CH_ALIGN_4B != 0) ? obuf[511:0]
+                                : ((obuf_cap_sub_w == 3'd0) ? 512'd0 : obuf[511:0]);
     wire [511:0] obuf_merged_lo_w;
     genvar gp_ob;
     generate
@@ -2773,9 +2832,10 @@ module npu_compute #(
                 assign obuf_chunk8_w[8*gp_ob   +: 8]  = ob_lane_v[7:0];
             end
 
-            wire [511:0] obuf_base_hi_w = (row_cap_sub == 3'd0) ? 512'd0 : obuf[1023:512];
-            wire [511:0] obuf_merged_hi_w;
             if (PPU_N == 8) begin : g_obuf_merge8
+                wire [511:0] obuf_base_hi_w = (`CH_ALIGN_4B != 0) ? obuf[1023:512]
+                                            : ((row_cap_sub == 3'd0) ? 512'd0 : obuf[1023:512]);
+                wire [511:0] obuf_merged_hi_w;
                 assign obuf_merged_lo_w = cfg_int16
                     ? { (obuf_cap_sub_w == 3'd3) ? obuf_chunk16_w : obuf_base_lo_w[511:384],
                         (obuf_cap_sub_w == 3'd2) ? obuf_chunk16_w : obuf_base_lo_w[383:256],
@@ -2795,26 +2855,56 @@ module npu_compute #(
                     (row_cap_sub == 3'd5) ? obuf_chunk16_w : obuf_base_hi_w[255:128],
                     (row_cap_sub == 3'd4) ? obuf_chunk16_w : obuf_base_hi_w[127:  0]
                 };
+                always @(posedge clk) begin
+                    if (!stall) begin
+                        if (obuf_cap_any_w)
+                            obuf[511:0] <= obuf_merged_lo_w;
+                        if (obuf_is_row_cap_w && cfg_int16)
+                            obuf[1023:512] <= obuf_merged_hi_w;
+                    end
+                end
             end else begin : g_obuf_merge16
-                assign obuf_merged_lo_w = cfg_int16
-                    ? { (obuf_cap_sub_w[1:0] == 2'd1) ? obuf_chunk16_w : obuf_base_lo_w[511:256],
-                        (obuf_cap_sub_w[1:0] == 2'd0) ? obuf_chunk16_w : obuf_base_lo_w[255:  0] }
-                    : { (obuf_cap_sub_w[1:0] == 2'd3) ? obuf_chunk8_w  : obuf_base_lo_w[511:384],
-                        (obuf_cap_sub_w[1:0] == 2'd2) ? obuf_chunk8_w  : obuf_base_lo_w[383:256],
-                        (obuf_cap_sub_w[1:0] == 2'd1) ? obuf_chunk8_w  : obuf_base_lo_w[255:128],
-                        (obuf_cap_sub_w[1:0] == 2'd0) ? obuf_chunk8_w  : obuf_base_lo_w[127:  0] };
-                assign obuf_merged_hi_w = {
-                    (row_cap_sub[1:0] == 2'd3) ? obuf_chunk16_w : obuf_base_hi_w[511:256],
-                    (row_cap_sub[1:0] == 2'd2) ? obuf_chunk16_w : obuf_base_hi_w[255:  0]
+                // Factor cfg_int16 mux once per 128b half (256 LUTs shared across 4 chunks)
+                // and use per-chunk FDRE clock enables on obuf[1023:0] when CH_ALIGN_4B!=0.
+                wire [127:0] ob_d_even_w = cfg_int16 ? obuf_chunk16_w[127:  0] : obuf_chunk8_w;
+                wire [127:0] ob_d_odd_w  = cfg_int16 ? obuf_chunk16_w[255:128] : obuf_chunk8_w;
+                wire ob_sel0_w = (obuf_cap_sub_w[1:0] == 2'd0);
+                wire ob_sel1_w = cfg_int16 ? (obuf_cap_sub_w[1:0] == 2'd0) : (obuf_cap_sub_w[1:0] == 2'd1);
+                wire ob_sel2_w = cfg_int16 ? (obuf_cap_sub_w[1:0] == 2'd1) : (obuf_cap_sub_w[1:0] == 2'd2);
+                wire ob_sel3_w = cfg_int16 ? (obuf_cap_sub_w[1:0] == 2'd1) : (obuf_cap_sub_w[1:0] == 2'd3);
+                assign obuf_merged_lo_w = {
+                    ob_sel3_w ? ob_d_odd_w  : obuf_base_lo_w[511:384],
+                    ob_sel2_w ? ob_d_even_w : obuf_base_lo_w[383:256],
+                    ob_sel1_w ? ob_d_odd_w  : obuf_base_lo_w[255:128],
+                    ob_sel0_w ? ob_d_even_w : obuf_base_lo_w[127:  0]
                 };
-            end
-
-            always @(posedge clk) begin
-                if (!stall) begin
-                    if (obuf_cap_any_w)
-                        obuf[511:0] <= obuf_merged_lo_w;
-                    if (obuf_is_row_cap_w && cfg_int16)
-                        obuf[1023:512] <= obuf_merged_hi_w;
+                if (`CH_ALIGN_4B != 0) begin : g_obuf_ce16
+                    always @(posedge clk) begin
+                        if (!stall) begin
+                            if (obuf_cap_any_w && ob_sel0_w) obuf[127:  0] <= ob_d_even_w;
+                            if (obuf_cap_any_w && ob_sel1_w) obuf[255:128] <= ob_d_odd_w;
+                            if (obuf_cap_any_w && ob_sel2_w) obuf[383:256] <= ob_d_even_w;
+                            if (obuf_cap_any_w && ob_sel3_w) obuf[511:384] <= ob_d_odd_w;
+                            if (obuf_is_row_cap_w && cfg_int16 && (row_cap_sub[1:0] == 2'd2))
+                                obuf[767:512]  <= obuf_chunk16_w;
+                            if (obuf_is_row_cap_w && cfg_int16 && (row_cap_sub[1:0] == 2'd3))
+                                obuf[1023:768] <= obuf_chunk16_w;
+                        end
+                    end
+                end else begin : g_obuf_clr16
+                    wire [511:0] obuf_base_hi_w = (row_cap_sub == 3'd0) ? 512'd0 : obuf[1023:512];
+                    wire [511:0] obuf_merged_hi_w = {
+                        (row_cap_sub[1:0] == 2'd3) ? obuf_chunk16_w : obuf_base_hi_w[511:256],
+                        (row_cap_sub[1:0] == 2'd2) ? obuf_chunk16_w : obuf_base_hi_w[255:  0]
+                    };
+                    always @(posedge clk) begin
+                        if (!stall) begin
+                            if (obuf_cap_any_w)
+                                obuf[511:0] <= obuf_merged_lo_w;
+                            if (obuf_is_row_cap_w && cfg_int16)
+                                obuf[1023:512] <= obuf_merged_hi_w;
+                        end
+                    end
                 end
             end
         end else begin : g_obuf_cap_i8
@@ -2901,8 +2991,13 @@ module npu_compute #(
     wire [511:0] sc_m512_w;
     genvar gp_sc;
     generate
-        for (gp_sc = 0; gp_sc < 64; gp_sc = gp_sc + 1) begin : g_sc_mask
-            assign sc_m512_w[8*gp_sc +: 8] = sc_mask64_w[gp_sc] ? obuf_sh512_w[8*gp_sc +: 8] : 8'd0;
+        if (`CH_ALIGN_4B != 0) begin : g_sc_mask_bypass
+            // Under CH_ALIGN_4B, act_wr_mask already byte-enables only valid scatter bytes.
+            assign sc_m512_w = obuf_sh512_w;
+        end else begin : g_sc_mask_zero
+            for (gp_sc = 0; gp_sc < 64; gp_sc = gp_sc + 1) begin : g_sc_mask
+                assign sc_m512_w[8*gp_sc +: 8] = sc_mask64_w[gp_sc] ? obuf_sh512_w[8*gp_sc +: 8] : 8'd0;
+            end
         end
     endgenerate
 
@@ -3373,6 +3468,10 @@ module npu_compute #(
             mac_s2_act0_r <= {DATA_W{1'b0}};
             mac_s1_vld <= 1'b0; mac_s1_clr <= 1'b0;
             mac_s2_vld <= 1'b0; mac_s2_clr <= 1'b0;
+            pv_avg_first_r <= 1'b1;
+            pv_avg_s1_vld <= 1'b0; pv_avg_s1_clr <= 1'b0; pv_avg_s1_sum_snap <= 1'b0;
+            pv_avg_s2_vld <= 1'b0; pv_avg_s2_clr <= 1'b0; pv_avg_s2_sum_snap <= 1'b0;
+            pv_avg_s3_sum_snap <= 1'b0;
             single_tile_active <= 1'b0;
             single_tile_h_actual <= 16'd0;
             single_tile_w_actual <= 16'd0;
@@ -3434,7 +3533,9 @@ module npu_compute #(
             giss_left_by_skip_r[0] <= 16'd0; giss_left_by_skip_r[1] <= 16'd0;
             giss_left_by_skip_r[2] <= 16'd0; giss_left_by_skip_r[3] <= 16'd0;
             av_iss_done <= 1'b0; av_s1_vld <= 1'b0; av_s2_vld <= 1'b0; av_s3_vld <= 1'b0;
-            av_iss_hold_r <= 1'b0; av_s2_b_r <= 1'b0;
+            av_iss_ph_b <= 1'b0;
+            av_s1_blast <= 1'b0; av_s2_blast <= 1'b0;
+            av_iss_slot <= 2'd0; av_s1_slot <= 2'd0; av_s2_slot <= 2'd0;
             halo_output_pad_r <= 1'b0;
             av_s1_sub <= 3'd0; av_s2_sub <= 3'd0; av_s3_sub <= 3'd0;
             av_pf_has_nx_r <= 1'b0;
@@ -3479,8 +3580,6 @@ module npu_compute #(
             ga_fw_dil_r <= 16'd0;
             ga_fh0_dil_r <= 16'd0;
             ga_fw0_dil_r <= 16'd0;
-            add_rnd_a_r <= {VEC_SH_W{1'b0}};
-            add_rnd_b_r <= {VEC_SH_W{1'b0}};
             ga_pad_r <= 1'b0;
             ga_cend_r <= 1'b0;
             ga_slot_r <= 4'd0;
@@ -3964,14 +4063,29 @@ module npu_compute #(
                 mac1d_lanes <= popcnt64(row_nz_bmp_r);
             end
 
+            // ─── Vector AvgPool/SumPool 3-stage DSP48E2 Accumulation Pipeline ───
+            pv_avg_s1_vld      <= pv_avg_iss_w;
+            pv_avg_s1_clr      <= pv_avg_first_r;
+            pv_avg_s1_sum_snap <= pv_avg_iss_w && pv_f_bend[4] && !pv_smp_div_w;
+            if (pv_avg_iss_w)
+                pv_avg_first_r <= pv_f_bend[4];
+            pv_avg_s2_vld      <= pv_avg_s1_vld;
+            pv_avg_s2_clr      <= pv_avg_s1_clr;
+            pv_avg_s2_sum_snap <= pv_avg_s1_sum_snap;
+            pv_avg_s3_sum_snap <= pv_avg_s2_sum_snap;
+
             halo_output_pad_r <= halo_output_pad;
             if (state != S_ADD_VEC_COMPUTE) begin
-                av_iss_done   <= 1'b0;
-                av_iss_hold_r <= 1'b0;
-                av_s1_vld     <= 1'b0;
-                av_s2_vld     <= 1'b0;
-                av_s2_b_r     <= 1'b0;
-                av_s3_vld     <= 1'b0;
+                av_iss_done <= 1'b0;
+                av_iss_ph_b <= 1'b0;
+                av_iss_slot <= 2'd0;
+                av_s1_vld   <= 1'b0;
+                av_s1_blast <= 1'b0;
+                av_s1_slot  <= 2'd0;
+                av_s2_vld   <= 1'b0;
+                av_s2_blast <= 1'b0;
+                av_s2_slot  <= 2'd0;
+                av_s3_vld   <= 1'b0;
             end
             dw_oldest_col_r <= dw_oldest_col_w;
 
@@ -4432,6 +4546,12 @@ module npu_compute #(
                     pool_need_div_r    <= pool_need_div_c;
                     mac_s1_vld         <= 1'b0;
                     mac_s2_vld         <= 1'b0;
+                    pv_avg_first_r     <= 1'b1;
+                    pv_avg_s1_vld      <= 1'b0;
+                    pv_avg_s1_sum_snap <= 1'b0;
+                    pv_avg_s2_vld      <= 1'b0;
+                    pv_avg_s2_sum_snap <= 1'b0;
+                    pv_avg_s3_sum_snap <= 1'b0;
                     tile_oh_r <= cfg_single_tile_en ? cfg_external_out_y : 16'd0;
                     tile_ow_r <= cfg_single_tile_en ? cfg_external_out_x : 16'd0;
                     rsz_tile_q40_h <= 72'd0;
@@ -5676,6 +5796,7 @@ module npu_compute #(
                     pv_chgrp_done <= 1'b0;
                     pv_q_wptr     <= 2'd0;
                     pv_q_rptr     <= 2'd0;
+                    pv_avg_first_r <= 1'b1;
                     state <= S_POOL_VEC_READ;
                 end else begin
                     cached_param_vld <= 1'b0;
@@ -5723,6 +5844,7 @@ module npu_compute #(
                         pv_chgrp_done <= 1'b0;
                         pv_q_wptr <= 2'd0;
                         pv_q_rptr <= 2'd0;
+                        pv_avg_first_r <= 1'b1;
                         state <= S_POOL_VEC_READ;
                     end
                 end
@@ -5817,14 +5939,18 @@ module npu_compute #(
                     end else begin
                         pool_count    <= 16'd0;
                         pool_cnt_nz_r <= 1'b0;
+                        if (pool_mode) begin
+                            pv_div_oh <= pv_f_oh[4];
+                            pv_div_ow <= pv_f_ow[4];
+                        end
                     end
                 end
             end
 
-            // 5-stage pipelined reciprocal multiply streams 1 lane/cycle into
-            // racc[0..N-1], then snaps racc -> racc_sh once the last lane commits.
+            // 5-stage pipelined reciprocal multiply streams 1 lane/cycle from
+            // DSP48E2 PREGs (racc_w) into pv_acc[0..N-1], then snaps pv_acc -> racc_sh.
             S_POOL_VEC_DIV: begin : pool_vec_div_blk
-                if (!pd_iss_done) begin
+                if (!pd_iss_done && !pv_avg_s1_vld && !pv_avg_s2_vld) begin
                     pd_s0_vld  <= 1'b1;
                     pd_s0_lane <= pool_vec_div_lane[5:0];
                     pd_s0_last <= pv_div_last_w;
@@ -5843,6 +5969,8 @@ module npu_compute #(
                     pd_iss_done   <= 1'b0;
                     pool_count    <= 16'd0;
                     pool_cnt_nz_r <= 1'b0;
+                    if (PPU_N == 8)
+                        pv_b_cd <= 3'd1;
                     state         <= pv_chgrp_done ? S_POOL_VEC_WAIT : S_POOL_VEC_READ;
                 end
             end
@@ -5863,10 +5991,18 @@ module npu_compute #(
                     end else begin
                         pool_count    <= 16'd0;
                         pool_cnt_nz_r <= 1'b0;
-                        if (!pv_chgrp_done)
+                        if (pool_mode) begin
+                            pv_div_oh <= pv_f_oh[4];
+                            pv_div_ow <= pv_f_ow[4];
+                        end else if (!pv_chgrp_done) begin
                             state <= S_POOL_VEC_READ;
+                        end
                     end
-                end else if (pv_chgrp_done && (pv_f_vld[3:0] == 4'd0) && !bg_push_on && (pv_q_cnt == 3'd0)) begin
+                end else if (pv_avg_s3_sum_snap && !pv_chgrp_done) begin
+                    state <= S_POOL_VEC_READ;
+                end else if (pv_chgrp_done && (pv_f_vld[3:0] == 4'd0)
+                             && !pv_avg_s1_vld && !pv_avg_s2_vld && !pv_avg_s3_sum_snap
+                             && !bg_push_on && (pv_q_cnt == 3'd0)) begin
                     pv_chgrp_done <= 1'b0;
                     if (pool_vec_ch_base + (cfg_int16 ? 16'd32 : 16'd64) >= cfg_out_c) begin
                         state <= S_TILE_NEXT;
@@ -5939,10 +6075,6 @@ module npu_compute #(
                         end else begin
                             add_M_A <= param_rd_data[14:0];
                             add_S_A <= param_rd_data[21:16];
-                            add_rnd_a_r <= (param_rd_data[21:16] != 6'd0
-                                            && param_rd_data[21:16] <= ((HAS_INT16 != 0) ? 6'd32 : 6'd23))
-                                         ? ($signed({{(VEC_SH_W-1){1'b0}}, 1'b1}) <<< (param_rd_data[21:16] - 6'd1))
-                                         : {VEC_SH_W{1'b0}};
                             if (is_concat) begin
                                 // Concat: only 1 param word needed
                                 add_rd_phase <= 0;
@@ -5975,10 +6107,6 @@ module npu_compute #(
                         end else begin
                             add_M_B <= param_rd_data[14:0];
                             add_S_B <= param_rd_data[21:16];
-                            add_rnd_b_r <= (param_rd_data[21:16] != 6'd0
-                                            && param_rd_data[21:16] <= ((HAS_INT16 != 0) ? 6'd32 : 6'd23))
-                                         ? ($signed({{(VEC_SH_W-1){1'b0}}, 1'b1}) <<< (param_rd_data[21:16] - 6'd1))
-                                         : {VEC_SH_W{1'b0}};
                         end
                         add_rd_phase <= 0;
                         add_pf_phase <= 3'd0;
@@ -6060,33 +6188,11 @@ module npu_compute #(
                 reg [15:0]             nx_ch_pf, rem_ch_pf;
                 reg [6:0]              vmax_c, nch_pf_c;
                 reg                    has_nx_c;
-                // Stage 0: latch DSP operands for vec_ppu_sub into add_op_*_r.
-                // Eltwise Add holds 1 cycle between beats so sh_mul17_p0_r/p1_r stays
-                // valid across Phase A (av_s2_b_r==0) and Phase B (av_s2_b_r==1) of the
-                // time-shared 16-lane shifter; Mul/Concat issue 1 beat/cycle.
-                if (!av_iss_done && !av_iss_hold_r) begin
-                    for (l = 0; l < PPU_N; l = l + 1) begin
-                        add_op_a_r[l] <= add_def_a_w[l];
-                        add_op_b_r[l] <= add_def_b_w[l];
-                        add_op_c_r[l] <= add_def_c_w[l];
-                        add_op_d_r[l] <= add_def_d_w[l];
-                    end
-                    av_s1_vld     <= 1'b1;
-                    av_s1_sub     <= vec_ppu_sub;
-                    av_iss_hold_r <= av_need_b_w;
-                    if (vec_ppu_sub >= av_nbeats_m1_r) begin
-                        av_iss_done <= 1'b1;
-                        vec_ppu_sub <= 3'd0;
-                    end else begin
-                        vec_ppu_sub <= vec_ppu_sub + 3'd1;
-                    end
-                end else begin
-                    av_s1_vld     <= 1'b0;
-                    av_iss_hold_r <= 1'b0;
-                end
-                // Pre-register next-chunk prefetch condition & SRAM addresses during Stage 1
-                // so the final av_s3_vld beat launches act_rd_addr / wgt_rd_addr purely FF->FF.
-                if (av_s1_vld) begin
+                // Pre-register next-chunk prefetch condition & SRAM addresses on Cycle 0
+                // (or during is_mul Stage 1) so the final beat launches act_rd_addr /
+                // wgt_rd_addr purely FF->FF.
+                if ((!is_mul && !av_iss_done && (vec_ppu_sub == 3'd0) && !av_iss_ph_b)
+                    || (is_mul && av_s1_vld)) begin
                     vmax_c  = cfg_int16 ? 7'd32 : 7'd64;
                     ept_c   = add_ept_w;
                     nx_el_c = add_elem_cnt + {25'd0, add_vec_nch};
@@ -6111,43 +6217,112 @@ module npu_compute #(
                     add_pf_nch       <= nch_pf_c;
                     av_pf_nb_m1_r    <= av_beats_m1(nch_pf_c);
                 end
-                // Stage 1 -> Stage 2 -> Stage 3 control shift (av_ra34_r/av_rb34_r driven by g_add_shifter)
-                if (av_s2_vld && !av_s2_b_r && av_need_b_w) begin
-                    av_s2_b_r <= 1'b1;
-                    av_s3_vld <= 1'b0;
-                end else begin
-                    av_s3_vld <= av_s2_vld;
-                    av_s3_sub <= av_s2_sub;
-                    av_s2_vld <= av_s1_vld;
-                    av_s2_sub <= av_s1_sub;
-                    av_s2_b_r <= 1'b0;
-                end
-                // Stage 3: 34-bit add -> wide PPU input (g_ppu_wfeed); obuf capture in g_obuf_wb.
                 if (ppu_vout_w[0])
                     vec_cap_sub <= vec_cap_sub + 3'd1;
-                if (av_s3_vld && (av_s3_sub >= av_nbeats_m1_r)) begin
-                    av_iss_done   <= 1'b0;
-                    av_iss_hold_r <= 1'b0;
-                    av_s1_vld     <= 1'b0;
-                    av_s2_vld     <= 1'b0;
-                    av_s2_b_r     <= 1'b0;
-                    av_s3_vld     <= 1'b0;
-                    vec_ppu_sub   <= 3'd0;
-                    // On the final feed beat, launch pre-registered prefetch addresses!
-                    if (av_pf_has_nx_r) begin
-                        act_rd_en    <= 1'b1;
-                        act_rd_addr  <= av_pf_act_addr_r;
-                        if (is_mul_bcast) begin
-                            wgt_rd_en   <= 1'b1;
-                            wgt_rd_addr <= av_pf_wgt_addr_r;
+
+                if (!is_mul) begin
+                    // Direct 16-lane u_ppu_bank feed (g_ppu_wfeed reads vec_ppu_sub/av_iss_ph_b):
+                    //   Eltwise Add: 2 cycles per PPU_N-lane sub-beat (Phase A -> Phase B)
+                    //   Concat:      1 cycle  per PPU_N-lane sub-beat (Phase A only)
+                    if (!av_iss_done) begin
+                        if (!is_concat && !av_iss_ph_b) begin
+                            av_iss_ph_b <= 1'b1;
+                        end else begin
+                            av_iss_ph_b <= 1'b0;
+                            if (vec_ppu_sub >= av_nbeats_m1_r) begin
+                                if (is_concat && (av_nbeats_m1_r == 3'd0)) begin
+                                    // 1-beat Concat: wait 1 cycle for Cycle-0 av_pf_* latch
+                                    av_iss_done <= 1'b1;
+                                    vec_ppu_sub <= 3'd0;
+                                end else begin
+                                    vec_ppu_sub <= 3'd0;
+                                    if (av_pf_has_nx_r) begin
+                                        act_rd_en    <= 1'b1;
+                                        act_rd_addr  <= av_pf_act_addr_r;
+                                        add_pf_phase <= 3'd1;
+                                        add_pf_ready <= 1'b0;
+                                    end else begin
+                                        add_pf_phase <= 3'd0;
+                                        add_pf_ready <= 1'b0;
+                                    end
+                                    state <= S_ADD_VEC_WAIT;
+                                end
+                            end else begin
+                                vec_ppu_sub <= vec_ppu_sub + 3'd1;
+                            end
                         end
-                        add_pf_phase <= 3'd1;
-                        add_pf_ready <= 1'b0;
                     end else begin
-                        add_pf_phase <= 3'd0;
-                        add_pf_ready <= 1'b0;
+                        av_iss_done <= 1'b0;
+                        vec_ppu_sub <= 3'd0;
+                        if (av_pf_has_nx_r) begin
+                            act_rd_en    <= 1'b1;
+                            act_rd_addr  <= av_pf_act_addr_r;
+                            add_pf_phase <= 3'd1;
+                            add_pf_ready <= 1'b0;
+                        end else begin
+                            add_pf_phase <= 3'd0;
+                            add_pf_ready <= 1'b0;
+                        end
+                        state <= S_ADD_VEC_WAIT;
                     end
-                    state <= S_ADD_VEC_WAIT;
+                end else begin
+                    // OP_MUL: 4-lane time-shared 17x17 signed multiply via u_vec_alu
+                    if (!av_iss_done) begin
+                        for (l = 0; l < VEC_N; l = l + 1) begin
+                            add_op_a_r[l] <= add_def_a_w[l];
+                            add_op_b_r[l] <= add_def_b_w[l];
+                        end
+                        av_s1_vld   <= 1'b1;
+                        av_s1_sub   <= vec_ppu_sub;
+                        av_s1_slot  <= av_iss_slot;
+                        av_s1_blast <= (av_iss_slot == VEC_SLOT_MAX);
+                        if (av_iss_slot == VEC_SLOT_MAX) begin
+                            av_iss_slot <= 2'd0;
+                            if (vec_ppu_sub >= av_nbeats_m1_r) begin
+                                av_iss_done <= 1'b1;
+                                vec_ppu_sub <= 3'd0;
+                            end else begin
+                                vec_ppu_sub <= vec_ppu_sub + 3'd1;
+                            end
+                        end else begin
+                            av_iss_slot <= av_iss_slot + 2'd1;
+                        end
+                    end else begin
+                        av_s1_vld   <= 1'b0;
+                        av_s1_blast <= 1'b0;
+                    end
+                    av_s2_vld   <= av_s1_vld;
+                    av_s2_sub   <= av_s1_sub;
+                    av_s2_slot  <= av_s1_slot;
+                    av_s2_blast <= av_s1_blast;
+                    av_s3_vld   <= av_s2_vld && av_s2_blast;
+                    av_s3_sub   <= av_s2_sub;
+                    if (av_s3_vld && (av_s3_sub >= av_nbeats_m1_r)) begin
+                        av_iss_done <= 1'b0;
+                        av_iss_slot <= 2'd0;
+                        av_s1_vld   <= 1'b0;
+                        av_s1_blast <= 1'b0;
+                        av_s1_slot  <= 2'd0;
+                        av_s2_vld   <= 1'b0;
+                        av_s2_blast <= 1'b0;
+                        av_s2_slot  <= 2'd0;
+                        av_s3_vld   <= 1'b0;
+                        vec_ppu_sub <= 3'd0;
+                        if (av_pf_has_nx_r) begin
+                            act_rd_en    <= 1'b1;
+                            act_rd_addr  <= av_pf_act_addr_r;
+                            if (is_mul_bcast) begin
+                                wgt_rd_en   <= 1'b1;
+                                wgt_rd_addr <= av_pf_wgt_addr_r;
+                            end
+                            add_pf_phase <= 3'd1;
+                            add_pf_ready <= 1'b0;
+                        end else begin
+                            add_pf_phase <= 3'd0;
+                            add_pf_ready <= 1'b0;
+                        end
+                        state <= S_ADD_VEC_WAIT;
+                    end
                 end
             end
 
@@ -6807,12 +6982,12 @@ module npu_compute #(
                 3'd0: begin
                     add_op_a_r[0] <= rsz_ip1_a0_w;
                     add_op_b_r[0] <= rsz_ip1_b0_w;
-                    add_op_c_r[0] <= rsz_ip1_c0_w;
-                    add_op_d_r[0] <= rsz_ip1_d0_w;
-                    add_op_a_r[1] <= rsz_ip1_a1_w;
-                    add_op_b_r[1] <= rsz_ip1_b1_w;
-                    add_op_c_r[1] <= rsz_ip1_c1_w;
-                    add_op_d_r[1] <= rsz_ip1_d1_w;
+                    add_op_a_r[1] <= rsz_ip1_c0_w;
+                    add_op_b_r[1] <= rsz_ip1_d0_w;
+                    add_op_a_r[2] <= rsz_ip1_a1_w;
+                    add_op_b_r[2] <= rsz_ip1_b1_w;
+                    add_op_a_r[3] <= rsz_ip1_c1_w;
+                    add_op_b_r[3] <= rsz_ip1_d1_w;
                     rsz_rd_phase  <= 3'd1;
                 end
                 3'd1: begin
@@ -6832,12 +7007,12 @@ module npu_compute #(
                 3'd0: begin
                     add_op_a_r[0] <= rsz_ip2_a0_w;
                     add_op_b_r[0] <= rsz_ip2_b0_w;
-                    add_op_c_r[0] <= rsz_ip2_c0_w;
-                    add_op_d_r[0] <= rsz_ip2_d0_w;
-                    add_op_a_r[1] <= rsz_ip2_a1_w;
-                    add_op_b_r[1] <= rsz_ip2_b1_w;
-                    add_op_c_r[1] <= rsz_ip2_c1_w;
-                    add_op_d_r[1] <= rsz_ip2_d1_w;
+                    add_op_a_r[1] <= rsz_ip2_c0_w;
+                    add_op_b_r[1] <= rsz_ip2_d0_w;
+                    add_op_a_r[2] <= rsz_ip2_a1_w;
+                    add_op_b_r[2] <= rsz_ip2_b1_w;
+                    add_op_a_r[3] <= rsz_ip2_c1_w;
+                    add_op_b_r[3] <= rsz_ip2_d1_w;
                     rsz_rd_phase  <= 3'd1;
                 end
                 3'd1: begin

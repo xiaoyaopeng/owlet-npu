@@ -21,6 +21,7 @@ module npu_ppu_bank #(
     input  wire                         stall,
 
     input  wire [1:0]                   mode,
+    input  wire [1:0]                   add_phase, // 0=normal, 1=Add-A, 2=Add-B, 3=Concat
     input  wire                         relu_en,
     input  wire                         relu6_en,
     input  wire                         bias_en,
@@ -58,6 +59,7 @@ module npu_ppu_bank #(
     // Single shared 4-stage layer-static control pipeline across all N lanes
     // (saves 22b x 4 x (N-1) = 1,320 FFs / ~150 SRLs in 16-lane bank).
     reg [1:0]             s1_mode, s2a_mode, s2_mode, s3_mode;
+    reg [1:0]             s1_add_ph, s2a_add_ph, s2_add_ph, s3_add_ph;
     reg                   s1_relu_en, s2a_relu_en, s2_relu_en, s3_relu_en;
     reg                   s1_relu6_en, s2a_relu6_en, s2_relu6_en, s3_relu6_en;
     reg                   s1_zp_en, s2a_zp_en, s2_zp_en, s3_zp_en;
@@ -67,6 +69,7 @@ module npu_ppu_bank #(
     always @(posedge clk) begin
         if (!stall) begin
             s1_mode      <= mode;           s2a_mode      <= s1_mode;      s2_mode      <= s2a_mode;      s3_mode      <= s2_mode;
+            s1_add_ph    <= add_phase;      s2a_add_ph    <= s1_add_ph;    s2_add_ph    <= s2a_add_ph;    s3_add_ph    <= s2_add_ph;
             s1_relu_en   <= relu_en;        s2a_relu_en   <= s1_relu_en;   s2_relu_en   <= s2a_relu_en;   s3_relu_en   <= s2_relu_en;
             s1_relu6_en  <= relu6_en;       s2a_relu6_en  <= s1_relu6_en;  s2_relu6_en  <= s2a_relu6_en;  s3_relu6_en  <= s2_relu6_en;
             s1_zp_en     <= zp_en;          s2a_zp_en     <= s1_zp_en;     s2_zp_en     <= s2a_zp_en;     s3_zp_en     <= s2_zp_en;
@@ -109,6 +112,8 @@ module npu_ppu_bank #(
                 .clk(clk), .rst_n(rst_n), .stall(stall),
                 .mode_s0(mode), .bias_en_s0(bias_en),
                 .mode_s2a(s2a_mode), .mode_s2(s2_mode), .mode_s3(s3_mode),
+                .add_ph_s0(add_phase), .add_ph_s2a(s2a_add_ph),
+                .add_ph_s2(s2_add_ph), .add_ph_s3(s3_add_ph),
                 .relu_en_s3(s3_relu_en), .relu6_en_s3(s3_relu6_en),
                 .zp_en_s3(s3_zp_en), .int16_s3(s3_int16), .clamp_max_s3(s3_clamp_max),
                 .acc_in(acc_i), .in_valid(val_i),

@@ -44,6 +44,10 @@ module npu_ppu_lane #(
     input  wire [1:0]                   mode_s2a,
     input  wire [1:0]                   mode_s2,
     input  wire [1:0]                   mode_s3,
+    input  wire [1:0]                   add_ph_s0,    // 0=normal, 1=Add-A, 2=Add-B, 3=Concat
+    input  wire [1:0]                   add_ph_s2a,
+    input  wire [1:0]                   add_ph_s2,
+    input  wire [1:0]                   add_ph_s3,
     input  wire                         relu_en_s3,
     input  wire                         relu6_en_s3,
     input  wire                         zp_en_s3,
@@ -71,6 +75,7 @@ module npu_ppu_lane #(
     localparam HI_BITS = ACC_W - LO_BITS;       // 16..24 (fits 1 DSP48E1)
     localparam PLO_W   = LO_BITS + MULT_W + 2;  // 41-bit signed (non-negative)
     localparam PHI_W   = HI_BITS + MULT_W + 1;  // 32..40-bit signed
+    localparam ADD_W   = (HAS_INT16 != 0) ? 32 : 24;
 
     wire _unused_ppu_lane = &{1'b0, mode_s3, int16_s3};
 
@@ -92,7 +97,8 @@ module npu_ppu_lane #(
     reg [SHIFT_W-1:0]           s2_shift_s;
     reg signed [ZP_W-1:0]       s2_zp;
 
-    reg signed [ZP_W:0]         s3_shifted; // 17-bit (INT16) or 9-bit (pure INT8)
+    reg signed [ADD_W-1:0]      s3_shifted; // 32b (INT16) / 24b (INT8) for exact Add/Concat + Conv
+    reg signed [ADD_W-1:0]      s4_add_a_r; // Phase-A scaled operand latch for 2-beat Eltwise Add
     reg signed [ZP_W-1:0]       s3_zp;
 
     // Valid-flag pipeline (only 5 FFs per lane need async reset)
@@ -108,7 +114,8 @@ module npu_ppu_lane #(
             s2a_valid <= s1_valid;
             s2_valid  <= s2a_valid;
             s3_valid  <= s2_valid;
-            out_valid <= s3_valid;
+            // Suppress output pulse on Add Phase A (latched into s4_add_a_r)
+            out_valid <= s3_valid && (add_ph_s3 != 2'd1);
         end
     end
 
@@ -119,7 +126,7 @@ module npu_ppu_lane #(
 
         if (!stall) begin
         // ─── Stage 2b: recombine partial products + rounding bit ───
-        if (mode_s2a == MODE_CONV_REQ) begin
+        if ((mode_s2a == MODE_CONV_REQ) || (add_ph_s2a != 2'd0)) begin
             product_v = $signed({{(PROD_W-PLO_W){s2a_plo[PLO_W-1]}}, s2a_plo})
                       + $signed({s2a_phi, {LO_BITS{1'b0}}});
             if (s2a_shift_s > 0 && s2a_shift_s < PROD_W[SHIFT_W-1:0])
@@ -139,8 +146,8 @@ module npu_ppu_lane #(
         s2a_shift_s <= s1_shift_s;
         s2a_zp      <= s1_zp;
 
-        // ─── Stage 1: bias addition ───
-        if (bias_en_s0 && (mode_s0 == MODE_CONV_REQ))
+        // ─── Stage 1: bias addition (bypassed in Add/Concat mode) ───
+        if (bias_en_s0 && (mode_s0 == MODE_CONV_REQ) && (add_ph_s0 == 2'd0))
             biased_v = acc_in + bias;
         else
             biased_v = acc_in;
@@ -152,7 +159,7 @@ module npu_ppu_lane #(
         end
     end
 
-    // Stages 3 & 4: width-specialized narrowing right-shifter + zero-point/clamp
+    // Stages 3 & 4: width-specialized right-shifter + unified ZP/Add-B + clamp
     generate
     if (HAS_INT16 != 0) begin : g_s34_int16
         always @(posedge clk) begin : pipeline_s34
@@ -160,30 +167,38 @@ module npu_ppu_lane #(
             reg                     sgn;
             reg [47:0]              sh5;
             reg [31:0]              sh4;
-            reg [23:0]              sh3;
-            reg [19:0]              sh2;
-            reg [17:0]              sh1;
-            reg [16:0]              sh0;
+            reg [31:0]              sh3;
+            reg [31:0]              sh2;
+            reg [31:0]              sh1;
+            reg [31:0]              sh0;
             reg                     ovf5, ovf4, ovf3, ovf2, ovf1, ovf0, ovf_all;
-            reg signed [ZP_W:0]     shifted_v;
-            reg signed [ZP_W:0]     zp_result;
-            reg signed [ZP_W:0]     clamp_lo;
-            reg signed [ZP_W:0]     clamp_hi;
+            reg signed [31:0]       shifted_v;
+            reg signed [32:0]       op2_v;
+            reg signed [32:0]       zp_result;
+            reg signed [32:0]       clamp_lo;
+            reg signed [32:0]       clamp_hi;
             reg signed [DATA_W-1:0] clamped_v;
 
             if (!stall) begin
-            // ─── Stage 4: zero-point add + unified [clamp_lo, clamp_hi] clamp ───
-            clamp_hi = relu6_en_s3 ? $signed({1'b0, clamp_max_s3})
-                     : int16_s3    ? 17'sd32767
-                                   : 17'sd127;
-            clamp_lo = (relu_en_s3 || relu6_en_s3) ? 17'sd0
-                     : int16_s3                    ? -17'sd32768
-                                                   : -17'sd128;
+            // ─── Stage 4: Phase-A latch / ZP-or-Add-B sum + unified clamp ───
+            if (s3_valid && (add_ph_s3 == 2'd1))
+                s4_add_a_r <= s3_shifted;
 
-            if (zp_en_s3 && (mode_s3 == MODE_CONV_REQ))
-                zp_result = s3_shifted + $signed({s3_zp[ZP_W-1], s3_zp});
+            clamp_hi = relu6_en_s3 ? $signed({17'd0, clamp_max_s3})
+                     : int16_s3    ? 33'sd32767
+                                   : 33'sd127;
+            clamp_lo = (relu_en_s3 || relu6_en_s3) ? 33'sd0
+                     : int16_s3                    ? -33'sd32768
+                                                   : -33'sd128;
+
+            if (add_ph_s3 == 2'd2)
+                op2_v = $signed({s4_add_a_r[31], s4_add_a_r});
+            else if ((add_ph_s3 == 2'd0) && zp_en_s3 && (mode_s3 == MODE_CONV_REQ))
+                op2_v = $signed({{17{s3_zp[ZP_W-1]}}, s3_zp});
             else
-                zp_result = s3_shifted;
+                op2_v = 33'sd0;
+
+            zp_result = $signed({s3_shifted[31], s3_shifted}) + op2_v;
 
             if (zp_result < clamp_lo)
                 clamped_v = clamp_lo[DATA_W-1:0];
@@ -194,8 +209,8 @@ module npu_ppu_lane #(
 
             out_data <= int16_s3 ? clamped_v : {{8{clamped_v[7]}}, clamped_v[7:0]};
 
-            // ─── Stage 3: narrowing PROD_W->17-bit right-shifter + overflow reduce ───
-            eff_sh = (mode_s2 == MODE_CONV_REQ) ? s2_shift_s : {SHIFT_W{1'b0}};
+            // ─── Stage 3: PROD_W->32b right-shifter (exact 32b for Add/Concat, 17b+ovf for Conv) ───
+            eff_sh = ((mode_s2 == MODE_CONV_REQ) || (add_ph_s2 != 2'd0)) ? s2_shift_s : {SHIFT_W{1'b0}};
             sgn    = s2_product[PROD_W-1];
 
             if (eff_sh[5]) begin
@@ -215,81 +230,89 @@ module npu_ppu_lane #(
             end
 
             if (eff_sh[3]) begin
-                sh3  = sh4[31:8];
+                sh3  = {{8{sgn}}, sh4[31:8]};
                 ovf3 = ovf4;
             end else begin
-                sh3  = sh4[23:0];
+                sh3  = sh4;
                 ovf3 = ovf4 | (|(sh4[31:24] ^ {8{sgn}}));
             end
 
             if (eff_sh[2]) begin
-                sh2  = sh3[23:4];
+                sh2  = {{4{sgn}}, sh3[31:4]};
                 ovf2 = ovf3;
             end else begin
-                sh2  = sh3[19:0];
+                sh2  = sh3;
                 ovf2 = ovf3 | (|(sh3[23:20] ^ {4{sgn}}));
             end
 
             if (eff_sh[1]) begin
-                sh1  = sh2[19:2];
+                sh1  = {{2{sgn}}, sh2[31:2]};
                 ovf1 = ovf2;
             end else begin
-                sh1  = sh2[17:0];
+                sh1  = sh2;
                 ovf1 = ovf2 | (|(sh2[19:18] ^ {2{sgn}}));
             end
 
             if (eff_sh[0]) begin
-                sh0  = sh1[17:1];
+                sh0  = {sgn, sh1[31:1]};
                 ovf0 = ovf1;
             end else begin
-                sh0  = sh1[16:0];
+                sh0  = sh1;
                 ovf0 = ovf1 | (sh1[17] ^ sgn);
             end
 
             ovf_all = ovf0 | (sh0[16] ^ sgn);
 
             if (eff_sh >= PROD_W[SHIFT_W-1:0])
-                shifted_v = $signed({(ZP_W+1){sgn}});
-            else if (ovf_all)
-                shifted_v = sgn ? 17'sh10000 : 17'sd65535;
-            else
+                shifted_v = $signed({32{sgn}});
+            else if (add_ph_s2 != 2'd0)
                 shifted_v = $signed(sh0);
+            else if (ovf_all)
+                shifted_v = sgn ? -32'sd65536 : 32'sd65535;
+            else
+                shifted_v = $signed({{15{sh0[16]}}, sh0[16:0]});
 
             s3_shifted <= shifted_v;
             s3_zp      <= s2_zp;
             end
         end
     end else begin : g_s34_int8
-        // Pure INT8 path: PROD_W(48) -> 9-bit signed [-256, +255] narrowing shifter
-        // and 10-bit zero-point add + [-128, +127] clamp (bit-exact for all INT8
-        // zero_points in [-128, +127] while cutting Stage 3/4 LUTs nearly in half).
+        // Pure INT8 path: PROD_W(48) -> 24-bit signed (exact for Add/Concat;
+        // 9-bit saturated [-256, +255] for Conv/DW/Mul).
         always @(posedge clk) begin : pipeline_s34_i8
             reg [SHIFT_W-1:0]       eff_sh;
             reg                     sgn;
             reg [39:0]              sh5;
             reg [23:0]              sh4;
-            reg [15:0]              sh3;
-            reg [11:0]              sh2;
-            reg [9:0]               sh1;
-            reg [8:0]               sh0;
+            reg [23:0]              sh3;
+            reg [23:0]              sh2;
+            reg [23:0]              sh1;
+            reg [23:0]              sh0;
             reg                     ovf5, ovf4, ovf3, ovf2, ovf1, ovf0, ovf_all;
-            reg signed [8:0]        shifted_v;
-            reg signed [9:0]        zp_result;
-            reg signed [9:0]        clamp_lo;
-            reg signed [9:0]        clamp_hi;
+            reg signed [23:0]       shifted_v;
+            reg signed [24:0]       op2_v;
+            reg signed [24:0]       zp_result;
+            reg signed [24:0]       clamp_lo;
+            reg signed [24:0]       clamp_hi;
             reg signed [7:0]        clamped_v;
 
             if (!stall) begin
-            // ─── Stage 4 (INT8-only): 10-bit zp add + [-128, +127] clamp ───
-            clamp_hi = relu6_en_s3 ? $signed({{2{clamp_max_s3[ZP_W-1]}}, clamp_max_s3[7:0]})
-                                   : 10'sd127;
-            clamp_lo = (relu_en_s3 || relu6_en_s3) ? 10'sd0 : -10'sd128;
+            // ─── Stage 4 (INT8-only): Phase-A latch / ZP-or-Add-B sum + clamp ───
+            if (s3_valid && (add_ph_s3 == 2'd1))
+                s4_add_a_r <= s3_shifted;
 
-            if (zp_en_s3 && (mode_s3 == MODE_CONV_REQ))
-                zp_result = $signed({s3_shifted[8], s3_shifted[8:0]})
-                          + $signed({{2{s3_zp[7]}}, s3_zp[7:0]});
+            clamp_hi = relu6_en_s3 ? $signed({{17{clamp_max_s3[ZP_W-1]}}, clamp_max_s3[7:0]})
+                                   : 25'sd127;
+            clamp_lo = (relu_en_s3 || relu6_en_s3) ? 25'sd0 : -25'sd128;
+
+            if (add_ph_s3 == 2'd2)
+                op2_v = $signed({s4_add_a_r[23], s4_add_a_r});
+            else if ((add_ph_s3 == 2'd0) && zp_en_s3 && (mode_s3 == MODE_CONV_REQ))
+                op2_v = $signed({{17{s3_zp[7]}}, s3_zp[7:0]});
             else
-                zp_result = $signed({s3_shifted[8], s3_shifted[8:0]});
+                op2_v = 25'sd0;
+
+            zp_result = $signed({s3_shifted[23], s3_shifted}) + op2_v;
 
             if (zp_result < clamp_lo)
                 clamped_v = clamp_lo[7:0];
@@ -300,8 +323,8 @@ module npu_ppu_lane #(
 
             out_data <= clamped_v;
 
-            // ─── Stage 3 (INT8-only): narrowing PROD_W->9-bit right-shifter ───
-            eff_sh = (mode_s2 == MODE_CONV_REQ) ? s2_shift_s : {SHIFT_W{1'b0}};
+            // ─── Stage 3 (INT8-only): PROD_W->24b right-shifter ───
+            eff_sh = ((mode_s2 == MODE_CONV_REQ) || (add_ph_s2 != 2'd0)) ? s2_shift_s : {SHIFT_W{1'b0}};
             sgn    = s2_product[PROD_W-1];
 
             if (eff_sh[5]) begin
@@ -321,45 +344,47 @@ module npu_ppu_lane #(
             end
 
             if (eff_sh[3]) begin
-                sh3  = sh4[23:8];
+                sh3  = {{8{sgn}}, sh4[23:8]};
                 ovf3 = ovf4;
             end else begin
-                sh3  = sh4[15:0];
+                sh3  = sh4;
                 ovf3 = ovf4 | (|(sh4[23:16] ^ {8{sgn}}));
             end
 
             if (eff_sh[2]) begin
-                sh2  = sh3[15:4];
+                sh2  = {{4{sgn}}, sh3[23:4]};
                 ovf2 = ovf3;
             end else begin
-                sh2  = sh3[11:0];
+                sh2  = sh3;
                 ovf2 = ovf3 | (|(sh3[15:12] ^ {4{sgn}}));
             end
 
             if (eff_sh[1]) begin
-                sh1  = sh2[11:2];
+                sh1  = {{2{sgn}}, sh2[23:2]};
                 ovf1 = ovf2;
             end else begin
-                sh1  = sh2[9:0];
+                sh1  = sh2;
                 ovf1 = ovf2 | (|(sh2[11:10] ^ {2{sgn}}));
             end
 
             if (eff_sh[0]) begin
-                sh0  = sh1[9:1];
+                sh0  = {sgn, sh1[23:1]};
                 ovf0 = ovf1;
             end else begin
-                sh0  = sh1[8:0];
+                sh0  = sh1;
                 ovf0 = ovf1 | (sh1[9] ^ sgn);
             end
 
             ovf_all = ovf0 | (sh0[8] ^ sgn);
 
             if (eff_sh >= PROD_W[SHIFT_W-1:0])
-                shifted_v = $signed({9{sgn}});
-            else if (ovf_all)
-                shifted_v = sgn ? -9'sd256 : 9'sd255;
-            else
+                shifted_v = $signed({24{sgn}});
+            else if (add_ph_s2 != 2'd0)
                 shifted_v = $signed(sh0);
+            else if (ovf_all)
+                shifted_v = sgn ? -24'sd256 : 24'sd255;
+            else
+                shifted_v = $signed({{15{sh0[8]}}, sh0[8:0]});
 
             s3_shifted <= shifted_v;
             s3_zp      <= s2_zp;
@@ -425,6 +450,7 @@ module npu_ppu #(
         .clk(clk), .rst_n(rst_n), .stall(1'b0),
         .mode_s0(mode), .bias_en_s0(bias_en),
         .mode_s2a(s2a_mode), .mode_s2(s2_mode), .mode_s3(s3_mode),
+        .add_ph_s0(2'd0), .add_ph_s2a(2'd0), .add_ph_s2(2'd0), .add_ph_s3(2'd0),
         .relu_en_s3(s3_relu_en), .relu6_en_s3(s3_relu6_en),
         .zp_en_s3(s3_zp_en), .int16_s3(s3_int16), .clamp_max_s3(s3_clamp_max),
         .acc_in(acc_in), .in_valid(in_valid),
