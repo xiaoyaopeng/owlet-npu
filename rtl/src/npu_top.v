@@ -1299,13 +1299,14 @@ module npu_top #(
     wire [`SRAM_B_WIDTH-1:0]    param_b_rdata;
 
     npu_sram #(
-        .DATA_W         (32),
-        .DEPTH          (PARAM_DEPTH),
-        .PORT_A_W       (DMA_DATA_W),
-        .PORT_B_W       (`SRAM_B_WIDTH),
-        .EXTERNAL_ROT_A (DMA_PRE_ROT_A),
-        .PORT_A_WR_ONLY (1),
-        .PORT_B_RD_ONLY (1)
+        .DATA_W              (32),
+        .DEPTH               (PARAM_DEPTH),
+        .PORT_A_W            (DMA_DATA_W),
+        .PORT_B_W            (`SRAM_B_WIDTH),
+        .EXTERNAL_ROT_A      (DMA_PRE_ROT_A),
+        .PORT_A_WR_ONLY      (1),
+        .PORT_B_RD_ONLY      (1),
+        .B_WORD0_ONLY_SUBROT (1)
     ) u_sram_param (
         .clk    (clk),
         .a_en   (param_a_en),

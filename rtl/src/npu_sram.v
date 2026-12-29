@@ -18,7 +18,8 @@ module npu_sram #(
     parameter PORT_B_W       = DATA_W,
     parameter EXTERNAL_ROT_A = 0,
     parameter PORT_A_WR_ONLY = 0,
-    parameter PORT_B_RD_ONLY = 0
+    parameter PORT_B_RD_ONLY = 0,
+    parameter B_WORD0_ONLY_SUBROT = 0 // 1: 512b reads are 4-word (16B) aligned; only word 0 [31:0] needs b_addr[1:0] mux
 )(
     input  wire                         clk,
 
@@ -172,15 +173,27 @@ module npu_sram #(
                 );
             end
 
-            // 2-stage 4-way 128-bit sub-bank rotate + 4-way 32-bit intra-word shift
+            // 2-stage 4-way 128-bit sub-bank rotate + intra-128b word select.
+            // When B_WORD0_ONLY_SUBROT=1 (u_sram_param), all 512-bit 4-ch loads are
+            // 16B-aligned (b_addr[1:0]==0) and scalar param reads only consume word 0,
+            // replacing two 512-bit rotate stages (~1K LUTs) with a 32-bit 4:1 mux.
             wire [511:0] b_rd_s1;
+            wire [511:0] b_rd_s3;
             genvar qi;
             for (qi = 0; qi < 4; qi = qi + 1) begin : g_b_rot128
                 wire [1:0] src_q = r_b_rot[3:2] + qi[1:0];
                 assign b_rd_s1[128*qi +: 128] = r_b_oob[src_q] ? 128'd0 : sb_b_rdata[src_q];
             end
-            wire [511:0] b_rd_s2 = r_b_rot[0] ? {b_rd_s1[31:0], b_rd_s1[511:32]} : b_rd_s1;
-            wire [511:0] b_rd_s3 = r_b_rot[1] ? {b_rd_s2[63:0], b_rd_s2[511:64]} : b_rd_s2;
+            if (B_WORD0_ONLY_SUBROT != 0) begin : g_b_subrot_w0
+                wire [31:0] b_rd_w0 = (r_b_rot[1:0] == 2'd0) ? b_rd_s1[ 31:  0]
+                                    : (r_b_rot[1:0] == 2'd1) ? b_rd_s1[ 63: 32]
+                                    : (r_b_rot[1:0] == 2'd2) ? b_rd_s1[ 95: 64]
+                                                             : b_rd_s1[127: 96];
+                assign b_rd_s3 = {b_rd_s1[511:32], b_rd_w0};
+            end else begin : g_b_subrot_full
+                wire [511:0] b_rd_s2 = r_b_rot[0] ? {b_rd_s1[31:0], b_rd_s1[511:32]} : b_rd_s1;
+                assign b_rd_s3       = r_b_rot[1] ? {b_rd_s2[63:0], b_rd_s2[511:64]} : b_rd_s2;
+            end
 
             always @(*) begin
                 a_rdata = (PORT_A_WR_ONLY != 0) ? 32'd0

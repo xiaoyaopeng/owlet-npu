@@ -1277,19 +1277,76 @@ module npu_compute #(
 `ifndef TARGET_FPGA_XILINX
     wire [15:0] mac_koff_w    = {5'd0, mac_koff_r};
 `endif
-    wire        mac_step_go_w = row_dw
-        ? (dw_col_mode ? (dw_col_diff_r > {3'd0, dw_mac_fw})
-                       : (dw_stream_1p ? (dw_1p_smp_w > 16'sd0) : (gs_t > row_ki)))
-        : (row_ki < wst_sk || row_wfit);
+    wire        wrow_q_stale_w;
+    wire        avec_q_stale_w;
+    wire        mac_step_go_w = (!wrow_q_stale_w) && (row_dw
+        ? ((!avec_q_stale_w) && (dw_col_mode ? (dw_col_diff_r > {3'd0, dw_mac_fw})
+                                             : (dw_stream_1p ? (dw_1p_smp_w > 16'sd0) : (gs_t > row_ki))))
+        : (row_ki < wst_sk || row_wfit));
 
     wire [3:0]  dw_slot_m_w   = dw_col_mode ? {dw_cur_col_w[1:0], dw_mac_fh[1:0]}
                               : (dw_stream_1p ? dw_mac_seq[3:0] : row_ki[3:0]);
     wire [5:0]  wgt_k_m_w     = dw_col_mode ? ({3'd0, dw_mac_fh, 1'b0} + {4'd0, dw_mac_fh} + {4'd0, dw_mac_fw})
                               : row_ki[5:0];
+`ifdef TARGET_FPGA_XILINX
+    // 1-cycle lookahead read addresses for Xilinx SDP BRAM wrow_bram & avec_bram
+    // (mirrors abuf_bram's zero-stall synchronous prefetch).
+    wire [1:0]  dw_mac_fh_nxt_w     = (dw_mac_fh < 2'd2) ? (dw_mac_fh + 2'd1) : 2'd0;
+    wire [1:0]  dw_mac_fw_nxt_w     = (dw_mac_fh < 2'd2) ? dw_mac_fw : (dw_mac_fw + 2'd1);
+    wire [5:0]  wgt_k_adv_w         = (row_dw && dw_col_mode)
+        ? ({3'd0, dw_mac_fh_nxt_w, 1'b0} + {4'd0, dw_mac_fh_nxt_w} + {4'd0, dw_mac_fw_nxt_w})
+        : (row_ki[5:0] + 6'd1);
+    wire [5:0]  wrow_raddr_hi_nxt_w =
+        (state == S_ROW_FILL) ? row_ki[5:0] :
+        (state == S_ROW_MAC)  ? (mac_step_go_w ? wgt_k_adv_w : wgt_k_m_w) :
+                                6'd0;
+    wire [5:0]  dw_tap_nxt_w        = (state == S_DW_ACT_STREAM)
+        ? (dw_ret_vld ? (dw_ret_last ? 6'd0 : (dw_tap_idx[5:0] + 6'd1)) : dw_tap_idx[5:0])
+        : 6'd0;
+    wire [5:0]  wrow_raddr_lo_nxt_w =
+        ((state == S_DW_ACT_STREAM) || (state == S_DW_COMPUTE) || (state == S_DW_PPU_WAIT))
+        ? dw_tap_nxt_w : wrow_raddr_hi_nxt_w;
+
+    wire [1:0]  dw_col_push_nxt_w   = (sp_ow + 16'd1 >= out_tile_w)
+                                    ? (dw_col_mac[1:0] + 2'd3)
+                                    : (dw_col_mac[1:0] + 2'd1);
+    wire [3:0]  avec_push_nxt_w     = dw_col_mode ? {dw_col_push_nxt_w, 2'b00}
+                                                  : (dw_mac_seq[3:0] + 4'd1);
+    wire [1:0]  dw_cur_col_adv_w    = dw_col_mac[1:0] + dw_mac_fw_nxt_w;
+    wire [3:0]  avec_adv_w          = dw_col_mode  ? {dw_cur_col_adv_w, dw_mac_fh_nxt_w}
+                                    : dw_stream_1p ? (dw_mac_seq[3:0] + 4'd1)
+                                                   : (row_ki[3:0] + 4'd1);
+    wire [3:0]  avec_raddr_nxt_w    =
+        (state == S_ROW_PUSH) ? avec_push_nxt_w :
+        (state == S_ROW_MAC)  ? (mac_step_go_w ? avec_adv_w : dw_slot_m_w) :
+                                4'd0;
+
+    // 1-cycle cross-port SDP BRAM write-during-read guard (avoids stale read
+    // when writer and 1-cycle lookahead reader hit the exact same slot).
+    wire        wrow_wr_hit_w = (wrow_we_any_w && ((wrow_wr_k_w == wrow_raddr_hi_nxt_w)
+                                                || (wrow_wr_k_w == wrow_raddr_lo_nxt_w)))
+                             || (dw_wgt_we_w   &&  (dw_cnt[5:0] == wrow_raddr_lo_nxt_w));
+    wire        avec_wr_hit_w = ga_smp_en_w && row_dw && (ga_f_slot[4] == avec_raddr_nxt_w);
+
+    reg         wrow_q_stale_r;
+    reg         avec_q_stale_r;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            wrow_q_stale_r <= 1'b0;
+            avec_q_stale_r <= 1'b0;
+        end else if (!stall) begin
+            wrow_q_stale_r <= wrow_wr_hit_w;
+            avec_q_stale_r <= avec_wr_hit_w;
+        end
+    end
+    assign wrow_q_stale_w = wrow_q_stale_r;
+    assign avec_q_stale_w = avec_q_stale_r;
+`else
+    assign wrow_q_stale_w = 1'b0;
+    assign avec_q_stale_w = 1'b0;
     // Share the single read port on wrow_mem[0:31] between row-engine MAC and DW fallback
     // (mutually exclusive states), cutting wrow_mem[0:31] LUTRAM usage by 4x on Xilinx.
     wire [5:0]  wrow_raddr_lo_w = (state == S_DW_ACT_STREAM) ? dw_tap_idx[5:0] : wgt_k_m_w;
-`ifndef TARGET_FPGA_XILINX
     // Replicate abuf_rd_a across 8 lane groups (8 lanes/group) to cut per-bit
     // fanout from 1,152 down to 144. Since row_pix_sh is in {0..3} and
     // row_bank_sh = 10 - row_pix_sh >= 7, a_full[10:6] is a carry-free bit
@@ -1403,28 +1460,15 @@ module npu_compute #(
         end
     endgenerate
 
+    wire [ROW_N-1:0]         wrow_we_vec_w;
+    wire signed [DATA_W-1:0] wrow_wd_vec_w [0:ROW_N-1];
+    wire [ROW_N-1:0]         avec_we_vec_w;
+    wire signed [DATA_W-1:0] avec_wd_vec_w [0:ROW_N-1];
+    wire [5:0]               wrow_wa_lo_w = dw_wgt_we_w ? dw_cnt[5:0] : wrow_wr_k_w;
+
     genvar gb;
     generate
         for (gb = 0; gb < ROW_N; gb = gb + 1) begin : g_row_lanes
-            reg signed [DATA_W-1:0] wrow_mem [0:WROW_K-1];
-            reg signed [DATA_W-1:0] avec_mem [0:15];
-`ifndef TARGET_FPGA_XILINX
-            reg signed [DATA_W-1:0] abuf_mem [0:(ABUF_WORDS/ROW_N)-1];
-`endif
-
-            if (gb < 32) begin : g_wrow_rd_lo
-                assign wrow_rd_w[gb] = wrow_mem[wrow_raddr_lo_w];
-            end else begin : g_wrow_rd_hi
-                assign wrow_rd_w[gb] = wrow_mem[wgt_k_m_w];
-            end
-            assign avec_rd_w[gb] = avec_mem[dw_slot_m_w];
-`ifndef TARGET_FPGA_XILINX
-            assign abuf_rd_w[gb] = { abuf_mem[abuf_rd_a_grp[gb[5:3]][7]], abuf_mem[abuf_rd_a_grp[gb[5:3]][6]],
-                                     abuf_mem[abuf_rd_a_grp[gb[5:3]][5]], abuf_mem[abuf_rd_a_grp[gb[5:3]][4]],
-                                     abuf_mem[abuf_rd_a_grp[gb[5:3]][3]], abuf_mem[abuf_rd_a_grp[gb[5:3]][2]],
-                                     abuf_mem[abuf_rd_a_grp[gb[5:3]][1]], abuf_mem[abuf_rd_a_grp[gb[5:3]][0]] };
-`endif
-
             wire signed [DATA_W-1:0] wrow_din_w;
             wire signed [DATA_W-1:0] act_din_w;
             if (HAS_INT16 != 0) begin : g_lane_din_i16
@@ -1442,31 +1486,48 @@ module npu_compute #(
             end
             wire [5:0] act_rel_w = gb[5:0] - gs_dst0_w[5:0];
             wire       act_hit_w = ({1'b0, act_rel_w} < gs_take_el_w);
+
+            // Unified single-write-port mux (hoisted outside always so synthesis
+            // infers 1W1R instead of 3x replicated multi-write-port RAM on lanes 0..31).
+            wire wrow_dw_hit_l = (gb < 32) && dw_wgt_we_w
+                              && (gb[2:0] == dw_ch_idx[2:0]) && (gb[4:3] == dw_cnt[7:6]);
+            wire wrow_rg_hit_l = wrow_we_any_w && !dw_wgt_we_w
+                              && (gb[6:0] >= wrow_wr_c0_w)
+                              && ((gb[6:0] - wrow_wr_c0_w) < wrow_wr_nch_w);
+            assign wrow_we_vec_w[gb] = wrow_dw_hit_l || wrow_rg_hit_l;
+            assign wrow_wd_vec_w[gb] = ((gb < 32) && dw_wgt_we_w) ? dw_wgt_val_w : wrow_din_w;
+            assign avec_we_vec_w[gb] = ga_smp_en_w && row_dw && act_hit_w;
+            assign avec_wd_vec_w[gb] = act_din_w;
+
 `ifndef TARGET_FPGA_XILINX
+            reg signed [DATA_W-1:0] wrow_mem [0:WROW_K-1];
+            reg signed [DATA_W-1:0] avec_mem [0:15];
+            reg signed [DATA_W-1:0] abuf_mem [0:(ABUF_WORDS/ROW_N)-1];
+
+            if (gb < 32) begin : g_wrow_rd_lo
+                assign wrow_rd_w[gb] = wrow_mem[wrow_raddr_lo_w];
+            end else begin : g_wrow_rd_hi
+                assign wrow_rd_w[gb] = wrow_mem[wgt_k_m_w];
+            end
+            assign avec_rd_w[gb] = avec_mem[dw_slot_m_w];
+            assign abuf_rd_w[gb] = { abuf_mem[abuf_rd_a_grp[gb[5:3]][7]], abuf_mem[abuf_rd_a_grp[gb[5:3]][6]],
+                                     abuf_mem[abuf_rd_a_grp[gb[5:3]][5]], abuf_mem[abuf_rd_a_grp[gb[5:3]][4]],
+                                     abuf_mem[abuf_rd_a_grp[gb[5:3]][3]], abuf_mem[abuf_rd_a_grp[gb[5:3]][2]],
+                                     abuf_mem[abuf_rd_a_grp[gb[5:3]][1]], abuf_mem[abuf_rd_a_grp[gb[5:3]][0]] };
+
+            wire [5:0]  wrow_wa_l      = (gb < 32) ? wrow_wa_lo_w : wrow_wr_k_w;
             wire [10:0] abuf_wr_full_w = gs_dst0_w + {5'd0, act_rel_w};
-`endif
 
             always @(posedge clk) begin
-                if (!stall) begin
-                    if (dw_wgt_we_w) begin
-                        if ((gb < 32) && (gb[2:0] == dw_ch_idx[2:0]) && (gb[4:3] == dw_cnt[7:6]))
-                            wrow_mem[dw_cnt[5:0]] <= dw_wgt_val_w;
-                    end else if (wrow_we_any_w) begin
-                        if ((gb[6:0] >= wrow_wr_c0_w) && ((gb[6:0] - wrow_wr_c0_w) < wrow_wr_nch_w)) begin
-                            wrow_mem[wrow_wr_k_w] <= wrow_din_w;
-                        end
-                    end
-                end
+                if (!stall && wrow_we_vec_w[gb])
+                    wrow_mem[wrow_wa_l] <= wrow_wd_vec_w[gb];
             end
 
             always @(posedge clk) begin
-                if (!stall && ga_smp_en_w && row_dw) begin
-                    if (act_hit_w)
-                        avec_mem[ga_f_slot[4]] <= act_din_w;
-                end
+                if (!stall && avec_we_vec_w[gb])
+                    avec_mem[ga_f_slot[4]] <= avec_wd_vec_w[gb];
             end
 
-`ifndef TARGET_FPGA_XILINX
             always @(posedge clk) begin
                 if (!stall && ga_smp_en_w && !row_dw) begin
                     if (act_hit_w)
@@ -1476,6 +1537,83 @@ module npu_compute #(
 `endif
         end
     endgenerate
+
+`ifdef TARGET_FPGA_XILINX
+    // ─── FPGA-targeted Byte-Enabled SDP BRAMs for wrow_mem & avec_mem ───
+    // Replaces 3,208+ LUTRAMs (wrow_mem 64x64x16b + avec_mem 64x16x16b) with
+    // 32 RAMB36 SDP tiles (16 tiles in pure INT8), using 1-cycle lookahead
+    // read addresses + 1-bit collision guard for zero-LUTRAM storage.
+    localparam WROW_BRAMS = (HAS_INT16 != 0) ? 16 : 8;
+    genvar gm_w, gl_w;
+    generate
+        for (gm_w = 0; gm_w < WROW_BRAMS; gm_w = gm_w + 1) begin : g_wrow_bram
+            wire [5:0]  wr_wa_m = (gm_w < (WROW_BRAMS / 2)) ? wrow_wa_lo_w        : wrow_wr_k_w;
+            wire [5:0]  wr_ra_m = (gm_w < (WROW_BRAMS / 2)) ? wrow_raddr_lo_nxt_w : wrow_raddr_hi_nxt_w;
+            wire [7:0]  wr_bwe_m;
+            wire [63:0] wr_wd_m;
+            wire [7:0]  av_bwe_m;
+            wire [63:0] av_wd_m;
+
+            (* ram_style = "block" *) reg [63:0] wrow_bram [0:WROW_K-1];
+            (* ram_style = "block" *) reg [63:0] avec_bram [0:15];
+            reg [63:0] wrow_q_r;
+            reg [63:0] avec_q_r;
+
+            // synopsys translate_off
+            integer wi_init;
+            initial begin
+                wrow_q_r = 64'd0;
+                avec_q_r = 64'd0;
+                for (wi_init = 0; wi_init < WROW_K; wi_init = wi_init + 1)
+                    wrow_bram[wi_init] = 64'd0;
+                for (wi_init = 0; wi_init < 16; wi_init = wi_init + 1)
+                    avec_bram[wi_init] = 64'd0;
+            end
+            // synopsys translate_on
+
+            if (HAS_INT16 != 0) begin : g_wb_i16
+                for (gl_w = 0; gl_w < 4; gl_w = gl_w + 1) begin : g_lane4
+                    assign wr_bwe_m[2*gl_w  +: 2]  = {2{wrow_we_vec_w[4*gm_w + gl_w]}};
+                    assign wr_wd_m[16*gl_w  +: 16] = wrow_wd_vec_w[4*gm_w + gl_w];
+                    assign av_bwe_m[2*gl_w  +: 2]  = {2{avec_we_vec_w[4*gm_w + gl_w]}};
+                    assign av_wd_m[16*gl_w  +: 16] = avec_wd_vec_w[4*gm_w + gl_w];
+                    assign wrow_rd_w[4*gm_w + gl_w] = $signed(wrow_q_r[16*gl_w +: 16]);
+                    assign avec_rd_w[4*gm_w + gl_w] = $signed(avec_q_r[16*gl_w +: 16]);
+                end
+            end else begin : g_wb_i8
+                for (gl_w = 0; gl_w < 8; gl_w = gl_w + 1) begin : g_lane8
+                    assign wr_bwe_m[gl_w]          = wrow_we_vec_w[8*gm_w + gl_w];
+                    assign wr_wd_m[8*gl_w   +: 8]  = wrow_wd_vec_w[8*gm_w + gl_w];
+                    assign av_bwe_m[gl_w]          = avec_we_vec_w[8*gm_w + gl_w];
+                    assign av_wd_m[8*gl_w   +: 8]  = avec_wd_vec_w[8*gm_w + gl_w];
+                    assign wrow_rd_w[8*gm_w + gl_w] = $signed(wrow_q_r[8*gl_w +: 8]);
+                    assign avec_rd_w[8*gm_w + gl_w] = $signed(avec_q_r[8*gl_w +: 8]);
+                end
+            end
+
+            integer bi_w, bi_a;
+            always @(posedge clk) begin
+                if (!stall) begin
+                    for (bi_w = 0; bi_w < 8; bi_w = bi_w + 1) begin
+                        if (wr_bwe_m[bi_w])
+                            wrow_bram[wr_wa_m][8*bi_w +: 8] <= wr_wd_m[8*bi_w +: 8];
+                    end
+                    wrow_q_r <= wrow_bram[wr_ra_m];
+                end
+            end
+
+            always @(posedge clk) begin
+                if (!stall) begin
+                    for (bi_a = 0; bi_a < 8; bi_a = bi_a + 1) begin
+                        if (av_bwe_m[bi_a])
+                            avec_bram[ga_f_slot[4]][8*bi_a +: 8] <= av_wd_m[8*bi_a +: 8];
+                    end
+                    avec_q_r <= avec_bram[avec_raddr_nxt_w];
+                end
+            end
+        end
+    endgenerate
+`endif
 
     // ─── Combinational datapath wires for WGT/ACT issue & output packing ───
     // Keeping these pure wires outside always @(posedge clk) prevents Yosys
