@@ -444,7 +444,9 @@ module npu_compute #(
     wire signed [ACC_W-1:0] racc_w    [0:ROW_N-1];    // 64-lane DSP48E1/E2 MACC PREG outputs (shared by AvgPool/SumPool)
     reg signed [PV_W-1:0]   pv_acc_lo [0:31];         // decoupled Vector MaxPool / post-div regs (lanes 0..31, 16b/8b)
     reg signed [PV_HI_W-1:0] pv_acc_hi [0:31];        // decoupled Vector MaxPool / post-div regs (lanes 32..63, 8b)
-    reg signed [ACC_W-1:0]  racc_sh   [0:ROW_N-1];    // shadow accumulators for async PPU drain
+    reg signed [PV_W-1:0]   pv_sh_lo  [0:31];         // narrow shadow regs for async MaxPool/AvgPool PPU drain (16b/8b)
+    reg signed [PV_HI_W-1:0] pv_sh_hi  [0:31];        // narrow shadow regs for async MaxPool/AvgPool PPU drain (8b)
+    reg signed [ACC_W-1:0]  racc_sh   [0:ROW_N-1];    // DSP-only shadow accumulators for async Conv/DW/FC/SumPool PPU drain
     reg        row_slot_full_r; // 1 when (row_nch << row_pix_sh) == ROW_N (contiguous DW burst OK)
     reg [6:0]  row_nch;      // G: channels per pixel in this OC group
     reg [4:0]  row_pix;      // P: output pixels packed across the 64 lanes
@@ -464,6 +466,7 @@ module npu_compute #(
     reg [15:0] row_ntap;
     reg        mac_bank;
     reg        bg_push_on;   // background shadow->PPU feeder active
+    reg        bg_push_from_pv_r; // 1: background drain reads narrow pv_sh (MaxPool/AvgPool); 0: reads racc_sh (DSP)
     reg [2:0]  bg_push_sub;  // PPU_N-lane sub-beat index pushed to PPU (0..3 or 0..7)
     reg [3:0]  bg_push_tgt;  // total PPU_N-lane sub-beats to push (1..4 or 1..8)
     reg        ppu_last;     // latched row_last for background writeback
@@ -2306,8 +2309,8 @@ module npu_compute #(
     wire        pv_racc_acc_w   = pv_smp_act_w && !pool_mode && !pv_f_bend[4];
     wire        pv_racc_clr_w   = pv_fast_path_w || pv_param_done_w || pv_smp_snap_w;
     wire        pv_div_step_w   = (state == S_POOL_VEC_DIV) && pd_s4_vld;
-    wire        racc_sh_we_w    = row_push_snap_w || pv_sum_snap_w
-                               || pv_smp_snap_w || pv_div_snap_w;
+    wire        racc_sh_we_w    = row_push_snap_w || pv_sum_snap_w;
+    wire        pv_sh_we_w      = pv_smp_snap_w   || pv_div_snap_w;
 
     wire signed [DATA_W-1:0] row_pix_act_w [0:7];
     wire [ROW_N-1:0]         row_nz_bmp_w;
@@ -2559,50 +2562,46 @@ module npu_compute #(
             end
             assign racc_w[gl_acc] = m_acc_l_r;
 
-            // Decoupled Vector MaxPool / post-div regs (16b/8b lo, 8b hi) + factored racc_sh mux:
-            // under CH_ALIGN_4B=1, inactive row tail lanes are never written to SRAM (gated by
-            // ppu_valid_w and row_scatter act_wr_mask), and upper racc_sh bits mux only 1-bit Pool sign.
-            wire                    pv_acc_we_l  = pv_racc_acc_w || pv_racc_clr_w
-                                                || (pv_div_step_w && div_hit_l);
-            wire                    sh_from_racc = row_push_snap_w || pv_sum_snap_w;
-            wire signed [ACC_W-1:0] racc_src_l   = ((`CH_ALIGN_4B != 0) || pv_sum_snap_w || lane_act_l)
-                                                 ? racc_w[gl_acc] : $signed({ACC_W{1'b0}});
-            wire signed [ACC_W-1:0] racc_sh_nxt_l;
+            // Decoupled shadows:
+            //   - racc_sh (64x44b) captures ONLY DSP48E2 racc_w (Conv/DW/FC/SumPool) -> 0 LUTs under CH_ALIGN_4B=1
+            //   - pv_sh (32x16b + 32x8b = 768b) captures MaxPool/AvgPool -> cuts ~2,000+ upper-bit mux LUTs
+            wire pv_acc_we_l = pv_racc_acc_w || pv_racc_clr_w
+                            || (pv_div_step_w && div_hit_l);
             if (gl_acc < 32) begin : g_pv_reg_lo
-                wire signed [PV_W-1:0] pv_acc_nxt_l  = pv_racc_acc_w ? pv_next_acc_lo_w[gl_acc]
-                                                     : pv_racc_clr_w ? pv_init_acc_lo_w
-                                                                     : pd_s4_res[PV_W-1:0];
-                wire signed [PV_W-1:0] pv_pool_lo_l  = pv_smp_snap_w ? pv_next_acc_lo_w[gl_acc]
-                                                                     : pv_acc_lo[gl_acc];
-                wire                   pv_pool_sgn_l = pv_pool_lo_l[PV_W-1];
-                assign racc_sh_nxt_l = {
-                    sh_from_racc ? racc_src_l[ACC_W-1:PV_W] : {(ACC_W-PV_W){pv_pool_sgn_l}},
-                    sh_from_racc ? racc_src_l[PV_W-1:0]     : pv_pool_lo_l
-                };
+                wire signed [PV_W-1:0] pv_acc_nxt_l = pv_racc_acc_w ? pv_next_acc_lo_w[gl_acc]
+                                                    : pv_racc_clr_w ? pv_init_acc_lo_w
+                                                                    : pd_s4_res[PV_W-1:0];
                 always @(posedge clk) begin
-                    if (!stall && pv_acc_we_l)
-                        pv_acc_lo[gl_acc] <= pv_acc_nxt_l;
+                    if (!stall) begin
+                        if (pv_acc_we_l)
+                            pv_acc_lo[gl_acc] <= pv_acc_nxt_l;
+                        if (pv_sh_we_w)
+                            pv_sh_lo[gl_acc] <= pv_smp_snap_w ? pv_next_acc_lo_w[gl_acc]
+                                                              : pv_acc_lo[gl_acc];
+                    end
                 end
             end else begin : g_pv_reg_hi
-                wire signed [PV_HI_W-1:0] pv_acc_nxt_l  = pv_racc_acc_w ? pv_next_acc_hi_w[gl_acc-32]
-                                                        : pv_racc_clr_w ? pv_init_acc_hi_w
-                                                                        : pd_s4_res[PV_HI_W-1:0];
-                wire signed [PV_HI_W-1:0] pv_pool_hi_l  = pv_smp_snap_w ? pv_next_acc_hi_w[gl_acc-32]
-                                                                        : pv_acc_hi[gl_acc-32];
-                wire                      pv_pool_sgn_l = pv_pool_hi_l[PV_HI_W-1];
-                assign racc_sh_nxt_l = {
-                    sh_from_racc ? racc_src_l[ACC_W-1:PV_HI_W] : {(ACC_W-PV_HI_W){pv_pool_sgn_l}},
-                    sh_from_racc ? racc_src_l[PV_HI_W-1:0]     : pv_pool_hi_l
-                };
+                wire signed [PV_HI_W-1:0] pv_acc_nxt_l = pv_racc_acc_w ? pv_next_acc_hi_w[gl_acc-32]
+                                                       : pv_racc_clr_w ? pv_init_acc_hi_w
+                                                                       : pd_s4_res[PV_HI_W-1:0];
                 always @(posedge clk) begin
-                    if (!stall && pv_acc_we_l)
-                        pv_acc_hi[gl_acc-32] <= pv_acc_nxt_l;
+                    if (!stall) begin
+                        if (pv_acc_we_l)
+                            pv_acc_hi[gl_acc-32] <= pv_acc_nxt_l;
+                        if (pv_sh_we_w)
+                            pv_sh_hi[gl_acc-32] <= pv_smp_snap_w ? pv_next_acc_hi_w[gl_acc-32]
+                                                                 : pv_acc_hi[gl_acc-32];
+                    end
                 end
             end
 
             always @(posedge clk) begin
-                if (!stall && racc_sh_we_w)
-                    racc_sh[gl_acc] <= racc_sh_nxt_l;
+                if (!stall && racc_sh_we_w) begin
+                    if ((`CH_ALIGN_4B != 0) || pv_sum_snap_w || lane_act_l)
+                        racc_sh[gl_acc] <= racc_w[gl_acc];
+                    else
+                        racc_sh[gl_acc] <= $signed({ACC_W{1'b0}});
+                end
             end
         end
     endgenerate
@@ -2614,6 +2613,8 @@ module npu_compute #(
     // redundant per-bit lane-active zero-gating (inactive lanes are gated by
     // ppu_valid_w[l] == 0 inside npu_ppu).
     wire ppu_w_from_bg      = bg_push_on;
+    wire ppu_w_from_racc    = bg_push_on && !bg_push_from_pv_r;
+    wire ppu_w_from_pv      = bg_push_on &&  bg_push_from_pv_r;
     wire ppu_w_from_dw      = !bg_push_on && (state == S_DW_PPU_WAIT) && (ppu_wait_cnt == 0);
     wire ppu_w_from_add_ppu = !bg_push_on && (state == S_ADD_VEC_COMPUTE) && !is_mul && !av_iss_done;
     wire ppu_w_from_mul_alu = !bg_push_on && (state == S_ADD_VEC_COMPUTE) &&  is_mul && av_s3_vld;
@@ -2682,21 +2683,34 @@ module npu_compute #(
                 assign wf_vec_el = $signed(wf_vec_sub8_w[8*gp_wf +: 8]);
             end
 
-            wire signed [ACC_W-1:0] wf_mul_acc = {{(ACC_W-VEC_PROD_W){av_acc_r[gp_wf][VEC_PROD_W-1]}}, av_acc_r[gp_wf]};
-            wire signed [ACC_W-1:0] wf_bg_acc  = racc_sh[wf_bg_idx];
-            wire signed [ACC_W-1:0] wf_vec_acc = {{(ACC_W-DATA_W){wf_vec_el[DATA_W-1]}}, wf_vec_el};
-            wire signed [ACC_W-1:0] wf_acc_nxt;
+            // Narrow 16b/8b Pool shadow read (shares narrow sign-extended slot with Add/Concat/Resize)
+            wire signed [PV_W-1:0]    wf_pv_lo_w = pv_sh_lo[wf_bg_idx[4:0]];
+            wire signed [PV_HI_W-1:0] wf_pv_hi_w = pv_sh_hi[wf_bg_idx[4:0]];
+            wire signed [DATA_W-1:0]  wf_pv_el;
+            if (PV_W > PV_HI_W) begin : g_wf_pv_ext
+                assign wf_pv_el = wf_bg_idx[5]
+                    ? $signed({{(PV_W-PV_HI_W){wf_pv_hi_w[PV_HI_W-1]}}, wf_pv_hi_w})
+                    : wf_pv_lo_w;
+            end else begin : g_wf_pv_eq
+                assign wf_pv_el = wf_bg_idx[5] ? wf_pv_hi_w : wf_pv_lo_w;
+            end
+
+            wire signed [DATA_W-1:0] wf_narrow_el  = ppu_w_from_pv ? wf_pv_el : wf_vec_el;
+            wire signed [ACC_W-1:0]  wf_mul_acc    = {{(ACC_W-VEC_PROD_W){av_acc_r[gp_wf][VEC_PROD_W-1]}}, av_acc_r[gp_wf]};
+            wire signed [ACC_W-1:0]  wf_bg_acc     = racc_sh[wf_bg_idx];
+            wire signed [ACC_W-1:0]  wf_narrow_acc = {{(ACC_W-DATA_W){wf_narrow_el[DATA_W-1]}}, wf_narrow_el};
+            wire signed [ACC_W-1:0]  wf_acc_nxt;
 
             if (gp_wf < ARRAY_SIZE) begin : g_wf_acc_dw
-                assign wf_acc_nxt = ppu_w_from_bg      ? wf_bg_acc
+                assign wf_acc_nxt = ppu_w_from_racc    ? wf_bg_acc
                                   : ppu_w_from_dw      ? racc_w[gp_wf]
                                   : ppu_w_from_mul_alu ? wf_mul_acc
-                                                       : wf_vec_acc;
+                                                       : wf_narrow_acc;
             end else begin : g_wf_acc_nodw
                 // Lanes >= ARRAY_SIZE are never valid during dw_stream (dw_nch <= ARRAY_SIZE).
-                assign wf_acc_nxt = ppu_w_from_bg      ? wf_bg_acc
+                assign wf_acc_nxt = ppu_w_from_racc    ? wf_bg_acc
                                   : ppu_w_from_mul_alu ? wf_mul_acc
-                                                       : wf_vec_acc;
+                                                       : wf_narrow_acc;
             end
 
             wire [14:0]      wf_mult_nxt  = ppu_w_from_add_ppu ? (av_iss_ph_b ? add_M_B : add_M_A)
@@ -3579,6 +3593,7 @@ module npu_compute #(
             pool_grp_base <= 0;
             mac1d_fire <= 1'b0;
             bg_push_on <= 1'b0;
+            bg_push_from_pv_r <= 1'b0;
             bg_push_sub <= 3'd0;
             bg_push_tgt <= 4'd1;
             ppu_last <= 1'b0;
@@ -4937,6 +4952,7 @@ module npu_compute #(
                 dwl_tap_inc_r <= 32'd0;
                 dwl_ph     <= 2'd0;
                 bg_push_on <= 1'b0;
+                bg_push_from_pv_r <= 1'b0;
                 bg_push_sub <= 3'd0;
                 bg_push_tgt <= 4'd1;
                 ppu_last   <= 1'b0;
@@ -5153,8 +5169,9 @@ module npu_compute #(
                               : ((PPU_N == 8) ? ((nlane_p + 11'd7) >> 3) : ((nlane_p + 11'd15) >> 4));
                     is_last_p = row_dw ? (px_remaining <= {11'd0, row_pv})
                               : (!px_rem_nz_r && !row_grp_pf);
-                    bg_push_on  <= 1'b1;
-                    bg_push_sub <= 3'd0;
+                    bg_push_on        <= 1'b1;
+                    bg_push_from_pv_r <= 1'b0;
+                    bg_push_sub       <= 3'd0;
                     bg_push_tgt <= nbeats_p;
                     row_ppu     <= 1'b1;
                     row_cap_sub <= 3'd0;
@@ -7150,6 +7167,7 @@ module npu_compute #(
                 bg_push_tgt         <= pv_snap_nb_w;
                 bg_push_sub         <= 3'd0;
                 bg_push_on          <= 1'b1;
+                bg_push_from_pv_r   <= pv_sh_we_w;
             end
 
             if (state == S_POOL_VEC_PARAM) begin
