@@ -991,7 +991,6 @@ module npu_act_pool #(
             end
 
             wire [511:0] comp_b_rot = rotr512_w(comp_b_raw, r_comp_b_meta);
-            wire [511:0] dma_b_rot  = rotr512_q(dma_b_raw,  r_dma_b_qmeta);
             wire [511:0] p2_b_rot   = USE_WGT_A64 ? p2_b_raw : rotr512_w(p2_b_raw, r_p2_b_meta);
 
             wire [511:0] comp_rdata_oob, dma_rdata_oob, p2_rdata_oob;
@@ -1004,10 +1003,17 @@ module npu_act_pool #(
                 assign comp_rdata_oob[32*mwz +: 32] = cwz ? 32'd0 : comp_b_rot[32*mwz +: 32];
                 assign p2_rdata_oob[32*mwz +: 32]   = pwz ? 32'd0 : p2_b_rot[32*mwz +: 32];
             end
+            // Raw 4x128b sub-bank order for u_dma_wr (RAW_WIDE_Q=1): drops 512b rotr512_q
+            // completely; wrapped sub-banks (< qmeta) are masked when tail_oob is set.
             for (mqz = 0; mqz < 4; mqz = mqz + 1) begin : g_moob_d
-                wire dqz = (!r_dma_b_valid)
-                        || (r_dma_b_tail_oob && (({1'b0, mqz[1:0]} + {1'b0, r_dma_b_qmeta}) >= 3'd4));
-                assign dma_rdata_oob[128*mqz +: 128] = dqz ? 128'd0 : dma_b_rot[128*mqz +: 128];
+                wire dqz;
+                if (mqz == 3) begin : g_dqz3
+                    assign dqz = !r_dma_b_valid;
+                end else begin : g_dqzn
+                    assign dqz = (!r_dma_b_valid)
+                              || (r_dma_b_tail_oob && (mqz[1:0] < r_dma_b_qmeta));
+                end
+                assign dma_rdata_oob[128*mqz +: 128] = dqz ? 128'd0 : dma_b_raw[128*mqz +: 128];
             end
 
             // Single 480-bit Pass-1 buffer + merge_p1_p2 for Compute only (DMA never splits under S4)

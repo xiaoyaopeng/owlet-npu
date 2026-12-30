@@ -20,7 +20,8 @@ module npu_dma #(
     parameter SRAM_ADDR_W = 16,              // Internal SRAM 32-bit word address width
     parameter SRAM_RD_LAT = 1,               // Wide Port B read latency in cycles (1 or 2)
     parameter PRE_ROT_A   = 0,               // 1 = pre-rotate sram_wdata by r_sram_addr[1:0] before output FF
-    parameter ALIGN_16B   = `DMA_ALIGN_16B   // 1 = S4: 128b DMA DDR/SRAM/row are 16B (4-word) aligned
+    parameter ALIGN_16B   = `DMA_ALIGN_16B,  // 1 = S4: 128b DMA DDR/SRAM/row are 16B (4-word) aligned
+    parameter RAW_WIDE_Q  = 0                // 1 = sram_rdata_wide is raw 4x128b sub-bank order (no rotr512_q)
 )(
     input  wire                     clk,
     input  wire                     rst_n,
@@ -151,22 +152,8 @@ module npu_dma #(
         end
     endfunction
 
-    // Initial beat in S_STORE_REQ always starts at word 0 of sram_rdata_wide,
-    // so only a small 1..4-way lane shift on sram_rdata_wide[DATA_W-1:0] is needed.
+    // Initial beat in S_STORE_REQ (defined below once r_sram_addr is declared)
     wire [DATA_W-1:0] req_dat_comb;
-    generate
-        if (BUS_WORDS == 4) begin : g_req_sh4
-            assign req_dat_comb = (req_loff[1:0] == 2'd0) ? sram_rdata_wide[127:0]
-                                : (req_loff[1:0] == 2'd1) ? {sram_rdata_wide[95:0], 32'd0}
-                                : (req_loff[1:0] == 2'd2) ? {sram_rdata_wide[63:0], 64'd0}
-                                                          : {sram_rdata_wide[31:0], 96'd0};
-        end else if (BUS_WORDS == 2) begin : g_req_sh2
-            assign req_dat_comb = req_loff[0] ? {sram_rdata_wide[31:0], 32'd0}
-                                              : sram_rdata_wide[63:0];
-        end else begin : g_req_sh1
-            assign req_dat_comb = sram_rdata_wide[31:0];
-        end
-    endgenerate
 
     // ─── FSM States ───
     localparam S_IDLE        = 3'd0;
@@ -386,7 +373,37 @@ module npu_dma #(
     //   nxt_wide_idx[1:0] instead of a 16:1 mux across 608 bits.
     wire [DATA_W-1:0] nxt_dat_comb;
     generate
-        if ((ALIGN_16B != 0) && (BUS_WORDS == 4)) begin : g_nxt_dat4_aligned
+        if ((RAW_WIDE_Q != 0) && (ALIGN_16B != 0) && (BUS_WORDS == 4)) begin : g_req_raw4
+            // S4 + raw 4x128b sub-bank order from u_act_pool: select starting 128b sub-bank directly
+            assign req_dat_comb = (r_sram_addr[3:2] == 2'd0) ? sram_rdata_wide[127:  0]
+                                : (r_sram_addr[3:2] == 2'd1) ? sram_rdata_wide[255:128]
+                                : (r_sram_addr[3:2] == 2'd2) ? sram_rdata_wide[383:256]
+                                                             : sram_rdata_wide[511:384];
+        end else if (BUS_WORDS == 4) begin : g_req_sh4
+            assign req_dat_comb = (req_loff[1:0] == 2'd0) ? sram_rdata_wide[127:0]
+                                : (req_loff[1:0] == 2'd1) ? {sram_rdata_wide[95:0], 32'd0}
+                                : (req_loff[1:0] == 2'd2) ? {sram_rdata_wide[63:0], 64'd0}
+                                                          : {sram_rdata_wide[31:0], 96'd0};
+        end else if (BUS_WORDS == 2) begin : g_req_sh2
+            assign req_dat_comb = req_loff[0] ? {sram_rdata_wide[31:0], 32'd0}
+                                              : sram_rdata_wide[63:0];
+        end else begin : g_req_sh1
+            assign req_dat_comb = sram_rdata_wide[31:0];
+        end
+
+        if ((RAW_WIDE_Q != 0) && (ALIGN_16B != 0) && (BUS_WORDS == 4)) begin : g_nxt_dat4_raw
+            // S4 + raw 4x128b sub-bank order: index 128b chunk directly without shifting store_wide_buf
+            wire [1:0]   nxt_sram_q_w = r_sram_addr[3:2] + 2'd1;
+            wire [127:0] st_q_w = (nxt_sram_q_w == 2'd0) ? store_wide_buf[127:  0]
+                                : (nxt_sram_q_w == 2'd1) ? store_wide_buf[255:128]
+                                : (nxt_sram_q_w == 2'd2) ? store_wide_buf[383:256]
+                                                         : store_wide_buf[511:384];
+            wire [127:0] pf_q_w = (nxt_sram_q_w == 2'd0) ? store_pf_buf[127:  0]
+                                : (nxt_sram_q_w == 2'd1) ? store_pf_buf[255:128]
+                                : (nxt_sram_q_w == 2'd2) ? store_pf_buf[383:256]
+                                                         : store_pf_buf[511:384];
+            assign nxt_dat_comb = st_wide_wrap ? pf_q_w : st_q_w;
+        end else if ((ALIGN_16B != 0) && (BUS_WORDS == 4)) begin : g_nxt_dat4_aligned
             // S4: every 128b store beat is 4-word aligned inside the 16-word SRAM beat
             assign nxt_dat_comb = st_wide_wrap ? store_pf_buf[127:0] : store_wide_buf[127:0];
         end else if (BUS_WORDS == 4) begin : g_nxt_dat4
@@ -772,20 +789,33 @@ module npu_dma #(
                              && !st_xfer_end && !r_st_burst_end;
     wire store_pf_cap_en     = (state == S_STORE) && !abort
                              && ((SRAM_RD_LAT > 1) ? (pf_state == 2'd3) : pf_state[1]);
-    always @(posedge clk) begin
-        if (store_buf_load_sram) begin
-            if (req_nwords == BUS_WORDS[2:0])
-                store_wide_buf <= {{DATA_W{1'b0}}, sram_rdata_wide[`SRAM_B_WIDTH-1:DATA_W]};
-            else
-                store_wide_buf <= sram_rdata_wide;
-        end else if (store_buf_step) begin
-            if (st_wide_wrap)
-                store_wide_buf <= {{DATA_W{1'b0}}, store_pf_buf[`SRAM_B_WIDTH-1:DATA_W]};
-            else
-                store_wide_buf <= {{DATA_W{1'b0}}, store_wide_buf[`SRAM_B_WIDTH-1:DATA_W]};
+    generate
+        if ((RAW_WIDE_Q != 0) && (ALIGN_16B != 0) && (BUS_WORDS == 4)) begin : g_st_buf_raw
+            always @(posedge clk) begin
+                if (store_buf_load_sram)
+                    store_wide_buf <= sram_rdata_wide;
+                else if (store_buf_step && st_wide_wrap)
+                    store_wide_buf <= store_pf_buf;
+                if (store_pf_cap_en)
+                    store_pf_buf <= sram_rdata_wide;
+            end
+        end else begin : g_st_buf_shift
+            always @(posedge clk) begin
+                if (store_buf_load_sram) begin
+                    if (req_nwords == BUS_WORDS[2:0])
+                        store_wide_buf <= {{DATA_W{1'b0}}, sram_rdata_wide[`SRAM_B_WIDTH-1:DATA_W]};
+                    else
+                        store_wide_buf <= sram_rdata_wide;
+                end else if (store_buf_step) begin
+                    if (st_wide_wrap)
+                        store_wide_buf <= {{DATA_W{1'b0}}, store_pf_buf[`SRAM_B_WIDTH-1:DATA_W]};
+                    else
+                        store_wide_buf <= {{DATA_W{1'b0}}, store_wide_buf[`SRAM_B_WIDTH-1:DATA_W]};
+                end
+                if (store_pf_cap_en)
+                    store_pf_buf <= sram_rdata_wide;
+            end
         end
-        if (store_pf_cap_en)
-            store_pf_buf <= sram_rdata_wide;
-    end
+    endgenerate
 
 endmodule

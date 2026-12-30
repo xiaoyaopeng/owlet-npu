@@ -986,11 +986,18 @@ module npu_top #(
         .pf_we_o        (rd_pf_we)
     );
 
+`ifdef SYNTHESIS
+    localparam POOL_MERGE_RD = (`DMA_ALIGN_16B != 0) && (DMA_DATA_W == 128);
+`else
+    localparam POOL_MERGE_RD = 0;
+`endif
+
     npu_dma #(
         .ADDR_W      (32),
         .DATA_W      (DMA_DATA_W),
         .SRAM_ADDR_W (16),
-        .SRAM_RD_LAT (2)
+        .SRAM_RD_LAT (2),
+        .RAW_WIDE_Q  (POOL_MERGE_RD)
     ) u_dma_wr (
         .clk            (clk),
         .rst_n          (rst_n_dma_wr),
@@ -1229,11 +1236,6 @@ module npu_top #(
     wire [`SRAM_B_WIDTH-1:0] wgt_b_rdata;
     wire                    pool_p0_b_busy, pool_p1_b_busy, pool_p2_b_busy;
     wire                    compute_stall = pool_p0_b_busy || pool_p1_b_busy || pool_p2_b_busy;
-`ifdef SYNTHESIS
-    localparam POOL_MERGE_RD = (`DMA_ALIGN_16B != 0) && (DMA_DATA_W == 128);
-`else
-    localparam POOL_MERGE_RD = 0;
-`endif
 
     npu_act_pool #(
         .BANK_DEPTH     (ACT_BANK_DEPTH),
@@ -1432,7 +1434,7 @@ module npu_top #(
         .add_phase  (ppu_add_phase),
         .relu_en    (reg_post_ctrl[2]),
         .relu6_en   (reg_post_ctrl[3]),
-        .bias_en    (reg_post_ctrl[6]),
+        .bias_en    (reg_post_ctrl[6] && (reg_layer_mode[3:0] != 4'd8)),
         .zp_en      (reg_post_ctrl[5]),
         .int16_mode (reg_post_ctrl[7]),
         .clamp_max  (reg_post_clamp[`PARAM_ZP_BITS-1:0]),

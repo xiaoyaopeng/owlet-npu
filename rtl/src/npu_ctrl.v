@@ -1070,6 +1070,14 @@ module npu_ctrl #(
                          : (({16'd0, sel_param_grp_idx} << 4) << row_ctrl_sh))
       : pool_stream   ? ({16'd0, sel_param_grp_idx} << 4)
                       : ({16'd0, sel_param_grp_idx} << (ASZ_SH + 4));
+    // Shared factored DMA launch operands (deduplicates repeated 32-bit adders/subtractors/muxes)
+    wire [31:0] shared_param_grp_ext_w = cfg_dma_param_addr + shared_param_grp_off_bytes;
+    wire [31:0] nxt_tile_2d_off_w      = next_row_addr_off + next_col_addr_off;
+    wire [31:0] nxt_tile_ext_w         = use_2d_load ? next_tile_in_addr_2d : next_tile_ddr_addr;
+    wire [31:0] nxt_tile_off_w         = use_2d_load ? nxt_tile_2d_off_w : (next_tile_ddr_addr - cfg_dma_in_addr);
+    wire [15:0] nxt_tile_xfer_w        = use_2d_load ? nxt_2d_xfer : next_xfer_words;
+    wire [15:0] nxt_tile_pad_w         = use_2d_load ? nxt_2d_sram_pad : 16'd0;
+    wire [31:0] load_stride_eff_w      = use_2d_load ? load_in_stride : 32'd0;
     wire        wgt_pf_need_param = param_pp_en && wgt_pf_new_grp && !wgt_pf_param_step;
     wire        wgt_pf_done_now   = wgt_pf_active && dma_done && !wgt_pf_need_param;
     wire        wgt_pf_tag_match  = (wgt_pf_grp_idx == oc_group_idx)
@@ -1396,7 +1404,7 @@ module npu_ctrl #(
                         dma_start         <= 1'b1;
                         dma_dir           <= 1'b0;
                         dma_sram_sel      <= 2'd2;
-                        dma_ext_addr      <= cfg_dma_param_addr + shared_param_grp_off_bytes;
+                        dma_ext_addr      <= shared_param_grp_ext_w;
                         dma_sram_addr     <= (~param_ping_pong) ? PARAM_HALF : 16'd0;
                         dma_xfer_len      <= param_grp_words;
                         dma_row_len       <= 16'd0;
@@ -1957,22 +1965,21 @@ module npu_ctrl #(
                                 dma_start      <= 1'b1;
                                 dma_dir        <= 1'b0;
                                 dma_sram_sel   <= 2'd1;
-                                dma_ext_addr   <= use_2d_load ? next_tile_in_addr_2d : next_tile_ddr_addr;
-                                dma_sram_addr  <= use_2d_load ? nxt_2d_sram_pad : 16'd0;
-                                dma_xfer_len   <= use_2d_load ? nxt_2d_xfer : next_xfer_words;
+                                dma_ext_addr   <= nxt_tile_ext_w;
+                                dma_sram_addr  <= nxt_tile_pad_w;
+                                dma_xfer_len   <= nxt_tile_xfer_w;
+                                dma_out_stride <= load_stride_eff_w;
                                 if (use_2d_load) begin
                                     dma_row_len    <= nxt_2d_row_len;
                                     dma_row_count  <= nxt_2d_row_cnt;
-                                    dma_out_stride <= load_in_stride;
                                     dma_src_row_len<= load_row_len[15:0];
                                 end else begin
                                     dma_row_len    <= 16'd0;
                                     dma_row_count  <= 16'd0;
-                                    dma_out_stride <= 32'd0;
                                 end
                                 prefetch_active  <= 1'b1;
                                 prefetch_pending <= 1'b0;
-                                cur_tile_ddr_offset <= (use_2d_load ? next_tile_in_addr_2d : next_tile_ddr_addr) - cfg_dma_in_addr;
+                                cur_tile_ddr_offset <= nxt_tile_off_w;
                                 if (!use_2d_load)
                                     next_tile_ddr_addr <= next_tile_ddr_addr
                                         + (cfg_tile_in_size != 0 ? cfg_tile_in_size : cfg_dma_in_size);
@@ -2017,27 +2024,26 @@ module npu_ctrl #(
                                 dma_start      <= 1'b1;
                                 dma_dir        <= 1'b0;  // load
                                 dma_sram_sel   <= 2'd1;  // activation
-                                dma_ext_addr   <= use_2d_load ? next_tile_in_addr_2d : next_tile_ddr_addr;
+                                dma_ext_addr   <= nxt_tile_ext_w;
                                 dma_sram_addr  <= (db_en ? next_sram_offset : 16'd0)
-                                                + (use_2d_load ? nxt_2d_sram_pad : 16'd0);
-                                dma_xfer_len   <= use_2d_load ? nxt_2d_xfer : next_xfer_words;
+                                                + nxt_tile_pad_w;
+                                dma_xfer_len   <= nxt_tile_xfer_w;
+                                dma_out_stride <= load_stride_eff_w;
                                 // 2D load when in_stride != 0 (NHWC chain mode)
                                 if (use_2d_load) begin
                                     dma_row_len    <= nxt_2d_row_len;
                                     dma_row_count  <= nxt_2d_row_cnt;
-                                    dma_out_stride <= load_in_stride;
                                     dma_src_row_len<= load_row_len[15:0];
                                 end else begin
                                     dma_row_len   <= 16'd0;
                                     dma_row_count <= 16'd0;
-                                    dma_out_stride<= 32'd0;
                                 end
                                 prefetch_active  <= 1'b1;
                                 // SB+PTS reloads bank 0 and must not flip the
                                 // compute bank after DMA completion.
                                 prefetch_pending <= db_en;
                                 db_prefetch_done <= 1'b0;
-                                cur_tile_ddr_offset <= (use_2d_load ? next_tile_in_addr_2d : next_tile_ddr_addr) - cfg_dma_in_addr;
+                                cur_tile_ddr_offset <= nxt_tile_off_w;
                                 if (!use_2d_load)
                                     next_tile_ddr_addr <= next_tile_ddr_addr
                                         + (cfg_tile_in_size != 0 ? cfg_tile_in_size : cfg_dma_in_size);
@@ -2054,24 +2060,23 @@ module npu_ctrl #(
                             dma_start      <= 1'b1;
                             dma_dir        <= 1'b0;
                             dma_sram_sel   <= 2'd1;
-                            dma_ext_addr   <= use_2d_load ? next_tile_in_addr_2d : next_tile_ddr_addr;
+                            dma_ext_addr   <= nxt_tile_ext_w;
                             dma_sram_addr  <= ((~ping_pong_flag) ? ifm_half_now : 16'd0)
-                                            + (use_2d_load ? nxt_2d_sram_pad : 16'd0);
-                            dma_xfer_len   <= use_2d_load ? nxt_2d_xfer : next_xfer_words;
+                                            + nxt_tile_pad_w;
+                            dma_xfer_len   <= nxt_tile_xfer_w;
+                            dma_out_stride <= load_stride_eff_w;
                             if (use_2d_load) begin
                                 dma_row_len    <= nxt_2d_row_len;
                                 dma_row_count  <= nxt_2d_row_cnt;
-                                dma_out_stride <= load_in_stride;
                                 dma_src_row_len<= load_row_len[15:0];
                             end else begin
                                 dma_row_len    <= 16'd0;
                                 dma_row_count  <= 16'd0;
-                                dma_out_stride <= 32'd0;
                                 dma_src_row_len<= 16'd0;
                             end
                             prefetch_active  <= 1'b1;
                             prefetch_b_step  <= 1'b0;
-                            cur_tile_ddr_offset <= (use_2d_load ? next_tile_in_addr_2d : next_tile_ddr_addr) - cfg_dma_in_addr;
+                            cur_tile_ddr_offset <= nxt_tile_off_w;
                             if (!use_2d_load)
                                 next_tile_ddr_addr <= next_tile_ddr_addr
                                     + (cfg_tile_in_size != 0 ? cfg_tile_in_size : cfg_dma_in_size);
@@ -2089,7 +2094,7 @@ module npu_ctrl #(
                                 dma_start         <= 1'b1;
                                 dma_dir           <= 1'b0;
                                 dma_sram_sel      <= 2'd2;
-                                dma_ext_addr      <= cfg_dma_param_addr + shared_param_grp_off_bytes;
+                                dma_ext_addr      <= shared_param_grp_ext_w;
                                 dma_sram_addr     <= (~param_ping_pong) ? PARAM_HALF : 16'd0;
                                 dma_xfer_len      <= param_grp_words;
                                 dma_row_len       <= 16'd0;
@@ -2473,10 +2478,10 @@ module npu_ctrl #(
                                 dma_dir        <= 1'b0;
                                 dma_sram_sel   <= 2'd1;  // activation
                                 // 2D mode: use computed next tile address
-                                dma_ext_addr   <= use_2d_load ? next_tile_in_addr_2d : next_tile_ddr_addr;
+                                dma_ext_addr   <= nxt_tile_ext_w;
                                 dma_sram_addr  <= (db_en ? next_sram_offset : 16'd0)
-                                                + (use_2d_load ? nxt_2d_sram_pad : 16'd0);
-                                dma_xfer_len   <= use_2d_load ? nxt_2d_xfer : next_xfer_words;
+                                                + nxt_tile_pad_w;
+                                dma_xfer_len   <= nxt_tile_xfer_w;
                                 // 2D load when in_stride != 0 (NHWC chain mode)
                                 if (use_2d_load) begin
                                     dma_row_len    <= nxt_2d_row_len;
@@ -2490,7 +2495,7 @@ module npu_ctrl #(
                                 prefetch_active  <= 1'b1;
                                 prefetch_pending <= db_en;
                                 db_prefetch_done <= 1'b0;
-                                cur_tile_ddr_offset <= (use_2d_load ? next_tile_in_addr_2d : next_tile_ddr_addr) - cfg_dma_in_addr;
+                                cur_tile_ddr_offset <= nxt_tile_off_w;
                                 `ifdef NPU_SIM_DEBUG
                                 $display("[PTS_PREFETCH] t=%0t ddr=0x%08x sram=%0d len=%0d offset=%0d 2d=%0d rcnt=%0d",
                                          $time, use_2d_load ? next_tile_in_addr_2d : next_tile_ddr_addr,
@@ -2654,7 +2659,7 @@ module npu_ctrl #(
                         dma_start     <= 1'b1;
                         dma_dir       <= 1'b0;  // load
                         dma_sram_sel  <= 2'd2;  // param bank
-                        dma_ext_addr  <= cfg_dma_param_addr + shared_param_grp_off_bytes;
+                        dma_ext_addr  <= shared_param_grp_ext_w;
                         dma_sram_addr <= compute_param_base;
                         dma_xfer_len  <= param_grp_words;
                         dma_row_len   <= 16'd0;
