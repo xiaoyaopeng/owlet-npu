@@ -15,7 +15,7 @@
 - **172 KB Physical `4 x 128-bit` Scratchpad SRAM (24 Macros Total)** — `160 KB` elastic `5 x 32 KB` unified `IFM / OFM / WGT` pool (dynamically re-partitionable per layer, default `32 / 64 / 64 KB`, Port-A DMA write-only, top WGT bank pure 1W1R SDP) + `12 KB PARAM` (pure 1W1R SDP with `>768ch` parameter-only ping-pong prefetch), decomposing cleanly into `4 x 128-bit` standard SRAM sub-banks per bank under `SYNTHESIS` (`24` physical macros total vs `96` with `16 x 32-bit`), while preserving 4B channel alignment via automatic 2-cycle non-16B-aligned Port-B split + lockstep `compute_stall`.
 - **Full-Chip Zero-Black-Box Yosys & FPGA Synthesis** — 12 synthesizable Verilog modules, `0` problems, `$div = 0`, `$mod = 0`, `$dlatch = 0`:
   - Generic (`make -C rtl syn`): `47,632` cells (`32-bit Wishbone`) / `48,945` cells (`128-bit AXI4`), `$mul = 124`, `192 $mem_v2`
-  - Xilinx 7-Series (`make -C soc/fpga synth-xc7`): `176 RAMB36E1` (100% SRAM), `159 DSP48E1`, `39,737 FF`, `2,304 RAM32M/64M` (100% row-engine LUTRAM)
+  - Xilinx 7-Series (`make -C soc/fpga_zc706 synth-xc7`): `176 RAMB36E1` (100% SRAM), `159 DSP48E1`, `39,737 FF`, `2,304 RAM32M/64M` (100% row-engine LUTRAM)
 
 ---
 
@@ -24,7 +24,7 @@
 | Directory | Description |
 |-----------|-------------|
 | [`rtl/`](rtl/) | Synthesizable Verilog-2005 RTL (12 modules), cocotb unit/integration/E2E suites, bus-config matrix, and Yosys synthesis scripts |
-| [`soc/`](soc/) | LiteX + VexRiscv RISC-V SoC integration, DDR4 timing bridge, Verilator full-network simulation, and FPGA bring-up scaffolding |
+| [`soc/`](soc/) | LiteX + VexRiscv RISC-V SoC integration, DDR4 timing bridge, Verilator full-network simulation, ZC706 bring-up (`soc/fpga_zc706`), and Ultra96-V2 board project (`soc/fpga_ultra96-v2`) |
 | [`csim/`](csim/) | Bit-exact C reference simulator (`npu_sim`) and operator unit tests |
 | [`driver/`](driver/) | Bare-metal and FreeRTOS C driver SDK (including autonomous CMDQ API) |
 | [`tools/`](tools/) | ONNX converter, INT8/INT16 PTQ (MSE/ADMM), K-major weight packer, spatial/channel tiler, super-block fuser, NPU1-to-SoC golden bridge, and profiler |

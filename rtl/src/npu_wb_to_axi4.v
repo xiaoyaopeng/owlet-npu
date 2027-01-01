@@ -234,8 +234,10 @@ module npu_wb_to_axi4 #(
     reg [3:0]        wr_total;
     reg [3:0]        wr_send_idx;
     reg [ADDR_W-1:0] wr_base_addr;
-    reg [DATA_W-1:0] wbuf_dat  [0:15];
-    reg [SEL_W-1:0]  wbuf_strb [0:15];
+`ifdef TARGET_FPGA_XILINX
+    (* ram_style = "block" *)
+`endif
+    reg [DATA_W+SEL_W-1:0] wbuf [0:15];
 
     wire wr_req_valid   = wb_cyc_i && wb_stb_i && wb_we_i;
     wire wr_4k_end      = ((wb_adr_i[11:0] + BUS_BYTES[11:0]) == 12'h000);
@@ -249,6 +251,19 @@ module npu_wb_to_axi4 #(
 
     assign wb_ack_o = wb_we_i ? wb_ack_wr : wb_ack_rd;
 
+    // WR_PREP already provides one synchronous read cycle. Advance the data
+    // and strobes together, only when the previous non-final beat was taken.
+    // The payload is don't-care while WVALID is clear; keep reset off the RAM.
+    wire wr_advance = (wr_state == WR_SEND) && m_axi_wvalid && m_axi_wready
+                   && (wr_send_idx != wr_total);
+    wire [3:0] wr_rd_idx = (wr_state == WR_PREP) ? 4'd0 : wr_send_idx + 4'd1;
+    always @(posedge clk) begin
+        if (rst_n && (wr_state == WR_COLLECT) && wr_req_valid)
+            wbuf[wr_cnt] <= {wb_sel_i, wb_dat_i};
+        if ((wr_state == WR_PREP) || wr_advance)
+            {m_axi_wstrb, m_axi_wdata} <= wbuf[wr_rd_idx];
+    end
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             wr_state      <= WR_COLLECT;
@@ -259,8 +274,6 @@ module npu_wb_to_axi4 #(
             m_axi_awaddr  <= {ADDR_W{1'b0}};
             m_axi_awlen   <= 8'd0;
             m_axi_awvalid <= 1'b0;
-            m_axi_wdata   <= {DATA_W{1'b0}};
-            m_axi_wstrb   <= {SEL_W{1'b0}};
             m_axi_wlast   <= 1'b0;
             m_axi_wvalid  <= 1'b0;
             m_axi_bready  <= 1'b0;
@@ -268,8 +281,6 @@ module npu_wb_to_axi4 #(
             case (wr_state)
                 WR_COLLECT: begin
                     if (wr_req_valid) begin
-                        wbuf_dat[wr_cnt]  <= wb_dat_i;
-                        wbuf_strb[wr_cnt] <= wb_sel_i;
                         if (wr_cnt == 4'd0)
                             wr_base_addr <= wb_adr_i;
                         if (wr_end_collect) begin
@@ -289,8 +300,6 @@ module npu_wb_to_axi4 #(
                     if (m_axi_awvalid && m_axi_awready)
                         m_axi_awvalid <= 1'b0;
                     m_axi_wvalid <= 1'b1;
-                    m_axi_wdata  <= wbuf_dat[0];
-                    m_axi_wstrb  <= wbuf_strb[0];
                     m_axi_wlast  <= (wr_total == 4'd0);
                     wr_send_idx  <= 4'd0;
                     wr_state     <= WR_SEND;
@@ -305,8 +314,6 @@ module npu_wb_to_axi4 #(
                             m_axi_wlast  <= 1'b0;
                         end else begin
                             wr_send_idx <= wr_send_idx + 4'd1;
-                            m_axi_wdata <= wbuf_dat[wr_send_idx + 4'd1];
-                            m_axi_wstrb <= wbuf_strb[wr_send_idx + 4'd1];
                             m_axi_wlast <= ((wr_send_idx + 4'd1) == wr_total);
                         end
                     end

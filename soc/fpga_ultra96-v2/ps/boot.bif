@@ -1,0 +1,7 @@
+the_ROM_image:
+{
+    [bootloader, destination_cpu=a53-0] fsbl.elf
+    [pmufw_image] pmufw.elf
+    [destination_device=pl] ultra96_npu.bit
+    [destination_cpu=a53-0, exception_level=el-3] ultra96_a53.elf
+}

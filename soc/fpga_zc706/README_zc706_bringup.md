@@ -7,7 +7,7 @@ This directory contains the reproducible **Xilinx 7-Series (`xc7`) Yosys FPGA sy
 ## 1. Quick Commands
 
 ```bash
-cd soc/fpga
+cd soc/fpga_zc706
 
 # 1. Full-chip zero-black-box Xilinx 7-Series synthesis (Yosys, 32-bit Wishbone DMA)
 make synth-xc7
@@ -118,7 +118,7 @@ The shared byte rotators, target-platform memories, and constant-slice muxes tha
 | `user_led0` | Y21 | LVCMOS25 | GPIO LED 0, on when MMCM locked |
 
 - **Console**: the on-board USB-UART bridge is connected to PS MIO and does not reach the PL. Use a USB-UART Pmod on JA (pin 2 = FPGA RX, pin 3 = FPGA TX, GND on pin 5). LiteX `--uart-name=crossover` plus JTAG is the other console path and does not use these pins.
-- **This step**: `make zc706-sim`, then `make zc706-synth` on Vivado 2020.1 through 2025.2 with the 30-day Enterprise license. Synthesis writes a checkpoint and utilization report under `soc/fpga/build/` and stops. Place-and-route is `make zc706-build`, later.
+- **This step**: `make zc706-sim`, then `make zc706-synth` on Vivado 2020.1 through 2025.2 with the 30-day Enterprise license. Synthesis writes a checkpoint and utilization report under `soc/fpga_zc706/build/` and stops. Place-and-route is `make zc706-build`, later.
 - **Pass criteria**: Upload single-layer Conv2D test over UART -> NPU completes via CSR/IRQ -> output matches `csim` bit-exact and `PERF_CNT` matches Verilator simulation cycle-for-cycle.
 
 ### M1: LiteDRAM DDR3 Full-Network Execution

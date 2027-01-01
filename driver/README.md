@@ -169,6 +169,7 @@ gcc -Wall -Wextra -Wpedantic -std=c11 -ffreestanding -nostdlib \
 ```
 
 Override `NPU_BASE_ADDR` via `-D` flag to match your SoC memory map.
+ZC706 uses `0x80000000`. Ultra96-V2 maps the NPU CSRs at `0xA0100000`.
 
 ## License
 

@@ -22,7 +22,7 @@ Owlet NPU 是一颗挂载在 RISC-V SoC 总线上的 **有符号 INT8 / INT16 �
 | 累加与偏置位宽 | 44-bit 有符号累加器 + 64-bit 有符号逐通道偏置 |
 | 数据类型 | 有符号 INT8、有符号 INT16（零点对称默认 `zp = 0`，同时支持非零 `in_zp / out_zp`） |
 | 模型描述符 | `NPU1` 离线格式（每层固定头 62 字节 + 逐通道 14 字节参数包） |
-| 全芯片综合基线 | Yosys 通用综合 `47,632` cells（`32b WB`）/ `48,945` cells（`128b AXI4`），`$mul = 124`，`$div = 0`，`$mod = 0`，`$dlatch = 0`；Xilinx 7-Series 零黑盒映射报告见 `soc/fpga/README_zc706_bringup.md` |
+| 全芯片综合基线 | Yosys 通用综合 `47,632` cells（`32b WB`）/ `48,945` cells（`128b AXI4`），`$mul = 124`，`$div = 0`，`$mod = 0`，`$dlatch = 0`；Xilinx 7-Series 零黑盒映射报告见 `soc/fpga_zc706/README_zc706_bringup.md` |
 
 公开基准整网验收矩阵覆盖 **3 个公开基准模型 — MobileNetV2 (`model_s`)、YOLO-Tiny (`model_c`)、ResNet-18 (`model_e`) x 2 种位宽（INT8 / INT16）= 6 格**，每格必须同时通过两道门禁：
 
@@ -225,4 +225,4 @@ DMA_BUS_WIDTH=128 soc/run_model_e2e.sh model_e_int8
 - `profiler/owlet_profiler.py` — 逐周期硬件时间线 Visual Profiler 与 Perfetto 导出器
 - `csim/src/` — C 参考模拟器实现
 - `soc/firmware/main.c` / `soc/firmware/gen_soc_test.py` / `soc/run_model_e2e.sh` — RISC-V SoC 链式验证固件与一键运行脚本
-- `soc/fpga/synth_fpga.ys` / `soc/fpga/zc706_npu.py` / `soc/fpga/README_zc706_bringup.md` — Xilinx 7-Series FPGA 综合脚本与 ZC706 目标工程
+- `soc/fpga_zc706/synth_fpga.ys` / `soc/fpga_zc706/zc706_npu.py` / `soc/fpga_zc706/README_zc706_bringup.md` — Xilinx 7-Series FPGA 综合脚本与 ZC706 目标工程

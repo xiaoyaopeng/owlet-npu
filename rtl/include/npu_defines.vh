@@ -139,6 +139,17 @@
 `define DMA_ALIGN_16B  1
 `endif
 
+// Optional non-zero MAC sparsity performance counter (mac1d_lanes / PERF_MAC_NZ).
+// Costs ~550 LUTs (64x 16-bit !=0 comparators + 64-bit popcount); disabled by
+// default on compact Xilinx FPGA builds (0 functional impact; override with -DHAS_PERF_NZ=1).
+`ifndef HAS_PERF_NZ
+`ifdef TARGET_FPGA_XILINX
+`define HAS_PERF_NZ    0
+`else
+`define HAS_PERF_NZ    1
+`endif
+`endif
+
 // ─── Register map base addresses ───
 `define CSR_BASE       12'h000  // Control & Status (Group 0)
 `define LAYER_BASE     12'h040  // Layer parameters (Group 1)

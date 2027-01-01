@@ -372,6 +372,7 @@ module npu_dma #(
     //   tiny 4:1 (BUS_WORDS=4), 2:1 (BUS_WORDS=2), or 1:1 (BUS_WORDS=1) mux on
     //   nxt_wide_idx[1:0] instead of a 16:1 mux across 608 bits.
     wire [DATA_W-1:0] nxt_dat_comb;
+    reg raw_bank;
     generate
         if ((RAW_WIDE_Q != 0) && (ALIGN_16B != 0) && (BUS_WORDS == 4)) begin : g_req_raw4
             // S4 + raw 4x128b sub-bank order from u_act_pool: select starting 128b sub-bank directly
@@ -402,7 +403,7 @@ module npu_dma #(
                                 : (nxt_sram_q_w == 2'd1) ? store_pf_buf[255:128]
                                 : (nxt_sram_q_w == 2'd2) ? store_pf_buf[383:256]
                                                          : store_pf_buf[511:384];
-            assign nxt_dat_comb = st_wide_wrap ? pf_q_w : st_q_w;
+            assign nxt_dat_comb = (raw_bank ^ st_wide_wrap) ? pf_q_w : st_q_w;
         end else if ((ALIGN_16B != 0) && (BUS_WORDS == 4)) begin : g_nxt_dat4_aligned
             // S4: every 128b store beat is 4-word aligned inside the 16-word SRAM beat
             assign nxt_dat_comb = st_wide_wrap ? store_pf_buf[127:0] : store_wide_buf[127:0];
@@ -791,12 +792,17 @@ module npu_dma #(
                              && ((SRAM_RD_LAT > 1) ? (pf_state == 2'd3) : pf_state[1]);
     generate
         if ((RAW_WIDE_Q != 0) && (ALIGN_16B != 0) && (BUS_WORDS == 4)) begin : g_st_buf_raw
+            // Both banks load directly from SRAM. On wrap promote the
+            // prefetched bank by swapping roles, not by copying 512 bits.
+            // S_STORE_REQ always initializes bank 0 before the first ACK.
             always @(posedge clk) begin
                 if (store_buf_load_sram)
-                    store_wide_buf <= sram_rdata_wide;
+                    raw_bank <= 1'b0;
                 else if (store_buf_step && st_wide_wrap)
-                    store_wide_buf <= store_pf_buf;
-                if (store_pf_cap_en)
+                    raw_bank <= ~raw_bank;
+                if (store_buf_load_sram || (store_pf_cap_en && raw_bank))
+                    store_wide_buf <= sram_rdata_wide;
+                if (store_pf_cap_en && !raw_bank)
                     store_pf_buf <= sram_rdata_wide;
             end
         end else begin : g_st_buf_shift

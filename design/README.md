@@ -46,7 +46,7 @@ Hardware architecture, microarchitecture datapath, offline `NPU1` binary format,
 | RTL cocotb & Bus Matrix | Unit + Integration + Robustness + E2E + `32/64/128-bit` x `WB/AXI4` (`make -C rtl test-bus-cfg`) | All PASS (`6/6` bus matrix PASS) |
 | SoC Verilator Full-Network E2E (`128-bit` DDR4, `CMDQ_START`, `+define+SYNTHESIS`) | **MobileNetV2** (`model_s`, 64L), **YOLO-Tiny** (`model_c`, 17L), **ResNet-18** (`model_e`, 31L) in INT8 & INT16 | **6/6 100% Bit-Exact PASS** — INT8 latency @ 200 MHz: MobileNetV2 `33.5 ms` (`6.71M` cyc), YOLO-Tiny `75.4 ms` (`15.08M` cyc), ResNet-18 `150.0 ms` (`30.00M` cyc) |
 | Generic Yosys Synthesis (`make -C rtl syn`) | 12 Verilog modules (`$mul = 124`, `$div = 0`, `$mod = 0`, `$dlatch = 0`, `192 $mem_v2`) | **`47,632` cells** (`32b WB`) / **`48,945` cells** (`128b AXI4`, `+2.76%`) |
-| Xilinx 7-Series FPGA Synthesis (`make -C soc/fpga synth-xc7`, 0 black boxes) | Full `npu_top` mapped to `xc7` (`check -noinit`: `0 problems`) | **`176 RAMB36E1`** (100% SRAM), **`159 DSP48E1`**, **`39,737 FF`**, **`2,304 RAM32M/64M`** (100% row banks), `313,080` Yosys Est. LCs (see [`soc/fpga/README_zc706_bringup.md`](../soc/fpga/README_zc706_bringup.md)) |
+| Xilinx 7-Series FPGA Synthesis (`make -C soc/fpga_zc706 synth-xc7`, 0 black boxes) | Full `npu_top` mapped to `xc7` (`check -noinit`: `0 problems`) | **`176 RAMB36E1`** (100% SRAM), **`159 DSP48E1`**, **`39,737 FF`**, **`2,304 RAM32M/64M`** (100% row banks), `313,080` Yosys Est. LCs (see [`soc/fpga_zc706/README_zc706_bringup.md`](../soc/fpga_zc706/README_zc706_bringup.md)) |
 
 ## Related Modules
 

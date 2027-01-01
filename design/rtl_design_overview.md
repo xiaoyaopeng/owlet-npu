@@ -132,7 +132,7 @@ CPU 只配置 CSR 并写 `CTRL_START`，层内所有分块与重载均由硬件�
 | **行引擎分库存储（`$mem_v2`）** | — | **`192`** | **`192`** | `64 wrow + 64 avec + 64 abuf` 独立 1D 库 |
 | **物理 SRAM 宏结构** | — | `5` 个 `npu_sram_wide` + `1` 个 `npu_sram` | 同左 | `-DSYNTHESIS` 下各展平为 `4 x 128-bit` 标准物理 subbank 宏（全片仅 `24` 宏） |
 
-### 5.2 Xilinx 7-Series (`xc7`) 零黑盒 FPGA 综合（`make -C soc/fpga synth-xc7`）
+### 5.2 Xilinx 7-Series (`xc7`) 零黑盒 FPGA 综合（`make -C soc/fpga_zc706 synth-xc7`）
 
 Yosys 0.65 全芯片零黑盒映射至 Xilinx 7-Series 器件原语（`32b WB`，`check -noinit` 报告 **`0 problems`**）：
 
@@ -143,7 +143,7 @@ Yosys 0.65 全芯片零黑盒映射至 Xilinx 7-Series 器件原语（`32b WB`�
 | **`DSP48E1`** | **`159`** | `111`（`npu_compute`）+ `48`（`16 x npu_ppu`） |
 | **Flip-Flops（`FDCE/FDRE/FDPE`）** | **`39,737`** | 占 `XC7Z045` 仅 `9.1%` |
 | **`CARRY4` / `MUXF7` / `MUXF8`** | `9,024` / `35,140` / `5,789` | — |
-| **Logic LUTs（`LUT1..6` / Yosys Est. LCs）** | `368,574` / `313,080` | 逐模块分解与中端器件 LUT 优化路径见 [`soc/fpga/README_zc706_bringup.md`](../soc/fpga/README_zc706_bringup.md) |
+| **Logic LUTs（`LUT1..6` / Yosys Est. LCs）** | `368,574` / `313,080` | 逐模块分解与中端器件 LUT 优化路径见 [`soc/fpga_zc706/README_zc706_bringup.md`](../soc/fpga_zc706/README_zc706_bringup.md) |
 
 ### 5.3 Vivado 2025.2 XC7Z045（80 MHz）全芯片 `synth_design + opt_design` 实测
 

@@ -131,16 +131,16 @@ module npu_cmdq #(
 
     wire ext_cancel = ctrl_abort || (ctrl_soft_rst && !soft_rst_hold);
 
-    // Next FIFO pop helpers (bank = ptr[1:0], row = ptr[3:2])
+    // Adjacent words never use the same bank. Only bank 0 can cross to
+    // the next row; share one read address per bank for both pop words.
     wire [3:0]  rptr_p1 = fifo_rptr + 4'd1;
-    wire [31:0] fifo_w0 = (fifo_rptr[1:0] == 2'd0) ? fifo_b0[fifo_rptr[3:2]]
-                        : (fifo_rptr[1:0] == 2'd1) ? fifo_b1[fifo_rptr[3:2]]
-                        : (fifo_rptr[1:0] == 2'd2) ? fifo_b2[fifo_rptr[3:2]]
-                                                   : fifo_b3[fifo_rptr[3:2]];
-    wire [31:0] fifo_w1 = (rptr_p1[1:0] == 2'd0) ? fifo_b0[rptr_p1[3:2]]
-                        : (rptr_p1[1:0] == 2'd1) ? fifo_b1[rptr_p1[3:2]]
-                        : (rptr_p1[1:0] == 2'd2) ? fifo_b2[rptr_p1[3:2]]
-                                                 : fifo_b3[rptr_p1[3:2]];
+    wire [31:0] fifo_rd [0:3];
+    assign fifo_rd[0] = fifo_b0[rptr_p1[3:2]];
+    assign fifo_rd[1] = fifo_b1[fifo_rptr[3:2]];
+    assign fifo_rd[2] = fifo_b2[fifo_rptr[3:2]];
+    assign fifo_rd[3] = fifo_b3[fifo_rptr[3:2]];
+    wire [31:0] fifo_w0 = fifo_rd[fifo_rptr[1:0]];
+    wire [31:0] fifo_w1 = fifo_rd[rptr_p1[1:0]];
 
     // Calculate safe burst length (up to 4 beats @ 128b / 8 beats @ 64b / 8 beats @ 32b,
     // never overflowing the 16-word FIFO and never crossing a 4KB AXI4 boundary).

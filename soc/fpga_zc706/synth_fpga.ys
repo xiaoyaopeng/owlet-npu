@@ -11,7 +11,7 @@
 # pass sequence while skipping only the quadratic SAT `share` sub-pass inside
 # `coarse` so full-chip synthesis completes reliably on large FSMs.
 #
-# Invocation (via soc/fpga/Makefile):
+# Invocation (via soc/fpga_zc706/Makefile):
 #   yosys -DARRAY_SIZE=8 -DSPAD_KB=172 -DACC_WIDTH=44 \
 #         -DDMA_BUS_WIDTH=32 -DDMA_BUS_PROTO=0 -s synth_fpga.ys
 

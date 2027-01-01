@@ -338,11 +338,11 @@ module npu_top #(
     wire                   compute_uses_ofm_b;
 
     // --- Performance counters ---
-    reg  [31:0] perf_cycle_cnt;
-    reg  [31:0] mac_cnt;
-    reg  [31:0] perf_dma_cnt;
-    reg  [31:0] perf_compute_cnt;
-    reg  [31:0] perf_overlap_cnt;
+    // Spare DSP accumulators replace the fabric incrementers on Xilinx.
+`ifdef TARGET_FPGA_XILINX
+    (* use_dsp = "yes" *)
+`endif
+    reg [31:0] perf_cycle_cnt, mac_cnt, perf_dma_cnt, perf_compute_cnt, perf_overlap_cnt;
     reg         compute_active;
     wire        mac_fire;
     wire [6:0]  mac_lanes;
@@ -352,26 +352,21 @@ module npu_top #(
     // of a layer is DMA and how much overlaps; these say what the engine is
     // doing in the cycles it is not issuing MACs, which is what decides
     // whether a layer is limited by data supply, writeback or setup.
-    reg  [31:0] perf_st_mac_cnt;   // row / depthwise MAC issue
-    reg  [31:0] perf_st_wait_cnt;  // gather, weight stream, DB wait
-    reg  [31:0] perf_st_wb_cnt;    // PPU and SRAM stores
-    reg  [31:0] perf_st_pool_cnt;  // pool read / accumulate / divide
-    reg  [31:0] perf_st_add_cnt;   // elementwise add
-    reg  [31:0] perf_st_rsz_cnt;   // resize
-    reg  [31:0] perf_st_cfg_cnt;   // layer, tile and oc-group setup
-    reg  [31:0] perf_st_oth_cnt;   // anything not classified above
+`ifdef TARGET_FPGA_XILINX
+    (* use_dsp = "yes" *)
+`endif
+    reg [31:0] perf_st_mac_cnt, perf_st_wait_cnt, perf_st_wb_cnt, perf_st_pool_cnt,
+               perf_st_add_cnt, perf_st_rsz_cnt, perf_st_cfg_cnt, perf_st_oth_cnt;
 
     // Second-level split of the wait bucket. The three sources need
     // completely different fixes: activation supply wants deeper
     // pipelining, weight streaming wants residency, tile switching is a
     // scheduling problem.
-    reg  [31:0] perf_wait_act_cnt; // row gather filling, pool/add act reads
-    reg  [31:0] perf_wait_wgt_cnt; // weight stream and oc-group reload
-    reg  [31:0] perf_wait_db_cnt;  // tile ping-pong handshake
-    reg  [31:0] perf_wait_store_cnt; // ... of which waiting for the DDR writeback
-    // Cycles inside the MAC state that did not issue a MAC. Non-zero here
-    // means the gather is not running ahead of the array.
-    reg  [31:0] perf_mac_idle_cnt;
+`ifdef TARGET_FPGA_XILINX
+    (* use_dsp = "yes" *)
+`endif
+    reg [31:0] perf_wait_act_cnt, perf_wait_wgt_cnt, perf_wait_db_cnt,
+               perf_wait_store_cnt, perf_mac_idle_cnt;
     wire        ctrl_store_phase;
 
     // State groups mirror the npu_compute localparams. Keeping the numbers
@@ -431,13 +426,21 @@ module npu_top #(
     wire mac_idle = st_is_mac & ~mac_fire;
 
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+        if (!rst_n)
+            compute_active <= 1'b0;
+        else if (ctrl_soft_rst || compute_done)
+            compute_active <= 1'b0;
+        else if (compute_start)
+            compute_active <= 1'b1;
+    end
+
+    task clear_perf_counters;
+        begin
             perf_cycle_cnt <= 32'd0;
             mac_cnt        <= 32'd0;
             perf_dma_cnt   <= 32'd0;
             perf_compute_cnt <= 32'd0;
             perf_overlap_cnt <= 32'd0;
-            compute_active <= 1'b0;
             perf_st_mac_cnt  <= 32'd0;
             perf_st_wait_cnt <= 32'd0;
             perf_st_wb_cnt   <= 32'd0;
@@ -451,31 +454,23 @@ module npu_top #(
             perf_wait_db_cnt  <= 32'd0;
             perf_mac_idle_cnt <= 32'd0;
             perf_wait_store_cnt <= 32'd0;
-        end else if (ctrl_soft_rst) begin
-            perf_cycle_cnt <= 32'd0;
-            mac_cnt        <= 32'd0;
-            perf_dma_cnt   <= 32'd0;
-            perf_compute_cnt <= 32'd0;
-            perf_overlap_cnt <= 32'd0;
-            compute_active <= 1'b0;
-            perf_st_mac_cnt  <= 32'd0;
-            perf_st_wait_cnt <= 32'd0;
-            perf_st_wb_cnt   <= 32'd0;
-            perf_st_pool_cnt <= 32'd0;
-            perf_st_add_cnt  <= 32'd0;
-            perf_st_rsz_cnt  <= 32'd0;
-            perf_st_cfg_cnt  <= 32'd0;
-            perf_st_oth_cnt  <= 32'd0;
-            perf_wait_act_cnt <= 32'd0;
-            perf_wait_wgt_cnt <= 32'd0;
-            perf_wait_db_cnt  <= 32'd0;
-            perf_mac_idle_cnt <= 32'd0;
-            perf_wait_store_cnt <= 32'd0;
-        end else begin
-            if (compute_start)
-                compute_active <= 1'b1;
-            if (compute_done)
-                compute_active <= 1'b0;
+        end
+    endtask
+
+`ifdef TARGET_FPGA_XILINX
+    // DSP PREG uses synchronous clear. The control reset tree holds reset
+    // through the first rising edge, including for short external pulses.
+    always @(posedge clk) begin
+        if (!rst_n_ctrl || ctrl_soft_rst)
+            clear_perf_counters();
+`else
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            clear_perf_counters();
+        else if (ctrl_soft_rst)
+            clear_perf_counters();
+`endif
+        else begin
             if (hw_busy) begin
                 perf_cycle_cnt <= perf_cycle_cnt + 1;
                 if (dma_busy)

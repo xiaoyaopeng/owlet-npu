@@ -20,6 +20,7 @@ def get_array_size(dut):
 async def reset_dut(dut):
     """Apply reset for 5 cycles."""
     dut.rst_n.value = 0
+    dut.stall.value = 0
     dut.start.value = 0
     dut.ppu_out_valid.value = 0
     dut.ppu_out_data.value = 0

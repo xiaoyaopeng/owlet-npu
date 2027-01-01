@@ -14,7 +14,7 @@ import sys
 
 
 def _repo_root(gateware_dir):
-    # soc/fpga/build/<platform>/gateware -> repository root
+    # soc/fpga_zc706/build/<platform>/gateware -> repository root
     return os.path.abspath(os.path.join(gateware_dir, "..", "..", "..", "..", ".."))
 
 

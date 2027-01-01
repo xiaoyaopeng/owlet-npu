@@ -6,7 +6,7 @@ CPU, UART, JTAGBone and the DDR3 controller run at 100 MHz so the SODIMM
 sees a 400 MHz CK (DDR3-800, the slowest rate whose DLL still locks).
 The NPU stays in its own 50 MHz domain. NPU RTL is unchanged.
 
-    cd soc/fpga
+    cd soc/fpga_zc706
     make zc706-build
 
 JTAG on the board PROG port is both the console and the path that writes

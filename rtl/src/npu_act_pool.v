@@ -521,7 +521,10 @@ module npu_act_pool #(
             wire [3:0]   p2_b_rot   = p2_b_off[3:0];
             wire [3:0]   wr_b_rot   = p0_b_we_eff ? p0_b_rot    : p1_b_rot;
             wire [63:0]  wr_b_wm_in = p0_b_we_eff ? p0_b_wm_eff : p1_b_wm_eff;
-            wire [511:0] wr_b_wd_in = p0_b_we_eff ? p0_b_wd_eff : p1_b_wd_eff;
+            // Both ports use p0_wd_src. A split's second pass enables at
+            // most the low 12 bytes before rotation; the rest are masked.
+            wire [511:0] wr_b_wd_in = {p0_wd_src[511:96],
+                                       p0_b_we_eff ? p0_b_wd_eff[95:0] : p1_b_wd_eff[95:0]};
 
             wire [511:0] wr_wd_rot  = rotl512_w(wr_b_wd_in, wr_b_rot);
             wire [63:0]  wr_wm_rot  = rotl64_n(wr_b_wm_in,  wr_b_rot);
@@ -994,6 +997,7 @@ module npu_act_pool #(
             wire [511:0] p2_b_rot   = USE_WGT_A64 ? p2_b_raw : rotr512_w(p2_b_raw, r_p2_b_meta);
 
             wire [511:0] comp_rdata_oob, dma_rdata_oob, p2_rdata_oob;
+            wire [3:0] dma_zero;
             genvar mwz, mqz;
             for (mwz = 0; mwz < 16; mwz = mwz + 1) begin : g_moob_c
                 wire cwz = (!r_comp_b_valid)
@@ -1006,14 +1010,13 @@ module npu_act_pool #(
             // Raw 4x128b sub-bank order for u_dma_wr (RAW_WIDE_Q=1): drops 512b rotr512_q
             // completely; wrapped sub-banks (< qmeta) are masked when tail_oob is set.
             for (mqz = 0; mqz < 4; mqz = mqz + 1) begin : g_moob_d
-                wire dqz;
                 if (mqz == 3) begin : g_dqz3
-                    assign dqz = !r_dma_b_valid;
+                    assign dma_zero[mqz] = !r_dma_b_valid;
                 end else begin : g_dqzn
-                    assign dqz = (!r_dma_b_valid)
+                    assign dma_zero[mqz] = (!r_dma_b_valid)
                               || (r_dma_b_tail_oob && (mqz[1:0] < r_dma_b_qmeta));
                 end
-                assign dma_rdata_oob[128*mqz +: 128] = dqz ? 128'd0 : dma_b_raw[128*mqz +: 128];
+                assign dma_rdata_oob[128*mqz +: 128] = dma_zero[mqz] ? 128'd0 : dma_b_raw[128*mqz +: 128];
             end
 
             // Single 480-bit Pass-1 buffer + merge_p1_p2 for Compute only (DMA never splits under S4)
@@ -1068,10 +1071,19 @@ module npu_act_pool #(
                 always @(posedge clk) begin
                     if (r_comp_b_rd_en && !comp_rd_p2_w && !comp_cap_frz)
                         r_comp_b_rdata <= comp_rdata_final;
-                    if (r_dma_b_rd_en && !dma_cap_frz)
-                        r_dma_b_rdata <= dma_rdata_oob;
                     if (r_p2_b_rd_en && !(!USE_WGT_A64 && r_p2_p2_act) && !p2_b_freeze)
                         r_p2_b_rdata <= p2_rdata_final;
+                end
+                // Separate slice clears keep the 4:1 bank mux on the D path;
+                // a frozen response must not be cleared by the next request.
+                wire dma_capture = r_dma_b_rd_en && !dma_cap_frz;
+                for (mqz = 0; mqz < 4; mqz = mqz + 1) begin : g_dma_capture
+                    always @(posedge clk) begin
+                        if (dma_capture && dma_zero[mqz])
+                            r_dma_b_rdata[128*mqz +: 128] <= 128'd0;
+                        else if (dma_capture)
+                            r_dma_b_rdata[128*mqz +: 128] <= dma_b_raw[128*mqz +: 128];
+                    end
                 end
                 assign p0_b_rdata = r_comp_b_rdata;
                 assign p1_b_rdata = r_dma_b_rdata;

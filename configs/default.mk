@@ -3,7 +3,7 @@
 #
 # Single source of truth for all compile-time configuration knobs.
 # Select a preset via:   make <target> CONFIG=<preset>
-#   Presets in configs/: default | asic_default | zc706_perf | zc706_compact
+#   Presets in configs/: default | asic_default | zc706_perf | zc706_compact | ultra96_int8
 # Or pass a custom file: make <target> CONFIG=/path/to/custom.mk
 # Command-line arguments (e.g. PPU_LANES=8) always override preset values.
 
@@ -47,12 +47,16 @@ DMA_BUS_WIDTH  ?= 32
 # DMA_BUS_PROTO: 0 (Wishbone-B4) or 1 / axi4 (AXI4 Burst Master)
 DMA_BUS_PROTO  ?= 0
 
-# ─── 4. ZC706 FPGA SoC Target (soc/fpga) ───
+# ─── 4. ZC706 FPGA SoC Target (soc/fpga_zc706) ───
 ZC706_DMA_BUS_WIDTH ?= 128
 ZC706_DMA_PROTO     ?= axi4
 SYS_CLK_FREQ        ?= 100e6
 NPU_CLK_FREQ        ?= 80e6
 VIVADO_MAX_THREADS  ?= 4
+
+# ─── 4b. Ultra96-V2 FPGA SoC Target (soc/fpga_ultra96-v2) ───
+ULTRA96_DMA_BUS_WIDTH ?= 128
+ULTRA96_DMA_PROTO     ?= axi4
 
 # ─── 5. SoC Simulation & Firmware Scheduling (soc/sim, soc/firmware) ───
 # DDR_TIMING: 1 (realistic DDR4 timing model) or 0 (ideal zero-wait SRAM)

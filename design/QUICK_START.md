@@ -149,10 +149,10 @@ make -C rtl syn
 make -C rtl syn DMA_BUS_WIDTH=128 DMA_BUS_PROTO=1
 
 # 2. Xilinx 7-Series (xc7) 零黑盒真实器件映射综合（RAMB18E1/RAMB36E1 + LUTRAM + DSP48E1 + LUT6）
-make -C soc/fpga synth-xc7
+make -C soc/fpga_zc706 synth-xc7
 
 # 3. 生成 Xilinx ZC706 LiteX / Vivado 工程（无需本机安装 Vivado）
-make -C soc/fpga zc706-gen
+make -C soc/fpga_zc706 zc706-gen
 ```
 
 ---
@@ -196,4 +196,4 @@ npu_status_t st = npu_run_model(model_bin, ext_mem_base, io_buf_base);
 | 自主执行引擎 | `npu_cmdq` 硬件命令队列（单次 `CMDQ_START` 零 CPU 整网自治执行） |
 | 片上 Scratchpad | `172 KiB`（`160 KiB` 统一 `5x32 KiB` 弹性共享池 + `12 KiB PARAM`，`SYNTHESIS` 下为 16-Subbank 标准物理 SRAM，A 口只写且 `bank[4]` 与 `PARAM` 为纯 1W1R SDP） |
 | 外部总线规格 | `32-bit` Wishbone-B4 CSR 从口 + 参数化 `32/64/128-bit` 4-Outstanding `Wishbone-B4` 或 `AXI4` 突发 DMA 主口 |
-| 全芯片综合规模 | Yosys 通用综合：`47,632` cells（`32b WB`）/ `48,945` cells（`128b AXI4`），`$mul = 124`，`$div = 0`，`$mod = 0`，`$dlatch = 0`；Xilinx 7-Series 实测见 `soc/fpga/README_zc706_bringup.md` |
+| 全芯片综合规模 | Yosys 通用综合：`47,632` cells（`32b WB`）/ `48,945` cells（`128b AXI4`），`$mul = 124`，`$div = 0`，`$mod = 0`，`$dlatch = 0`；Xilinx 7-Series 实测见 `soc/fpga_zc706/README_zc706_bringup.md` |

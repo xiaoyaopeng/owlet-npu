@@ -301,11 +301,14 @@ module npu_csr #(
     // - TARGET_ASIC: compact 44-entry depth (slot*11 + w[5:2], 0 wasted entries,
     //   saves 2,560 FFs vs 64-deep array; replace with 4x 44x32 1R1W RF macros).
 `ifdef TARGET_FPGA_XILINX
+    // Xilinx FPGA: pack 4x64x32b super-descriptor table into 2 SDP RAMB36E2
+    // tiles (64-bit wide x 64 deep each) with 1-cycle synchronous lookahead,
+    // replacing 160 LUTRAMs with idle Block RAMs (ASIC keeps 44-entry RF).
     localparam SUPER_MEM_DEPTH = 64;
-    (* ram_style = "distributed" *) reg [DATA_W-1:0] r_super_mem_b0 [0:63];
-    (* ram_style = "distributed" *) reg [DATA_W-1:0] r_super_mem_b1 [0:63];
-    (* ram_style = "distributed" *) reg [DATA_W-1:0] r_super_mem_b2 [0:63];
-    (* ram_style = "distributed" *) reg [DATA_W-1:0] r_super_mem_b3 [0:63];
+    (* ram_style = "block" *) reg [63:0] r_super_mem_01 [0:63];
+    (* ram_style = "block" *) reg [63:0] r_super_mem_23 [0:63];
+    reg [63:0] super_ld_q01;
+    reg [63:0] super_ld_q23;
 `elsif TARGET_FPGA_ALTERA
     localparam SUPER_MEM_DEPTH = 64;
     (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b0 [0:63];
@@ -323,12 +326,21 @@ module npu_csr #(
     // synopsys translate_off
     integer sm_init_i;
     initial begin
+`ifdef TARGET_FPGA_XILINX
+        super_ld_q01 = 64'd0;
+        super_ld_q23 = 64'd0;
+        for (sm_init_i = 0; sm_init_i < SUPER_MEM_DEPTH; sm_init_i = sm_init_i + 1) begin
+            r_super_mem_01[sm_init_i] = 64'd0;
+            r_super_mem_23[sm_init_i] = 64'd0;
+        end
+`else
         for (sm_init_i = 0; sm_init_i < SUPER_MEM_DEPTH; sm_init_i = sm_init_i + 1) begin
             r_super_mem_b0[sm_init_i] = 32'd0;
             r_super_mem_b1[sm_init_i] = 32'd0;
             r_super_mem_b2[sm_init_i] = 32'd0;
             r_super_mem_b3[sm_init_i] = 32'd0;
         end
+`endif
     end
     // synopsys translate_on
     reg [DATA_W-1:0] r_super_slot0_dma_ctrl;
@@ -610,6 +622,28 @@ module npu_csr #(
                               && !r_super_frozen
                               && (r_super_ctrl[3] || r_super_ctrl[9:8] < 2'd3)
                               && (wr_addr[7:2] < 6'd44);
+`ifdef TARGET_FPGA_XILINX
+    wire [5:0]  super_wr_raddr     = {r_super_ctrl[9:8], wr_addr[7:4]};
+    wire [3:0]  super_ld_step_nxt  = (!super_ld_active || (r_eff_super_slot != ctrl_super_slot))
+                                   ? 4'd0 : (super_ld_step + 4'd1);
+    wire [5:0]  super_ld_raddr_nxt = {ctrl_super_slot, super_ld_step_nxt};
+
+    always @(posedge clk) begin
+        if (super_win_we) begin
+            if (wr_addr[3:2] == 2'd0) r_super_mem_01[super_wr_raddr][31: 0] <= wr_data;
+            if (wr_addr[3:2] == 2'd1) r_super_mem_01[super_wr_raddr][63:32] <= wr_data;
+            if (wr_addr[3:2] == 2'd2) r_super_mem_23[super_wr_raddr][31: 0] <= wr_data;
+            if (wr_addr[3:2] == 2'd3) r_super_mem_23[super_wr_raddr][63:32] <= wr_data;
+        end
+        super_ld_q01 <= r_super_mem_01[super_ld_raddr_nxt];
+        super_ld_q23 <= r_super_mem_23[super_ld_raddr_nxt];
+    end
+
+    wire [DATA_W-1:0] super_ld_d0 = super_ld_q01[31: 0];
+    wire [DATA_W-1:0] super_ld_d1 = super_ld_q01[63:32];
+    wire [DATA_W-1:0] super_ld_d2 = super_ld_q23[31: 0];
+    wire [DATA_W-1:0] super_ld_d3 = super_ld_q23[63:32];
+`else
 `ifdef TARGET_ASIC
     function [5:0] super_compact_addr;
         input [1:0] sl;
@@ -642,6 +676,7 @@ module npu_csr #(
     wire [DATA_W-1:0] super_ld_d1 = r_super_mem_b1[super_ld_raddr];
     wire [DATA_W-1:0] super_ld_d2 = r_super_mem_b2[super_ld_raddr];
     wire [DATA_W-1:0] super_ld_d3 = r_super_mem_b3[super_ld_raddr];
+`endif
 
     wire super_slot_mismatch = !r_eff_is_super || (r_eff_super_slot != ctrl_super_slot);
     wire super_need_ld       = super_mux && (super_slot_mismatch || r_super_dirty);
@@ -752,6 +787,15 @@ module npu_csr #(
                     super_ld_step        <= 4'd0;
                 end
             end else if (super_need_ld) begin
+`ifdef TARGET_FPGA_XILINX
+                // Cycle 0 of BRAM reload: super_ld_raddr_nxt={ctrl_super_slot,0}
+                // primes words 0..3 into super_ld_q01/q23 for step 0 next cycle.
+                r_eff_super_slot <= ctrl_super_slot;
+                r_eff_is_super   <= 1'b0;
+                r_super_dirty    <= 1'b0;
+                super_ld_active  <= 1'b1;
+                super_ld_step    <= 4'd0;
+`else
                 // Cycle 0 of reload: super_ld_step is already 0, so words 0..3
                 // are available on super_ld_d0..d3 immediately.
                 r_eff_desc[0]    <= super_ld_d0;
@@ -763,6 +807,7 @@ module npu_csr #(
                 r_super_dirty    <= 1'b0;
                 super_ld_active  <= 1'b1;
                 super_ld_step    <= 4'd1;
+`endif
             end
         end
     end

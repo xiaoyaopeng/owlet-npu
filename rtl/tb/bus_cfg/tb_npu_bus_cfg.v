@@ -139,6 +139,21 @@ module tb_npu_bus_cfg;
     assign m_axi_awready = !wr_active && !m_axi_bvalid && lfsr[1];
     assign m_axi_wready  = wr_active && lfsr[2];
 
+    // The synchronous write buffer must not advance while WREADY is low.
+    reg w_stalled;
+    reg [BUS_W+BUS_W/8:0] held_beat;
+    always @(posedge clk) begin
+        if (!rst_n)
+            w_stalled <= 1'b0;
+        else begin
+            if (w_stalled && (!m_axi_wvalid ||
+                {m_axi_wlast, m_axi_wstrb, m_axi_wdata} !== held_beat))
+                $fatal(1, "AXI W payload changed under backpressure");
+            w_stalled <= m_axi_wvalid && !m_axi_wready;
+            held_beat <= {m_axi_wlast, m_axi_wstrb, m_axi_wdata};
+        end
+    end
+
     wire ar_accept   = m_axi_arvalid && m_axi_arready;
     wire rd_finishes = rd_active && (!m_axi_rvalid || m_axi_rready) && m_axi_rvalid && m_axi_rlast;
     wire rd_pop_next = (!rd_active || rd_finishes) && (ar_f_cnt != 3'd0);
@@ -694,6 +709,113 @@ module tb_npu_bus_cfg;
         end
     endtask
 
+    // Exercise packed output slots, partial writes and the second INT16 beat.
+    // Distinct channel bias and pixel data catch both bank and slot swaps.
+    task run_packed_conv(input integer oc, input integer eb);
+        localparam integer IW = 'h8000, WW = 'h8800, PW = 'h9000, OW = 'h9800;
+        localparam integer PIX = 12, IC = 8;
+        integer slot, i, ch, k, pos, nw, expected, sample, mask;
+        reg [31:0] reference;
+        begin
+            slot = 8;
+            while (slot < oc*eb) slot = slot * 2;
+            nw = PIX*oc*eb/4;
+            mask = (1 << (8*eb)) - 1;
+            for (i = 0; i < PIX*IC*eb/4; i = i+1)
+                ext_mem[IW+i] = 0;
+            for (i = 0; i < PIX*IC; i = i+1) begin
+                pos = i*eb;
+                sample = (i%29 - 14) * (eb == 2 ? 521 : 1);
+                ext_mem[IW+pos/4] = ext_mem[IW+pos/4] | ((sample & mask) << (8*(pos%4)));
+            end
+            for (i = 0; i < IC*slot/4; i = i+1)
+                ext_mem[WW+i] = 0;
+            for (ch = 0; ch < oc; ch = ch+1) begin
+                pos = (ch%IC)*slot + ch*eb;
+                ext_mem[WW+pos/4] = ext_mem[WW+pos/4] | (1 << (8*(pos%4)));
+                ext_mem[PW+4*ch]   = 1;
+                ext_mem[PW+4*ch+1] = ((ch+1) << 16) | (ch%3);
+                ext_mem[PW+4*ch+2] = 0;
+                ext_mem[PW+4*ch+3] = 0;
+            end
+            for (i = -1; i <= nw; i = i+1)
+                ext_mem[OW+i] = 32'hdead_beef;
+
+            csr_write('h040, 0); csr_write('h14c, 1);
+            csr_write('h044, (1 << 16) | PIX); csr_write('h048, IC);
+            csr_write('h04c, (1 << 16) | PIX); csr_write('h050, oc);
+            csr_write('h054, 'h101); csr_write('h058, 'h101); csr_write('h05c, 0);
+            csr_write('h070, 0); csr_write('h074, 'h10001); csr_write('h078, 0);
+            csr_write('h07c, 'h10001); csr_write('h080, 1); csr_write('h084, IC);
+            csr_write('h088, PIX); csr_write('h08c, PIX*IC*eb/4);
+            csr_write('h090, (PIX << 16) | 1);
+            csr_write('h094, PIX); csr_write('h098, PIX);
+            csr_write('h09c, PIX); csr_write('h0a0, PIX);
+            csr_write('h100, IW*4); csr_write('h104, OW*4);
+            csr_write('h108, WW*4); csr_write('h10c, PW*4);
+            csr_write('h110, 0); csr_write('h114, 0); csr_write('h118, 0);
+            csr_write('h128, PIX*IC*eb); csr_write('h12c, IC*slot); csr_write('h130, nw*4);
+            csr_write('h180, eb == 2 ? 'he0 : 'h60); csr_write('h188, oc);
+            csr_write('h18c, eb == 2 ? 'h7fff : 'h7f80);
+            csr_write('h000, 1);
+            wait_npu_done();
+            for (i = 0; i < nw; i = i+1) begin
+                reference = 0;
+                for (k = 0; k < 4/eb; k = k+1) begin
+                    pos = i*4/eb + k;
+                    ch = pos % oc;
+                    sample = (((pos/oc)*IC + ch%IC)%29 - 14) * (eb == 2 ? 521 : 1);
+                    expected = sample + ch + 1 + ch%3;
+                    reference = reference | ((expected & mask) << (8*k*eb));
+                end
+                if (ext_mem[OW+i] !== reference)
+                    $fatal(1, "packed INT%0d C=%0d word %0d: got %h want %h",
+                           eb*8, oc, i, ext_mem[OW+i], reference);
+            end
+            if (ext_mem[OW-1] !== 32'hdead_beef || ext_mem[OW+nw] !== 32'hdead_beef)
+                $fatal(1, "packed output guard overwritten");
+        end
+    endtask
+
+    // Two adjacent INT16 2x2 windows. Include both signed extremes and
+    // arrange for the first and last taps to win on different lanes.
+    task run_signed_maxpool;
+        localparam integer IW = 'h8000, PW = 'h9000, OW = 'h9800;
+        integer i;
+        reg [31:0] expected;
+        begin
+            for (i = 0; i < 64; i = i+1) begin
+                ext_mem[IW+i] = 32'h8000_8000;
+                ext_mem[PW+i] = (i%4 == 0) ? 1 : 0;
+            end
+            for (i = 0; i < 8; i = i+1) begin
+                ext_mem[IW+i]    = 32'h7fff_8000;
+                ext_mem[IW+40+i] = 32'h8000_7fff;
+                ext_mem[IW+16+i] = 32'h8000_fffe;
+                ext_mem[IW+56+i] = 32'hffff_8000;
+            end
+            csr_write('h040, 3); csr_write('h044, 'h20004); csr_write('h048, 16);
+            csr_write('h04c, 'h10002); csr_write('h050, 16);
+            csr_write('h054, 'h202); csr_write('h058, 'h202); csr_write('h05c, 0);
+            csr_write('h060, 'h22220); csr_write('h070, 0); csr_write('h074, 'h10001);
+            csr_write('h078, 64 << 16); csr_write('h07c, 'h20002);
+            csr_write('h080, 4); csr_write('h084, 64);
+            csr_write('h088, 8); csr_write('h08c, 64); csr_write('h090, 'h20001);
+            csr_write('h094, 2); csr_write('h098, 2); csr_write('h09c, 2); csr_write('h0a0, 2);
+            csr_write('h100, IW*4); csr_write('h104, OW*4); csr_write('h10c, PW*4);
+            csr_write('h110, 0); csr_write('h114, 0); csr_write('h118, 0);
+            csr_write('h128, 256); csr_write('h12c, 0); csr_write('h130, 64);
+            csr_write('h180, 'he0); csr_write('h188, 16); csr_write('h18c, 'h7fff);
+            csr_write('h000, 1);
+            wait_npu_done();
+            for (i = 0; i < 16; i = i+1) begin
+                expected = i < 8 ? 32'h7fff_7fff : 32'hffff_fffe;
+                if (ext_mem[OW+i] !== expected)
+                    $fatal(1, "INT16 maxpool word %0d: got %h want %h", i, ext_mem[OW+i], expected);
+            end
+        end
+    endtask
+
     // Run 2-layer back-to-back autonomous Command Queue (npu_cmdq) over 8x16x8 = 1024B
     // (256 words = 64 beats @ 128b = 4 full 16-beat bursts -> exercises 4-outstanding AR
     // pipeline + CMDQ burst FIFO + dynamic PBC + IRQ_CMDQ_DONE with zero CPU intervention!)
@@ -867,6 +989,22 @@ module tb_npu_bus_cfg;
 
             // 4. 2x2 spatially tiled 2D NHWC LOAD & STORE with 40B/row (unaligned row pitch + border clip)
             run_tiled_2d_conv_test(32'h0001_2004, 32'h0001_3000, 32'h0001_4000, 32'h0001_500C);
+        end
+
+        if (`WGT_ALIGN_64B && `CH_ALIGN_4B) begin
+            run_packed_conv(4, 1);
+            run_packed_conv(8, 1);
+            run_packed_conv(12, 1);
+            run_packed_conv(24, 1);
+            run_packed_conv(48, 1);
+            if (`HAS_INT16) begin
+                run_packed_conv(8, 2);
+                run_packed_conv(12, 2);
+                run_packed_conv(24, 2);
+                run_packed_conv(40, 2);
+                run_packed_conv(64, 2);
+                run_signed_maxpool();
+            end
         end
 
         // 5. Autonomous 2-layer CMDQ + 4-Outstanding multi-burst DMA test (1024B = 4x16-beat bursts)

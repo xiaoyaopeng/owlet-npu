@@ -139,7 +139,7 @@ module npu_compute #(
     output reg                          act_wr_en,
     output reg  [ACT_ADDR_W-1:0]       act_wr_addr,
     output reg  [31:0]                  act_wr_data,
-    output reg  [63:0]                  act_wr_mask,
+    output wire [63:0]                  act_wr_mask,
     output reg  [`SRAM_B_WIDTH-1:0]     act_wr_wide,
 
     // ─── Parameter SRAM Port B (read-only, 512-bit = 4 channels / cycle) ───
@@ -1079,8 +1079,14 @@ module npu_compute #(
     wire signed [18:0] tile_org_w_s19 = external_origin_active
                                       ? {{2{external_origin_w[16]}}, external_origin_w}
                                       : $signed({3'd0, tile_ow_origin});
+`ifdef TARGET_FPGA_XILINX
+    // FPGA-only: map 19x4 tile origin stride multiplies to idle DSP48E2s
+    (* use_dsp = "yes" *) wire signed [27:0] org_h_sh_p28 = tile_org_h_s19 * $signed({1'b0, cfg_stride_h});
+    (* use_dsp = "yes" *) wire signed [27:0] org_w_sw_p28 = tile_org_w_s19 * $signed({1'b0, cfg_stride_w});
+`else
     (* use_dsp = "no" *) wire signed [27:0] org_h_sh_p28 = tile_org_h_s19 * $signed({1'b0, cfg_stride_h});
     (* use_dsp = "no" *) wire signed [27:0] org_w_sw_p28 = tile_org_w_s19 * $signed({1'b0, cfg_stride_w});
+`endif
     wire [15:0] giss_ch_bytes_w = (row_dw ? {9'd0, row_nch} : cfg_in_c) << (cfg_int16 ? 1 : 0);
     wire [4:0]  giss_max_1b_w   = (giss_ch_bytes_w <= 16'd7)  ? 5'd8
                                 : (giss_ch_bytes_w <= 16'd8)  ? 5'd7
@@ -1199,21 +1205,61 @@ module npu_compute #(
         end
     endgenerate
 
+    wire [2:0] pc_bg_sub_nxt_w = ({1'b0, bg_push_sub} + 4'd1 >= bg_push_tgt)
+                               ? 3'd0 : (bg_push_sub + 3'd1);
+    wire [2:0] pc_bg_rblk_nxt_w = (PPU_N == 8)
+                            ? ((!use_row)
+                               ? ((pool_vec_pix_cap[2] || (cfg_int16 && pool_vec_pix_cap[1])) ? {2'b00, pc_bg_sub_nxt_w[0]}
+                                  : (pool_vec_pix_cap[1] ? {1'b0, pc_bg_sub_nxt_w[1:0]} : pc_bg_sub_nxt_w))
+                               : ((row_pix_sh == 3'd0) ? pc_bg_sub_nxt_w
+                                  : (row_pix_sh == 3'd1) ? {1'b0, pc_bg_sub_nxt_w[1:0]}
+                                  : (row_pix_sh == 3'd2) ? {2'b00, pc_bg_sub_nxt_w[0]}
+                                                         : 3'd0))
+                            : {1'b0, ((!use_row)
+                               ? ((pool_vec_pix_cap[2] || (cfg_int16 && pool_vec_pix_cap[1])) ? 2'd0
+                                  : (pool_vec_pix_cap[1] ? {1'b0, pc_bg_sub_nxt_w[0]} : pc_bg_sub_nxt_w[1:0]))
+                               : ((row_pix_sh == 3'd0) ? pc_bg_sub_nxt_w[1:0]
+                                  : (row_pix_sh == 3'd1) ? {1'b0, pc_bg_sub_nxt_w[0]}
+                                                         : 2'd0))};
+    wire [6:0] pc_rv_nb7_w     = (PPU_N == 8) ? ((rsz_vec_nch + 7'd7) >> 3)
+                                              : ((rsz_vec_nch + 7'd15) >> 4);
+    wire [3:0] pc_rv_nb_w      = (pc_rv_nb7_w == 7'd0) ? 4'd1 : pc_rv_nb7_w[3:0];
+    wire [2:0] pc_rsz_sub_nxt_w = ({1'b0, vec_ppu_sub} + 4'd1 >= pc_rv_nb_w)
+                                ? 3'd0 : (vec_ppu_sub + 3'd1);
+    wire [2:0] pc_rblk_nxt_w   = bg_push_on               ? pc_bg_rblk_nxt_w
+                               : (state == S_RSZ_VEC_PPU) ? ((PPU_N == 8) ? pc_rsz_sub_nxt_w : {1'b0, pc_rsz_sub_nxt_w[1:0]})
+                                                          : 3'd0;
+    wire [2:0] pc_rcap_sub_nxt_w = (row_ppu && !row_drain && ppu_vout_w[0])
+                                 ? (({1'b0, row_cap_sub} + 4'd1 >= row_cap_tgt) ? 3'd0 : (row_cap_sub + 3'd1))
+                                 : row_cap_sub;
+    wire [2:0] pc_zp_sub_nxt_w = (PPU_N == 8)
+                               ? ((row_pix_sh == 3'd0) ? pc_rcap_sub_nxt_w
+                                  : (row_pix_sh == 3'd1) ? {1'b0, pc_rcap_sub_nxt_w[1:0]}
+                                  : (row_pix_sh == 3'd2) ? {2'b00, pc_rcap_sub_nxt_w[0]}
+                                                         : 3'd0)
+                               : {1'b0, pc_rcap_sub_nxt_w[1:0]};
+
     npu_param_cache #(
         .PC_W   (PC_W),
         .PPU_N  (PPU_N),
         .ZP_LSB (21),
         .ZP_W   (ZP_W)
     ) u_param_cache (
-        .clk         (clk),
-        .we          (pc_we_w && !stall),
-        .wgrp        (pc_wgrp_w),
-        .wdata_flat  (pc_wd_flat_w),
-        .rblk        (pc_rblk_w),
-        .rdup8       (pc_rdup8_w),
-        .zp_cap_sub  (pc_zp_sub_w),
-        .rdata_flat  (pc_rd_flat_w),
-        .zp_cap_flat (pc_zp_cap_flat_w)
+        .clk            (clk),
+        .stall          (stall),
+        .we             (pc_we_w && !stall),
+        .wgrp           (pc_wgrp_w),
+        .wdata_flat     (pc_wd_flat_w),
+        .rblk           (pc_rblk_w),
+        .rblk_nxt       (pc_rblk_nxt_w),
+        .rdup8          (pc_rdup8_w),
+        // Row packing is stable before the first push. Non-row cache users
+        // (pool, resize and streaming DW) always read the native rows.
+        .rdup8_nxt      (use_row && (row_pix_sh == 3'd3)),
+        .zp_cap_sub     (pc_zp_sub_w),
+        .zp_cap_sub_nxt (pc_zp_sub_nxt_w),
+        .rdata_flat     (pc_rd_flat_w),
+        .zp_cap_flat    (pc_zp_cap_flat_w)
     );
 
     // ─── Banked Row Memories (64 independent single-write-port banks) ───
@@ -1461,21 +1507,31 @@ module npu_compute #(
     wire [511:0] act_aln_w      = (`CH_ALIGN_4B != 0)
                                 ? rotl512_w(act_rd_data, act_rot_b_pre[5:2])
                                 : rotl512_b(act_rd_data, act_rot_b);
+    // Hoist zero-point padding onto the 512-bit beat BEFORE 64x16b sign-extension
+    // (shared by avec_bram and abuf_bram; removes duplicate 512b + 1,024b pad muxes
+    // on both FPGA and ASIC with zero cycle or functional change).
+    wire [511:0] act_pad512_w;
     wire signed [DATA_W-1:0] act_pad_val_w;
     generate
         if (HAS_INT16 != 0) begin : g_pad_i16
-            assign act_pad_val_w = cfg_int16
-                ? $signed(cfg_in_zp) : {{8{cfg_in_zp[7]}}, cfg_in_zp[7:0]};
+            assign act_pad512_w  = cfg_int16 ? {32{cfg_in_zp}} : {64{cfg_in_zp[7:0]}};
+            assign act_pad_val_w = cfg_int16 ? $signed(cfg_in_zp) : {{8{cfg_in_zp[7]}}, cfg_in_zp[7:0]};
         end else begin : g_pad_i8
+            assign act_pad512_w  = {64{cfg_in_zp[7:0]}};
             assign act_pad_val_w = $signed(cfg_in_zp[7:0]);
         end
     endgenerate
+    wire [511:0] act_beat_w = ga_f_pad[4] ? act_pad512_w : act_aln_w;
 
     wire [ROW_N-1:0]         wrow_we_vec_w;
     wire signed [DATA_W-1:0] wrow_wd_vec_w [0:ROW_N-1];
     wire [ROW_N-1:0]         avec_we_vec_w;
     wire signed [DATA_W-1:0] avec_wd_vec_w [0:ROW_N-1];
     wire [5:0]               wrow_wa_lo_w = dw_wgt_we_w ? dw_cnt[5:0] : wrow_wr_k_w;
+    // Shared range endpoints (2x 7-bit adders replace 128 per-lane subtractors+CARRY8s
+    // across both FPGA and ASIC with identical bit-exact write masks).
+    wire [6:0]               wrow_wr_end_w = wrow_wr_c0_w + wrow_wr_nch_w;
+    wire [6:0]               gs_end_w      = {1'b0, gs_dst0_w[5:0]} + gs_take_el_w;
 
     genvar gb;
     generate
@@ -1486,17 +1542,20 @@ module npu_compute #(
                 assign wrow_din_w = cfg_int16
                     ? $signed(wgt_aln_w[16*gb[4:0] +: 16])
                     : {{8{wgt_aln_w[8*gb + 7]}}, wgt_aln_w[8*gb +: 8]};
-                assign act_din_w  = ga_f_pad[4]
-                    ? act_pad_val_w
-                    : (cfg_int16
-                        ? $signed(act_aln_w[16*gb[4:0] +: 16])
-                        : {{8{act_aln_w[8*gb + 7]}}, act_aln_w[8*gb +: 8]});
+                assign act_din_w  = cfg_int16
+                    ? $signed(act_beat_w[16*gb[4:0] +: 16])
+                    : {{8{act_beat_w[8*gb + 7]}}, act_beat_w[8*gb +: 8]};
             end else begin : g_lane_din_i8
                 assign wrow_din_w = $signed(wgt_aln_w[8*gb +: 8]);
-                assign act_din_w  = ga_f_pad[4] ? act_pad_val_w : $signed(act_aln_w[8*gb +: 8]);
+                assign act_din_w  = $signed(act_beat_w[8*gb +: 8]);
             end
-            wire [5:0] act_rel_w = gb[5:0] - gs_dst0_w[5:0];
-            wire       act_hit_w = ({1'b0, act_rel_w} < gs_take_el_w);
+            /* verilator lint_off CMPCONST */
+            wire act_ge_start_l = (gb[5:0] >= gs_dst0_w[5:0]);
+            wire act_lt_end_l   = (gb[5:0] <  gs_end_w[5:0]);
+            /* verilator lint_on CMPCONST */
+            wire act_hit_w      = gs_take_el_w[6] ? 1'b1
+                                : gs_end_w[6]     ? (act_ge_start_l || act_lt_end_l)
+                                                  : (act_ge_start_l && act_lt_end_l);
 
             // Unified single-write-port mux (hoisted outside always so synthesis
             // infers 1W1R instead of 3x replicated multi-write-port RAM on lanes 0..31).
@@ -1504,7 +1563,7 @@ module npu_compute #(
                               && (gb[2:0] == dw_ch_idx[2:0]) && (gb[4:3] == dw_cnt[7:6]);
             wire wrow_rg_hit_l = wrow_we_any_w && !dw_wgt_we_w
                               && (gb[6:0] >= wrow_wr_c0_w)
-                              && ((gb[6:0] - wrow_wr_c0_w) < wrow_wr_nch_w);
+                              && (gb[6:0] <  wrow_wr_end_w);
             assign wrow_we_vec_w[gb] = wrow_dw_hit_l || wrow_rg_hit_l;
             assign wrow_wd_vec_w[gb] = ((gb < 32) && dw_wgt_we_w) ? dw_wgt_val_w : wrow_din_w;
             assign avec_we_vec_w[gb] = ga_smp_en_w && row_dw && act_hit_w;
@@ -1527,7 +1586,7 @@ module npu_compute #(
                                      abuf_mem[abuf_rd_a_grp[gb[5:3]][1]], abuf_mem[abuf_rd_a_grp[gb[5:3]][0]] };
 
             wire [5:0]  wrow_wa_l      = (gb < 32) ? wrow_wa_lo_w : wrow_wr_k_w;
-            wire [10:0] abuf_wr_full_w = gs_dst0_w + {5'd0, act_rel_w};
+            wire [4:0]  abuf_wr_row_w  = gs_dst0_w[10:6] + {4'd0, !act_ge_start_l};
 
             always @(posedge clk) begin
                 if (!stall && wrow_we_vec_w[gb])
@@ -1542,7 +1601,7 @@ module npu_compute #(
             always @(posedge clk) begin
                 if (!stall && ga_smp_en_w && !row_dw) begin
                     if (act_hit_w)
-                        abuf_mem[abuf_wr_full_w[10:6]] <= act_din_w;
+                        abuf_mem[abuf_wr_row_w] <= act_din_w;
                 end
             end
 `endif
@@ -1977,16 +2036,11 @@ module npu_compute #(
                 wire signed [15:0] m_vb16 = cfg_int16
                     ? $signed(av_b16_4w[16*ml +: 16])
                     : $signed({{8{av_b8_4w[8*ml + 7]}}, av_b8_4w[8*ml +: 8]});
-                wire signed [17:0] m_da18 = $signed({{2{m_va16[15]}}, m_va16})
-                                          - $signed({{2{mul_zp_a[15]}}, mul_zp_a});
-                wire signed [17:0] m_db18 = $signed({{2{m_vb16[15]}}, m_vb16})
-                                          - $signed({{2{mul_zp_b[15]}}, mul_zp_b});
-                wire signed [16:0] m_da17 = (m_da18 > 18'sd65535)  ? 17'sd65535
-                                          : (m_da18 < -18'sd65536) ? -17'sd65536 : m_da18[16:0];
-                wire signed [16:0] m_db17 = (m_db18 > 18'sd65535)  ? 17'sd65535
-                                          : (m_db18 < -18'sd65536) ? -17'sd65536 : m_db18[16:0];
-                assign add_def_a_w[ml] = m_da17;
-                assign add_def_b_w[ml] = m_db17;
+                // The difference of two signed 16-bit values fits in 17 bits.
+                assign add_def_a_w[ml] = $signed({m_va16[15], m_va16})
+                                       - $signed({mul_zp_a[15], mul_zp_a});
+                assign add_def_b_w[ml] = $signed({m_vb16[15], m_vb16})
+                                       - $signed({mul_zp_b[15], mul_zp_b});
             end else begin : g_mul_ops_i8
                 wire signed [7:0] m_va8 = $signed(av_a8_4w[8*ml +: 8]);
                 wire signed [7:0] m_vb8 = $signed(av_b8_4w[8*ml +: 8]);
@@ -2221,8 +2275,9 @@ module npu_compute #(
     wire [3:0]  pv_snap_nb_w  = (pv_snap_nb9_w == 9'd0) ? 4'd1 : pv_snap_nb9_w[3:0];
     wire signed [PV_W-1:0]    pv_init_acc_lo_w = (HAS_INT16 != 0) ? -16'sd32768 : -8'sd128;
     wire signed [PV_HI_W-1:0] pv_init_acc_hi_w = -8'sd128;
-    wire signed [PV_W-1:0]    pv_next_acc_lo_w [0:31];
-    wire signed [PV_HI_W-1:0] pv_next_acc_hi_w [0:31];
+    wire [63:0] pv_take;
+    wire signed [PV_W-1:0]    pv_sample_lo [0:31];
+    wire signed [PV_HI_W-1:0] pv_sample_hi [0:31];
     generate
         genvar pvl;
         for (pvl = 0; pvl < `MAC_LANES; pvl = pvl + 1) begin : g_pv_acc
@@ -2245,9 +2300,17 @@ module npu_compute #(
                         : act_rd_data[16*pvl[4:0] +: 16];
                     wire signed [15:0]      pv_val16 = cfg_int16
                         ? $signed(pv_h16) : $signed({{8{pv_b8[7]}}, pv_b8});
+`ifdef TARGET_FPGA_XILINX
+                    // The sign of a widened difference implements strict
+                    // signed comparison, including -32768 vs +32767.
+                    (* use_dsp = "yes" *) wire signed [16:0] pv_diff;
+                    assign pv_diff = $signed(pv_acc_lo[pvl]) - pv_val16;
+                    wire pv_gt = pv_diff[16];
+`else
                     wire                    pv_gt    = (pv_val16 > pv_acc_lo[pvl]);
-                    assign pv_next_acc_lo_w[pvl] = (!pv_f_oob[4] && pv_pen && pv_gt)
-                        ? pv_val16 : pv_acc_lo[pvl];
+`endif
+                    assign pv_take[pvl] = !pv_f_oob[4] && pv_pen && pv_gt;
+                    assign pv_sample_lo[pvl] = pv_val16;
                 end else begin : g_pv_lo_i8
                     wire                    pv_pen  = pool_vec_multi
                         ? (pool_vec_pix_cap[2] ? (pv_f_pix[4] == {1'b0, pvl[5:4]})
@@ -2255,8 +2318,8 @@ module npu_compute #(
                         : 1'b1;
                     wire signed [7:0]       pv_val8 = $signed(pv_b8);
                     wire                    pv_gt   = (pv_val8 > pv_acc_lo[pvl]);
-                    assign pv_next_acc_lo_w[pvl] = (!pv_f_oob[4] && pv_pen && pv_gt)
-                        ? pv_val8 : pv_acc_lo[pvl];
+                    assign pv_take[pvl] = !pv_f_oob[4] && pv_pen && pv_gt;
+                    assign pv_sample_lo[pvl] = pv_val8;
                 end
             end else begin : g_pv_hi
                 // Lanes 32..63 are INT8-only (never read in INT16): 8-bit MaxPool compare.
@@ -2266,8 +2329,8 @@ module npu_compute #(
                     : !cfg_int16;
                 wire signed [7:0]          pv_val8 = $signed(pv_b8);
                 wire                       pv_gt   = (pv_val8 > pv_acc_hi[pvl-32]);
-                assign pv_next_acc_hi_w[pvl-32] = (!pv_f_oob[4] && pv_pen && pv_gt)
-                    ? pv_val8 : pv_acc_hi[pvl-32];
+                assign pv_take[pvl] = !pv_f_oob[4] && pv_pen && pv_gt;
+                assign pv_sample_hi[pvl-32] = pv_val8;
             end
         end
     endgenerate
@@ -2279,6 +2342,10 @@ module npu_compute #(
 
     // 1-LUT6-level thermometer mask: bit i is 1 iff i < n (replaces 64-bit
     // ((64'h1 << n) - 64'h1) which synthesized a 16-deep CARRY4 subtractor).
+    // All writeback masks are contiguous. Register the interval once and
+    // expand after selection, preserving byte tails and unaligned DW starts.
+    reg [1:0] wr_first_byte;
+    reg [6:0] wr_end_byte;
     function [63:0] mask64_lt;
         input [6:0] n;
         integer mi;
@@ -2287,6 +2354,8 @@ module npu_compute #(
                 mask64_lt[mi] = (mi[6:0] < n);
         end
     endfunction
+    assign act_wr_mask = mask64_lt(wr_end_byte) & {{61{1'b1}},
+                          wr_first_byte <= 2'd2, wr_first_byte <= 2'd1, wr_first_byte == 2'd0};
 
     // ─── Dedicated 64-lane 3-Stage Pipelined MAC Datapath & Unified racc / racc_sh ───
     // Stage M0 (row_mac_fire_w): RAMD32/mux -> m_act_r / m_wgt_r (DSP48E1 AREG/BREG)
@@ -2336,8 +2405,13 @@ module npu_compute #(
                                     (cfg_int16 ? abuf_rd_koff_w[4:2] : abuf_rd_koff_w[5:3]) };
 
     wire        abuf_wr_en_w    = ga_smp_en_w && !row_dw;
-    wire [5:0]  abuf_wr_off0_w  = act_rot_b_base;
-    wire [6:0]  abuf_wr_nb_w    = cfg_int16 ? {gs_take_el_w[5:0], 1'b0} : gs_take_el_w;
+    // S2 gathers whole words: C, the slice boundaries and the 64-byte
+    // continuation step are word-aligned. Share each four-byte write enable.
+    wire [5:0]  abuf_wr_off0_w  = (`CH_ALIGN_4B != 0) ? {act_rot_b_base[5:2], 2'b00}
+                                                       : act_rot_b_base;
+    wire [6:0]  abuf_take_b_w   = cfg_int16 ? {gs_take_el_w[5:0], 1'b0} : gs_take_el_w;
+    wire [6:0]  abuf_wr_nb_w    = (`CH_ALIGN_4B != 0) ? {abuf_take_b_w[6:2], 2'b00}
+                                                       : abuf_take_b_w;
     wire [6:0]  abuf_wr_end_w   = {1'b0, abuf_wr_off0_w} + abuf_wr_nb_w;
 
     wire        abuf_b0_par_w   = cfg_int16 ? gs_dst0_w[5] : gs_dst0_w[6];
@@ -2356,17 +2430,13 @@ module npu_compute #(
     wire        abuf_s0_bank_w  = abuf_b0_par_w ? abuf_b1_bank_w : abuf_b0_bank_w;
     wire [2:0]  abuf_s0_pb_w    = abuf_b0_par_w ? abuf_b1_pb_w   : abuf_b0_pb_w;
     wire        abuf_s0_u6_w    = abuf_b0_par_w ? abuf_b1_u6_w   : abuf_b0_u6_w;
-    wire        abuf_s0_sh_w    = abuf_b0_par_w && abuf_b1_pbinc_w;
+    // A 128-element boundary always goes from odd to even parity.
+    // Set 1 therefore stays in block 0's pixel bank, even on a split.
+    wire        abuf_s0_sh_w    = abuf_b1_pbinc_w;
 
-    wire        abuf_s1_bank_w  = abuf_b0_par_w ? abuf_b0_bank_w : abuf_b1_bank_w;
-    wire [2:0]  abuf_s1_pb_w    = abuf_b0_par_w ? abuf_b0_pb_w   : abuf_b1_pb_w;
-    wire        abuf_s1_u6_w    = abuf_b0_par_w ? abuf_b0_u6_w   : abuf_b1_u6_w;
-    wire        abuf_s1_sh_w    = (!abuf_b0_par_w) && abuf_b1_pbinc_w;
-
-    // rot_blk0 already has chunks rotated left by b0_pb inside rotl512_b above!
-    wire [511:0] abuf_rot0_w    = ga_f_pad[4]
-        ? (cfg_int16 ? {32{cfg_in_zp}} : {64{cfg_in_zp[7:0]}})
-        : act_aln_w;
+    // rot_blk0 already has chunks rotated left by b0_pb inside rotl512_b above;
+    // reuses shared 512-bit pad-muxed act_beat_w (zero duplicate 512b pad mux).
+    wire [511:0] abuf_rot0_w    = act_beat_w;
 
     wire [7:0]  abuf_bwe_blk0_w [0:7];
     wire [7:0]  abuf_bwe_blk1_w [0:7];
@@ -2394,13 +2464,13 @@ module npu_compute #(
         for (gm_ab = 0; gm_ab < 8; gm_ab = gm_ab + 1) begin : g_abuf_bram
             localparam [2:0] PREV_M = gm_ab[2:0] - 3'd1;
             wire [2:0]  c_s0_w     = gm_ab[2:0] - abuf_s0_pb_w;
-            wire [2:0]  c_s1_w     = gm_ab[2:0] - abuf_s1_pb_w;
+            wire [2:0]  c_s1_w     = gm_ab[2:0] - abuf_b0_pb_w;
             wire [4:0]  waddr_s0_w = {abuf_s0_bank_w, abuf_s0_u6_w, c_s0_w};
-            wire [4:0]  waddr_s1_w = {abuf_s1_bank_w, abuf_s1_u6_w, c_s1_w};
+            wire [4:0]  waddr_s1_w = {abuf_b0_bank_w, abuf_b0_u6_w, c_s1_w};
             wire [7:0]  bwe_s0_w   = abuf_b0_par_w ? abuf_bwe_blk1_w[c_s0_w] : abuf_bwe_blk0_w[c_s0_w];
             wire [7:0]  bwe_s1_w   = abuf_b0_par_w ? abuf_bwe_blk0_w[c_s1_w] : abuf_bwe_blk1_w[c_s1_w];
             wire [63:0] wdata_s0_w = abuf_s0_sh_w ? abuf_rot0_w[64*PREV_M +: 64] : abuf_rot0_w[64*gm_ab +: 64];
-            wire [63:0] wdata_s1_w = abuf_s1_sh_w ? abuf_rot0_w[64*PREV_M +: 64] : abuf_rot0_w[64*gm_ab +: 64];
+            wire [63:0] wdata_s1_w = abuf_rot0_w[64*gm_ab +: 64];
 
             (* ram_style = "block" *) reg [63:0] bram_s0 [0:31];
             (* ram_style = "block" *) reg [63:0] bram_s1 [0:31];
@@ -2525,12 +2595,16 @@ module npu_compute #(
                 assign m_acc_clr_l = pv_avg_s2_vld ? pv_avg_s2_clr : mac_s2_clr;
             end
 
-            // 1-bit registered non-zero flag (row-engine perf counter only; decoupled from Pool/DW)
-            reg m_act_nz_l_r;
-            always @(posedge clk)
-                if (!stall)
-                    m_act_nz_l_r <= (row_m_act_l != {DATA_W{1'b0}});
-            assign row_nz_bmp_w[gl_acc] = lane_act_l && m_act_nz_l_r;
+            // 1-bit registered non-zero flag (optional perf counter only; decoupled from Pool/DW)
+            if (`HAS_PERF_NZ != 0) begin : g_perf_nz
+                reg m_act_nz_l_r;
+                always @(posedge clk)
+                    if (!stall)
+                        m_act_nz_l_r <= (row_m_act_l != {DATA_W{1'b0}});
+                assign row_nz_bmp_w[gl_acc] = lane_act_l && m_act_nz_l_r;
+            end else begin : g_perf_nz_off
+                assign row_nz_bmp_w[gl_acc] = 1'b0;
+            end
 
             // Pure 3-stage DSP48E1 MACC template (AREG/BREG + MREG + 44-bit PREG):
             // zero external writers (Vector Pool decoupled into pv_acc) and no reset,
@@ -2565,32 +2639,31 @@ module npu_compute #(
             // Decoupled shadows:
             //   - racc_sh (64x44b) captures ONLY DSP48E2 racc_w (Conv/DW/FC/SumPool) -> 0 LUTs under CH_ALIGN_4B=1
             //   - pv_sh (32x16b + 32x8b = 768b) captures MaxPool/AvgPool -> cuts ~2,000+ upper-bit mux LUTs
-            wire pv_acc_we_l = pv_racc_acc_w || pv_racc_clr_w
+            // Hold a losing MaxPool sample with CE. On the final tap the
+            // shadow sees the winning sample while the accumulator clears.
+            wire pv_acc_we_l = (pv_racc_acc_w && pv_take[gl_acc])
                             || (pv_div_step_w && div_hit_l);
+            wire pv_snap_take_l = pv_smp_snap_w && pv_take[gl_acc];
             if (gl_acc < 32) begin : g_pv_reg_lo
-                wire signed [PV_W-1:0] pv_acc_nxt_l = pv_racc_acc_w ? pv_next_acc_lo_w[gl_acc]
-                                                    : pv_racc_clr_w ? pv_init_acc_lo_w
-                                                                    : pd_s4_res[PV_W-1:0];
                 always @(posedge clk) begin
                     if (!stall) begin
-                        if (pv_acc_we_l)
-                            pv_acc_lo[gl_acc] <= pv_acc_nxt_l;
+                        if (pv_racc_clr_w)
+                            pv_acc_lo[gl_acc] <= pv_init_acc_lo_w;
+                        else if (pv_acc_we_l)
+                            pv_acc_lo[gl_acc] <= pv_racc_acc_w ? pv_sample_lo[gl_acc] : pd_s4_res[PV_W-1:0];
                         if (pv_sh_we_w)
-                            pv_sh_lo[gl_acc] <= pv_smp_snap_w ? pv_next_acc_lo_w[gl_acc]
-                                                              : pv_acc_lo[gl_acc];
+                            pv_sh_lo[gl_acc] <= pv_snap_take_l ? pv_sample_lo[gl_acc] : pv_acc_lo[gl_acc];
                     end
                 end
             end else begin : g_pv_reg_hi
-                wire signed [PV_HI_W-1:0] pv_acc_nxt_l = pv_racc_acc_w ? pv_next_acc_hi_w[gl_acc-32]
-                                                       : pv_racc_clr_w ? pv_init_acc_hi_w
-                                                                       : pd_s4_res[PV_HI_W-1:0];
                 always @(posedge clk) begin
                     if (!stall) begin
-                        if (pv_acc_we_l)
-                            pv_acc_hi[gl_acc-32] <= pv_acc_nxt_l;
+                        if (pv_racc_clr_w)
+                            pv_acc_hi[gl_acc-32] <= pv_init_acc_hi_w;
+                        else if (pv_acc_we_l)
+                            pv_acc_hi[gl_acc-32] <= pv_racc_acc_w ? pv_sample_hi[gl_acc-32] : pd_s4_res[PV_HI_W-1:0];
                         if (pv_sh_we_w)
-                            pv_sh_hi[gl_acc-32] <= pv_smp_snap_w ? pv_next_acc_hi_w[gl_acc-32]
-                                                                 : pv_acc_hi[gl_acc-32];
+                            pv_sh_hi[gl_acc-32] <= pv_snap_take_l ? pv_sample_hi[gl_acc-32] : pv_acc_hi[gl_acc-32];
                     end
                 end
             end
@@ -2770,23 +2843,6 @@ module npu_compute #(
         end
     endfunction
 
-    // S2 (CH_ALIGN_4B=1): 5-stage 1024->512-bit word right-shifter (drops 1B/2B stages)
-    function [511:0] shr1024to512_w;
-        input [1023:0] din;
-        input [4:0]    sh;
-        reg [991:0] s4;
-        reg [735:0] s3;
-        reg [607:0] s2;
-        reg [543:0] s1;
-        begin
-            s4 = sh[4] ? {480'd0, din[1023:512]} : din[991:0];
-            s3 = sh[3] ? s4[991:256]             : s4[735:0];
-            s2 = sh[2] ? s3[735:128]             : s3[607:0];
-            s1 = sh[1] ? s2[607:64]              : s2[543:0];
-            shr1024to512_w = sh[0] ? s1[543:32]  : s1[511:0];
-        end
-    endfunction
-
     // Pure INT8 512->512-bit right-shifters (eliminates 512 FFs + top shift stage)
     function [511:0] shr512to512_b;
         input [511:0] din;
@@ -2802,18 +2858,6 @@ module npu_compute #(
         end
     endfunction
 
-    function [511:0] shr512to512_w;
-        input [511:0] din;
-        input [3:0]   sh;
-        reg [511:0] s3, s2, s1;
-        begin
-            s3 = sh[3] ? {256'd0, din[511:256]} : din;
-            s2 = sh[2] ? {128'd0, s3[511:128]}  : s3;
-            s1 = sh[1] ? { 64'd0, s2[511:64]}   : s2;
-            shr512to512_w = sh[0] ? {32'd0, s1[511:32]} : s1;
-        end
-    endfunction
-
     wire [8:0]   obuf_snbytes_w = cfg_int16 ? ({2'd0, ppu_nch} << 1) : {2'd0, ppu_nch};
     wire [6:0]   ppu_slot_bytes_w = (row_pix_sh == 3'd1) ? (cfg_int16 ? 7'd64 : 7'd32)
                                   : (row_pix_sh == 3'd2) ? (cfg_int16 ? 7'd32 : 7'd16)
@@ -2822,14 +2866,24 @@ module npu_compute #(
     wire [6:0]   obuf_rsh_w     = row_scatter ? scatter_srcb_r : ob_i[6:0];
     wire [511:0] obuf_sh512_w;
     generate
-        if (HAS_INT16 != 0) begin : g_obuf_sh_i16
-            assign obuf_sh512_w = (`CH_ALIGN_4B != 0)
-                                ? shr1024to512_w(obuf, obuf_rsh_w[6:2])
-                                : shr1024to512_b(obuf, obuf_rsh_w);
+        if (`CH_ALIGN_4B != 0) begin : g_obuf_slots
+            // Scatter addresses are multiples of the power-of-two pixel slot
+            // (8/16/32/64 B), plus 64 B for the second INT16 beat. Selecting
+            // a smaller slot only changes the low bytes enabled by act_wr_mask.
+            wire [511:0] beat;
+            if (HAS_INT16 != 0) begin : g_two_beats
+                assign beat = scatter_srcb_r[6] ? obuf[1023:512] : obuf[511:0];
+            end else begin : g_one_beat
+                assign beat = obuf[511:0];
+            end
+            wire [255:0] half = scatter_srcb_r[5] ? beat[511:256] : beat[255:0];
+            wire [127:0] quad = scatter_srcb_r[4] ? half[255:128] : half[127:0];
+            wire [63:0] slot8 = scatter_srcb_r[3] ? quad[127:64] : quad[63:0];
+            assign obuf_sh512_w = {beat[511:256], half[255:128], quad[127:64], slot8};
+        end else if (HAS_INT16 != 0) begin : g_obuf_sh_i16
+            assign obuf_sh512_w = shr1024to512_b(obuf, obuf_rsh_w);
         end else begin : g_obuf_sh_i8
-            assign obuf_sh512_w = (`CH_ALIGN_4B != 0)
-                                ? shr512to512_w(obuf, obuf_rsh_w[5:2])
-                                : shr512to512_b(obuf, obuf_rsh_w[5:0]);
+            assign obuf_sh512_w = shr512to512_b(obuf, obuf_rsh_w[5:0]);
         end
     endgenerate
 
@@ -3481,7 +3535,8 @@ module npu_compute #(
             act_wr_en   <= 1'b0;
             act_wr_addr <= 0;
             act_wr_data <= 32'd0;
-            act_wr_mask <= 64'd0;
+            wr_first_byte <= 2'd0;
+            wr_end_byte   <= 7'd0;
             param_rd_en <= 1'b0;
             param_rd_addr <= 0;
             ppu_acc_in   <= 0;
@@ -3823,7 +3878,8 @@ module npu_compute #(
             act_rd_en   <= 1'b0;
             act_rd_ofm  <= 1'b0;
             act_wr_en   <= 1'b0;
-            act_wr_mask <= 64'd0;
+            wr_first_byte <= 2'd0;
+            wr_end_byte   <= 7'd0;
             mac1d_fire  <= 1'b0;
             param_rd_en <= 1'b0;
             ppu_in_valid <= 1'b0;
@@ -5727,7 +5783,8 @@ module npu_compute #(
                             nbytes   = cfg_int16 ? {dw_nch, 1'b0} : {1'b0, dw_nch};
                             act_wr_en   <= 1'b1;
                             act_wr_addr <= out_base + boff[ACT_ADDR_W+1:2];
-                            act_wr_mask <= mask64_lt({1'b0, nbytes}) << dw_boff_lo2_w;
+                            wr_first_byte <= dw_boff_lo2_w;
+                            wr_end_byte   <= {1'b0, nbytes} + {5'd0, dw_boff_lo2_w};
                         end
                         dw_kdone   <= 1'b0;
                         dw_a0_vld  <= 1'b0; dw_a1_vld  <= 1'b0;
@@ -6409,9 +6466,7 @@ module npu_compute #(
                 act_wr_en   <= 1'b1;
                 act_wr_addr <= (ch_step_mode ? out_base : (out_base - cfg_out_base))
                              + byte_off[ACT_ADDR_W+1:2];
-                act_wr_mask <= (wb_nbytes >= 8'd64)
-                             ? 64'hFFFF_FFFF_FFFF_FFFF
-                             : mask64_lt(wb_nbytes[6:0]);
+                wr_end_byte <= (wb_nbytes >= 8'd64) ? 7'd64 : wb_nbytes[6:0];
                 if (add_pf_ready) begin
                     // Zero-bubble steady-state loop: next chunk is already in add_vec_a/b!
                     add_pf_ready      <= 1'b0;
@@ -6708,9 +6763,7 @@ module npu_compute #(
                 // act_wr_wide <= obuf[511:0] is driven by g_obuf_wb (already packed bytes).
                 act_wr_en   <= 1'b1;
                 act_wr_addr <= out_base + byte_off[ACT_ADDR_W+1:2];
-                act_wr_mask <= (wb_nbytes >= 8'd64)
-                             ? 64'hFFFF_FFFF_FFFF_FFFF
-                             : mask64_lt(wb_nbytes[6:0]);
+                wr_end_byte <= (wb_nbytes >= 8'd64) ? 7'd64 : wb_nbytes[6:0];
                 if (rsz_pf_ready) begin
                     rsz_pf_ready  <= 1'b0;
                     if (rsz_ow + 16'd1 >= out_tile_w) begin
@@ -7097,7 +7150,7 @@ module npu_compute #(
                     act_wr_en   <= 1'b1;
                     act_wr_addr <= rsz_wb_addr;
                     act_wr_data <= wb_sc_merged_w;
-                    act_wr_mask <= 64'hF;
+                    wr_end_byte <= 7'd4;
                     state <= S_RESIZE_PIX_NEXT;
                 end
                 default: rsz_wb_phase <= 2'd0;
@@ -7202,10 +7255,7 @@ module npu_compute #(
                     act_wr_en   <= 1'b1;
                     act_wr_addr <= out_base + byte_off[ACT_ADDR_W+1:2];
                     act_wr_data <= obuf_merged_lo_w[31:0];
-                    if (!q_bch[6])
-                        act_wr_mask <= mask64_lt(q_bch);
-                    else
-                        act_wr_mask <= 64'hFFFF_FFFF_FFFF_FFFF;
+                    wr_end_byte <= q_bch;
                     vec_cap_sub <= 3'd0;
                     pv_q_rptr   <= pv_q_rptr + 2'd1;
                 end
@@ -7239,10 +7289,7 @@ module npu_compute #(
                         act_wr_en   <= 1'b1;
                         act_wr_addr <= out_base + cbbase[ACT_ADDR_W+1:2];
                         act_wr_data <= obuf_merged_lo_w[31:0];
-                        if (cnbytes >= 9'd64)
-                            act_wr_mask <= 64'hFFFF_FFFF_FFFF_FFFF;
-                        else
-                            act_wr_mask <= mask64_lt(cnbytes[6:0]);
+                        wr_end_byte <= cnbytes[6:0];
                         pk      <= 32'd0;
                         pk_pos  <= 2'd0;
                         pk_addr <= out_base + cbbase[ACT_ADDR_W+1:2]
@@ -7255,7 +7302,7 @@ module npu_compute #(
                         act_wr_en   <= 1'b1;
                         act_wr_addr <= out_base + cbbase[ACT_ADDR_W+1:2];
                         act_wr_data <= obuf_merged_lo_w[31:0];
-                        act_wr_mask <= 64'hFFFF_FFFF_FFFF_FFFF;
+                        wr_end_byte <= 7'd64;
                         ob_n        <= cnbytes[7:0];
                         scatter_p   <= 5'd0;
                         scatter_bi  <= 8'd64;
@@ -7280,7 +7327,6 @@ module npu_compute #(
                 reg [1:0]   sboff;
                 reg [6:0]   end_b, end_pad;
                 reg         s_over64, spad_last;
-                reg [63:0]  hi_mask, lo_mask;
                 sbaddr    = scatter_baddr_r;
                 sboff     = sc_sboff_w;
                 sleft     = scatter_rem_r;
@@ -7291,17 +7337,12 @@ module npu_compute #(
                          && !s_over64;
                 end_b     = sleft[6:0] + {5'd0, sboff};
                 end_pad   = spad_last ? ((end_b + 7'd3) & 7'h7C) : end_b;
-                lo_mask   = (sboff == 2'd0) ? 64'hFFFF_FFFF_FFFF_FFFF
-                          : (sboff == 2'd1) ? 64'hFFFF_FFFF_FFFF_FFFE
-                          : (sboff == 2'd2) ? 64'hFFFF_FFFF_FFFF_FFFC
-                                            : 64'hFFFF_FFFF_FFFF_FFF8;
-                hi_mask   = (s_over64 || end_pad[6]) ? 64'hFFFF_FFFF_FFFF_FFFF
-                                                     : mask64_lt({1'b0, end_pad[5:0]});
                 spix_step = cfg_int16 ? {15'd0, cfg_out_c, 1'b0} : {16'd0, cfg_out_c};
                 act_wr_en   <= 1'b1;
                 act_wr_addr <= out_base + sbaddr[ACT_ADDR_W+1:2];
                 act_wr_data <= wb_sh_out_w[31:0];
-                act_wr_mask <= hi_mask & lo_mask;
+                wr_first_byte <= sboff;
+                wr_end_byte   <= s_over64 ? 7'd64 : end_pad;
                 if (!s_over64) begin
                     scatter_bi <= 8'd0;
                     if (scatter_p + 1 >= ppu_npix) begin
@@ -7335,7 +7376,7 @@ module npu_compute #(
                     act_wr_en   <= 1'b1;
                     act_wr_addr <= pk_addr;
                     act_wr_data <= pk_pmword_w;
-                    act_wr_mask <= 64'hF;
+                    wr_end_byte <= 7'd4;
                     pk_addr     <= pk_addr + 1'b1;
                 end
                 if (pk_pdone_w) begin
@@ -7345,7 +7386,7 @@ module npu_compute #(
                         act_wr_en   <= 1'b1;
                         act_wr_addr <= pk_addr;
                         act_wr_data <= pk_pnword_w;
-                        act_wr_mask <= 64'hF;
+                        wr_end_byte <= 7'd4;
                         pk          <= 32'd0;
                         pk_pos      <= 2'd0;
                         pk_addr     <= pk_addr + 1'b1;

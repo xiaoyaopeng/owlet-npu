@@ -27,3 +27,8 @@ build/
 *.swo
 *~
 .DS_Store
+
+# Simulator / Vivado scratch
+*.vvp
+*.jou
+.Xil/

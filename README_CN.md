@@ -15,7 +15,7 @@
 - **172 KB `4 x 128-bit` 物理双端口 Scratchpad SRAM（全片仅 24 个宏）** — `160 KB` 弹性 `5 x 32 KB` 统一 `IFM / OFM / WGT` 内存池（逐层动态分区，默认 `32 / 64 / 64 KB`，A 口 DMA 只写、顶层常驻 WGT Bank 为纯 1W1R SDP）+ `12 KB PARAM`（纯 1W1R SDP，支持 `>768ch` 常驻权重层参数半区双缓冲预取）；`SYNTHESIS` 模式下无黑盒拆分为每 Bank `4 x 128-bit` 标准物理 SRAM 子库（总宏数 `24` 个，较 `16 x 32-bit` 缩减 4 倍），同时通过非 16B 对齐 Port-B 自动 2 拍拆分 + `compute_stall` 完整保留 4B 通道对齐。
 - **全芯片零黑盒 Yosys 与 FPGA 真综合** — 12 个可综合 Verilog 模块，`0 problems`，`$div = 0`、`$mod = 0`、`$dlatch = 0`：
   - 通用综合（`make -C rtl syn`）：`47,632` cells（`32-bit Wishbone`）/ `48,945` cells（`128-bit AXI4`），`$mul = 124`，`192 $mem_v2`
-  - Xilinx 7-Series（`make -C soc/fpga synth-xc7`）：`176 RAMB36E1`（100% SRAM 映射）、`159 DSP48E1`、`39,737 FF`、`2,304 RAM32M/64M`（行缓冲 100% LUTRAM 映射）
+  - Xilinx 7-Series（`make -C soc/fpga_zc706 synth-xc7`）：`176 RAMB36E1`（100% SRAM 映射）、`159 DSP48E1`、`39,737 FF`、`2,304 RAM32M/64M`（行缓冲 100% LUTRAM 映射）
 
 ---
 
@@ -24,7 +24,7 @@
 | 目录 | 说明 |
 |------|------|
 | [`rtl/`](rtl/) | 可综合 Verilog-2005 RTL（12 个模块）、cocotb 单元/集成/E2E 测试套件、6 组合总线矩阵与 Yosys 综合脚本 |
-| [`soc/`](soc/) | LiteX + VexRiscv SoC 集成、DDR4 时序桥、Verilator 整网仿真与 FPGA Bring-up 工程框架 |
+| [`soc/`](soc/) | LiteX + VexRiscv SoC 集成、DDR4 时序桥、Verilator 整网仿真、ZC706 Bring-up（`soc/fpga_zc706`）与 Ultra96-V2 板级工程（`soc/fpga_ultra96-v2`） |
 | [`csim/`](csim/) | 逐比特一致 C 参考仿真器（`npu_sim`）与算子单元测试 |
 | [`driver/`](driver/) | 裸机与 FreeRTOS C 驱动库（含硬件命令队列 `CMDQ` 接口） |
 | [`tools/`](tools/) | ONNX 转换器、INT8/INT16 PTQ（MSE/ADMM）、K-major 权重重排、空间/通道切块、跨层融合、NPU1-to-SoC Golden 桥接与静态分析工具 |

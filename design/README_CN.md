@@ -46,7 +46,7 @@
 | RTL cocotb 与总线矩阵 | 单元 + 集成 + 鲁棒性 + E2E + `32/64/128-bit` x `WB/AXI4`（`make -C rtl test-bus-cfg`） | 全部通过（`6/6` 总线矩阵通过） |
 | SoC Verilator 整网链式 E2E（`128-bit` DDR4、`CMDQ_START`、`+define+SYNTHESIS`） | **MobileNetV2**（`model_s`，64 层）、**YOLO-Tiny**（`model_c`，17 层）、**ResNet-18**（`model_e`，31 层）的 INT8 与 INT16 | **6/6 逐层 100% Bit-Exact PASS** — INT8 @ 200 MHz：MobileNetV2 `33.5 ms`（`6.71M` cyc）、YOLO-Tiny `75.4 ms`（`15.08M` cyc）、ResNet-18 `150.0 ms`（`30.00M` cyc） |
 | Yosys 通用综合（`make -C rtl syn`） | 12 个可综合 Verilog 模块（`$mul = 124`，`$div = 0`，`$mod = 0`，`$dlatch = 0`，`192 $mem_v2`） | **`47,632` cells**（`32b WB`）/ **`48,945` cells**（`128b AXI4`，仅 `+2.76%`） |
-| Xilinx 7-Series FPGA 零黑盒综合（`make -C soc/fpga synth-xc7`） | 全芯片 `npu_top` 真实器件映射（`check -noinit`：`0 problems`） | **`176 RAMB36E1`**（SRAM 100% 映射）、**`159 DSP48E1`**、**`39,737 FF`**、**`2,304 RAM32M/64M`**（行缓冲 100% LUTRAM）、`313,080` Yosys Est. LCs（详见 [`soc/fpga/README_zc706_bringup.md`](../soc/fpga/README_zc706_bringup.md)） |
+| Xilinx 7-Series FPGA 零黑盒综合（`make -C soc/fpga_zc706 synth-xc7`） | 全芯片 `npu_top` 真实器件映射（`check -noinit`：`0 problems`） | **`176 RAMB36E1`**（SRAM 100% 映射）、**`159 DSP48E1`**、**`39,737 FF`**、**`2,304 RAM32M/64M`**（行缓冲 100% LUTRAM）、`313,080` Yosys Est. LCs（详见 [`soc/fpga_zc706/README_zc706_bringup.md`](../soc/fpga_zc706/README_zc706_bringup.md)） |
 
 ## 相关模块
 

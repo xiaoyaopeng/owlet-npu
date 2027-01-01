@@ -977,7 +977,12 @@ module npu_ctrl #(
     reg  [15:0] r_gm_pw;
     reg  [6:0]  r_gm_nch;
     reg  [15:0] r_gm_xfer_words;
+`ifdef TARGET_FPGA_XILINX
+    // FPGA-only: map 16x7 group-major product onto idle DSP48E2 (saves ~150 LUTs + 16 CARRY8)
+    (* use_dsp = "yes" *) wire [22:0] gm_prod_w = r_gm_pw * r_gm_nch;
+`else
     (* use_dsp = "no" *) wire [22:0] gm_prod_w = r_gm_pw * r_gm_nch;
+`endif
     wire [31:0] gm_xfer_words32_r = sh_esz32({9'd0, gm_prod_w}, cfg_int16) >> 2;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -1071,7 +1076,6 @@ module npu_ctrl #(
       : pool_stream   ? ({16'd0, sel_param_grp_idx} << 4)
                       : ({16'd0, sel_param_grp_idx} << (ASZ_SH + 4));
     // Shared factored DMA launch operands (deduplicates repeated 32-bit adders/subtractors/muxes)
-    wire [31:0] shared_param_grp_ext_w = cfg_dma_param_addr + shared_param_grp_off_bytes;
     wire [31:0] nxt_tile_2d_off_w      = next_row_addr_off + next_col_addr_off;
     wire [31:0] nxt_tile_ext_w         = use_2d_load ? next_tile_in_addr_2d : next_tile_ddr_addr;
     wire [31:0] nxt_tile_off_w         = use_2d_load ? nxt_tile_2d_off_w : (next_tile_ddr_addr - cfg_dma_in_addr);
@@ -1096,6 +1100,44 @@ module npu_ctrl #(
     wire [31:0] sh_st_ddr_row_off  = use_st_sub_fire ? st_ddr_row_acc    : store_ddr_row_acc;
     wire [15:0] sh_st_sram_row_off = use_st_sub_fire ? st_sram_row_acc   : store_sram_row_acc;
     wire [15:0] sh_st_xfer_len     = use_st_sub_fire ? st_xfer_words     : r_tile_xfer_words;
+
+    // Shared 32-bit external-address adder across all mutually-exclusive dma_ext_addr
+    // launch states (collapses 11 separate 32-bit adders into 1+1 on both FPGA and ASIC).
+    wire        sh_dma_pf_wgt_w    = (state == S_WAIT_COMP) && (r_pf_step == 2'd2);
+    wire        sh_dma_pf_addb_w   = (state == S_WAIT_COMP) && dma_done && prefetch_active && bg_prefetch_en
+                                  && (is_dual_in || is_concat_op) && (cfg_dma_add_b_addr != 32'd0) && !prefetch_b_step;
+    wire [31:0] sh_dws_act_off_w   = sh_esz32(dw_stream
+                                       ? ({16'd0, oc_group_idx} << ASZ_SH)
+                                       : {16'd0, oc_group_idx}, cfg_int16);
+    wire [31:0] sh_dma_off3_a_w    = (state == S_TILE_STORE)      ? r_tile_ddr_offset
+                                   : (state == S_RELOAD_WGT_FIRE) ? r_rel_grp_off_b
+                                                                  : r_pf_grp_off_r;
+    wire [31:0] sh_dma_off3_b_w    = (state == S_TILE_STORE)
+                                   ? (group_major_en ? (r_store_group_offset + sh_st_ddr_row_off) : 32'd0)
+                                   : (state == S_RELOAD_WGT_FIRE)
+                                   ? (wgt_k_slice ? r_rel_ks_off_b : 32'd0)
+                                   : (wgt_k_slice ? r_pf_ks_off_b  : 32'd0);
+    wire [31:0] sh_dma_off3_w      = sh_dma_off3_a_w + sh_dma_off3_b_w;
+    wire [31:0] sh_dma_base_w      = ((state == S_TILE_STORE) || (state == S_SUPER_STORE))
+                                   ? cfg_dma_out_addr
+                                   : ((state == S_RELOAD_WGT_FIRE) || (state == S_DWS_RELOAD_WGT) || sh_dma_pf_wgt_w)
+                                   ? cfg_dma_wgt_addr
+                                   : ((state == S_DWS_RELOAD_ACT) || (state == S_SUPER_LOAD_ACT))
+                                   ? cfg_dma_in_addr
+                                   : ((state == S_LOAD_ADD_B) || (state == S_SUPER_LOAD_RES) || sh_dma_pf_addb_w)
+                                   ? cfg_dma_add_b_addr
+                                   : cfg_dma_param_addr;
+    wire [31:0] sh_dma_off_w       = ((state == S_TILE_STORE) || (state == S_RELOAD_WGT_FIRE) || sh_dma_pf_wgt_w)
+                                   ? sh_dma_off3_w
+                                   : (state == S_DWS_RELOAD_WGT) ? dws_wgt_off_b
+                                   : (state == S_DWS_RELOAD_ACT) ? sh_dws_act_off_w
+                                   : (state == S_SUPER_LOAD_ACT) ? super_input_ddr_offset
+                                   : ((state == S_SUPER_STORE) || (state == S_SUPER_LOAD_RES))
+                                   ? super_output_ddr_offset
+                                   : (state == S_LOAD_ADD_B)     ? (is_concat_op ? tile_ddr_offset : cur_tile_ddr_offset)
+                                   : sh_dma_pf_addb_w            ? cur_tile_ddr_offset
+                                   : shared_param_grp_off_bytes;
+    wire [31:0] sh_dma_ext_sum_w   = sh_dma_base_w + sh_dma_off_w;
 
     wire [15:0] walk_num_w = super_slot_en ? super_tiles_w : cfg_tile_num_w;
     wire [15:0] walk_th    = super_slot_en ? super_tile_h  : cfg_tile_h;
@@ -1404,7 +1446,7 @@ module npu_ctrl #(
                         dma_start         <= 1'b1;
                         dma_dir           <= 1'b0;
                         dma_sram_sel      <= 2'd2;
-                        dma_ext_addr      <= shared_param_grp_ext_w;
+                        dma_ext_addr      <= sh_dma_ext_sum_w;
                         dma_sram_addr     <= (~param_ping_pong) ? PARAM_HALF : 16'd0;
                         dma_xfer_len      <= param_grp_words;
                         dma_row_len       <= 16'd0;
@@ -2094,7 +2136,7 @@ module npu_ctrl #(
                                 dma_start         <= 1'b1;
                                 dma_dir           <= 1'b0;
                                 dma_sram_sel      <= 2'd2;
-                                dma_ext_addr      <= shared_param_grp_ext_w;
+                                dma_ext_addr      <= sh_dma_ext_sum_w;
                                 dma_sram_addr     <= (~param_ping_pong) ? PARAM_HALF : 16'd0;
                                 dma_xfer_len      <= param_grp_words;
                                 dma_row_len       <= 16'd0;
@@ -2116,9 +2158,7 @@ module npu_ctrl #(
                                 dma_start         <= 1'b1;
                                 dma_dir           <= 1'b0;
                                 dma_sram_sel      <= 2'd0;
-                                dma_ext_addr      <= cfg_dma_wgt_addr
-                                                   + r_pf_grp_off_r
-                                                   + (wgt_k_slice ? r_pf_ks_off_b : 32'd0);
+                                dma_ext_addr      <= sh_dma_ext_sum_w;
                                 dma_sram_addr     <= (~wgt_ping_pong) ? eff_wgt_half : 16'd0;
                                 dma_xfer_len      <= (cfg_wgt_layout && row_param_grp)
                                                    ? r_pf_wgt_words
@@ -2174,7 +2214,7 @@ module npu_ctrl #(
                                     dma_start     <= 1'b1;
                                     dma_dir       <= 1'b0;
                                     dma_sram_sel  <= 2'd1;
-                                    dma_ext_addr  <= cfg_dma_add_b_addr + cur_tile_ddr_offset;
+                                    dma_ext_addr  <= sh_dma_ext_sum_w;
                                     dma_sram_addr <= cfg_out_base
                                                    + ((~ping_pong_flag) ? ifm_half_now : 16'd0);
                                     dma_xfer_len  <= tile_in_words;
@@ -2364,10 +2404,7 @@ module npu_ctrl #(
                         dma_start     <= 1'b1;
                         dma_dir       <= 1'b1;  // store
                         dma_sram_sel  <= 2'd3;  // OFM
-                        dma_ext_addr  <= cfg_dma_out_addr + r_tile_ddr_offset
-                                       + (group_major_en
-                                          ? (r_store_group_offset + sh_st_ddr_row_off)
-                                          : 32'd0);
+                        dma_ext_addr  <= sh_dma_ext_sum_w;
                         // Source SRAM: output region in current bank.
                         // Add (op 4) computes in-place in the input region;
                         // everything else (incl. Concat, which also has
@@ -2578,9 +2615,7 @@ module npu_ctrl #(
                         dma_start     <= 1'b1;
                         dma_dir       <= 1'b0;  // load
                         dma_sram_sel  <= 2'd0;  // weight bank
-                        dma_ext_addr  <= cfg_dma_wgt_addr
-                                       + r_rel_grp_off_b
-                                       + (wgt_k_slice ? r_rel_ks_off_b : 32'd0);
+                        dma_ext_addr  <= sh_dma_ext_sum_w;
                         dma_sram_addr <= wgt_pp_en
                                        ? ((~wgt_ping_pong) ? eff_wgt_half : 16'd0)
                                        : cfg_wgt_sram_base[15:0];
@@ -2659,7 +2694,7 @@ module npu_ctrl #(
                         dma_start     <= 1'b1;
                         dma_dir       <= 1'b0;  // load
                         dma_sram_sel  <= 2'd2;  // param bank
-                        dma_ext_addr  <= shared_param_grp_ext_w;
+                        dma_ext_addr  <= sh_dma_ext_sum_w;
                         dma_sram_addr <= compute_param_base;
                         dma_xfer_len  <= param_grp_words;
                         dma_row_len   <= 16'd0;
@@ -2766,7 +2801,7 @@ module npu_ctrl #(
                         // oc_group_idx is the next group number (0,1,2,…),
                         // already incremented before this state. Each group
                         // is ARRAY_SIZE channels of [C][KH][KW] weights.
-                        dma_ext_addr  <= cfg_dma_wgt_addr + dws_wgt_off_b;
+                        dma_ext_addr  <= sh_dma_ext_sum_w;
                         dws_wgt_off_b <= dws_wgt_off_b + (dws_wgt_words32 << 2);
                         dma_sram_addr <= cfg_wgt_sram_base[15:0];
                         dma_xfer_len  <= dws_wgt_words;
@@ -2794,10 +2829,7 @@ module npu_ctrl #(
                         dma_sram_sel   <= 2'd1;  // activation
                         // Pool reports the channel base. DW reports the
                         // group number, so its slice starts ARRAY_SIZE later.
-                        dma_ext_addr   <= cfg_dma_in_addr
-                                          + sh_esz32(dw_stream
-                                              ? ({16'd0, oc_group_idx} << ASZ_SH)
-                                              : {16'd0, oc_group_idx}, cfg_int16);
+                        dma_ext_addr   <= sh_dma_ext_sum_w;
                         dma_sram_addr  <= 16'd0;
                         dma_xfer_len   <= dws_act_words32[15:0];
                         dma_row_len    <= dws_row_len;
@@ -2903,8 +2935,7 @@ module npu_ctrl #(
                         dma_dir       <= 1'b0;  // load
                         // Add B is an IFM input; concat preload is a partial OFM.
                         dma_sram_sel  <= is_concat_op ? 2'd3 : 2'd1;
-                        dma_ext_addr  <= cfg_dma_add_b_addr
-                                         + (is_concat_op ? tile_ddr_offset : cur_tile_ddr_offset);
+                        dma_ext_addr  <= sh_dma_ext_sum_w;
                         dma_sram_addr <= cfg_out_base + (db_en && ping_pong_flag
                                             ? (is_concat_op ? ofm_half_now : ifm_half_now)
                                             : 16'd0);
@@ -3228,7 +3259,7 @@ module npu_ctrl #(
 
                 S_SUPER_LOAD_ACT: begin
                     dma_start <= 1'b1; dma_dir <= 1'b0; dma_sram_sel <= 2'd1;
-                    dma_ext_addr <= cfg_dma_in_addr + super_input_ddr_offset;
+                    dma_ext_addr <= sh_dma_ext_sum_w;
                     dma_sram_addr <= r_super_sram_pad;
                     dma_xfer_len <= r_super_valid_xfer;
                     dma_row_len <= r_super_valid_row_w;
@@ -3262,7 +3293,7 @@ module npu_ctrl #(
                     // Load external residual tile into logical IFM[cfg_out_base]
                     // (= physical OFM[cfg_out_base] since act_role_swap == 1).
                     dma_start <= 1'b1; dma_dir <= 1'b0; dma_sram_sel <= 2'd1;
-                    dma_ext_addr <= cfg_dma_add_b_addr + super_output_ddr_offset;
+                    dma_ext_addr <= sh_dma_ext_sum_w;
                     dma_sram_addr <= cfg_out_base;
                     dma_xfer_len <= super_res_xfer_words;
                     dma_row_len <= super_res_row_words;
@@ -3340,7 +3371,7 @@ module npu_ctrl #(
 
                 S_SUPER_STORE: begin
                     dma_start <= 1'b1; dma_dir <= 1'b1; dma_sram_sel <= 2'd3;
-                    dma_ext_addr <= cfg_dma_out_addr + super_output_ddr_offset;
+                    dma_ext_addr <= sh_dma_ext_sum_w;
                     dma_sram_addr <= (super_stage == 2'd3) ? 16'd0 : cfg_out_base;
                     dma_xfer_len <= super_res_xfer_words;
                     dma_row_len <= super_res_row_words;

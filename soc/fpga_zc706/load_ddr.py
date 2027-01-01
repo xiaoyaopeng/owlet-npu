@@ -3,7 +3,7 @@
 Write the DDR-resident firmware, the model blob, and the run doorbell
 over JTAGBone.
 
-Start the bridge first, from soc/fpga, after the bitstream is loaded and
+Start the bridge first, from soc/fpga_zc706, after the bitstream is loaded and
 the BIOS prompt is up on the JTAG console. The USB JTAG port must be free:
 
     litex_server --jtag --jtag-config openocd_zc706.cfg --jtag-chain 1
