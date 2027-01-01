@@ -17,9 +17,13 @@ include ../../configs/load.mk
 GATEWARE      := build/xilinx_zc706/gateware
 
 DMA_PROTO_FLAG = $(if $(filter 1 axi4,$(DMA_BUS_PROTO)),-DDMA_AXI4 -DDMA_BUS_PROTO=1,-DDMA_BUS_PROTO=0)
+PERF_HIST_FLAG = $(if $(HAS_PERF_HIST),-DHAS_PERF_HIST=$(HAS_PERF_HIST),)
+OP_ARGS        = --has-bilinear-resize $(HAS_BILINEAR_RESIZE) --has-deconv $(HAS_DECONV) --has-mul $(HAS_MUL) \
+                 $(if $(HAS_PERF_HIST),--has-perf-hist $(HAS_PERF_HIST),)
 HW_DEFINES     = -DHAS_INT16=$(HAS_INT16) -DARRAY_SIZE=$(ARRAY_SIZE) -DSPAD_KB=$(SPAD_KB) -DACC_WIDTH=$(ACC_WIDTH) \
                  -DPPU_LANES=$(PPU_LANES) -DDMA_BUS_WIDTH=$(DMA_BUS_WIDTH) $(DMA_PROTO_FLAG) \
-                 -DWGT_ALIGN_64B=$(WGT_ALIGN_64B) -DCH_ALIGN_4B=$(CH_ALIGN_4B) -DDMA_ALIGN_16B=$(DMA_ALIGN_16B)
+                 -DWGT_ALIGN_64B=$(WGT_ALIGN_64B) -DCH_ALIGN_4B=$(CH_ALIGN_4B) -DDMA_ALIGN_16B=$(DMA_ALIGN_16B) \
+                 -DHAS_BILINEAR_RESIZE=$(HAS_BILINEAR_RESIZE) -DHAS_DECONV=$(HAS_DECONV) -DHAS_MUL=$(HAS_MUL) $(PERF_HIST_FLAG)
 
 SYNTH_LOG     ?= synth_xc7_w$(DMA_BUS_WIDTH)_p$(DMA_BUS_PROTO).log
 
@@ -37,13 +41,14 @@ zc706-gen:
 	python3 zc706_npu.py --build --no-compile-gateware --no-compile-software \
 		--sys-clk-freq $(SYS_CLK_FREQ) --npu-clk-freq $(NPU_CLK_FREQ) \
 		--dma-bus-width $(ZC706_DMA_BUS_WIDTH) --dma-bus-proto $(ZC706_DMA_PROTO) \
-		--ppu-lanes $(PPU_LANES) --has-int16 $(HAS_INT16) \
+		--ppu-lanes $(PPU_LANES) --has-int16 $(HAS_INT16) $(OP_ARGS) \
 		--wgt-align-64b $(WGT_ALIGN_64B) --ch-align-4b $(CH_ALIGN_4B) --dma-align-16b $(DMA_ALIGN_16B) \
 		--vivado-max-threads $(VIVADO_MAX_THREADS)
 
 zc706-sim:
 	OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
-		$(MAKE) -C ../sim run CONFIG=$(CONFIG) HAS_INT16=$(HAS_INT16) DMA_BUS_WIDTH=$(DMA_BUS_WIDTH) PPU_LANES=$(PPU_LANES)
+		$(MAKE) -C ../sim run CONFIG=$(CONFIG) HAS_INT16=$(HAS_INT16) DMA_BUS_WIDTH=$(DMA_BUS_WIDTH) PPU_LANES=$(PPU_LANES) \
+			HAS_BILINEAR_RESIZE=$(HAS_BILINEAR_RESIZE) HAS_DECONV=$(HAS_DECONV) HAS_MUL=$(HAS_MUL) $(if $(HAS_PERF_HIST),HAS_PERF_HIST=$(HAS_PERF_HIST),)
 
 zc706-synth: zc706-gen
 	python3 vivado_synth_only.py $(GATEWARE)/xilinx_zc706.tcl
@@ -64,7 +69,7 @@ zc706-synth: zc706-gen
 zc706-build:
 	python3 zc706_npu.py --build --sys-clk-freq $(SYS_CLK_FREQ) --npu-clk-freq $(NPU_CLK_FREQ) \
 		--dma-bus-width $(ZC706_DMA_BUS_WIDTH) --dma-bus-proto $(ZC706_DMA_PROTO) \
-		--ppu-lanes $(PPU_LANES) --has-int16 $(HAS_INT16) \
+		--ppu-lanes $(PPU_LANES) --has-int16 $(HAS_INT16) $(OP_ARGS) \
 		--wgt-align-64b $(WGT_ALIGN_64B) --ch-align-4b $(CH_ALIGN_4B) --dma-align-16b $(DMA_ALIGN_16B) \
 		--vivado-max-threads $(VIVADO_MAX_THREADS)
 

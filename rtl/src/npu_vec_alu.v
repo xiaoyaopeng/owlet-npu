@@ -16,11 +16,13 @@
 `include "npu_defines.vh"
 
 module npu_vec_alu #(
-    parameter PPU_N      = `PPU_LANES,
-    parameter VEC_N      = 4,
-    parameter ACC_W      = `ACC_WIDTH,
-    parameter HAS_INT16  = `HAS_INT16,
-    parameter OP_AC_W    = (HAS_INT16 != 0) ? 17 : 9,
+    parameter PPU_N               = `PPU_LANES,
+    parameter VEC_N               = 4,
+    parameter ACC_W               = `ACC_WIDTH,
+    parameter HAS_INT16           = `HAS_INT16,
+    parameter HAS_BILINEAR_RESIZE = `HAS_BILINEAR_RESIZE,
+    parameter HAS_MUL             = `HAS_MUL,
+    parameter OP_AC_W             = (HAS_INT16 != 0) ? 17 : 9,
     parameter OP_BD_W    = (HAS_INT16 != 0) ? 17 : 16,
     parameter VEC_PROD_W = OP_AC_W + OP_BD_W,
     parameter VEC_SH_W   = (HAS_INT16 != 0) ? 33 : 25,
@@ -76,51 +78,72 @@ module npu_vec_alu #(
 
     // ─── 1. Shared VEC_N-lane (4-lane) Single Multiplier Bank ───
     reg signed [VEC_PROD_W-1:0] mul_p_r   [0:VEC_N-1];
-    reg signed [VEC_PROD_W-1:0] vec_acc_r [0:PPU_N-1];
 
     genvar ml, sl, al;
     generate
-        for (ml = 0; ml < VEC_N; ml = ml + 1) begin : g_vec_lane
-            wire signed [OP_AC_W-1:0] op_a_l = $signed(op_a_flat[OP_AC_W*ml +: OP_AC_W]);
-            wire signed [OP_BD_W-1:0] op_b_l = $signed(op_b_flat[OP_BD_W*ml +: OP_BD_W]);
+        if ((HAS_MUL != 0) || (HAS_BILINEAR_RESIZE != 0) || (HAS_INT16 != 0)) begin : g_vec_bank
+            for (ml = 0; ml < VEC_N; ml = ml + 1) begin : g_vec_lane
+                wire signed [OP_AC_W-1:0] op_a_l = $signed(op_a_flat[OP_AC_W*ml +: OP_AC_W]);
+                wire signed [OP_BD_W-1:0] op_b_l = $signed(op_b_flat[OP_BD_W*ml +: OP_BD_W]);
 
-            wire signed [OP_AC_W-1:0] mul_a_l;
-            wire signed [OP_BD_W-1:0] mul_b_l;
-            if (HAS_INT16 != 0) begin : g_mul_mux_i16
-                // Time-share the 4x 17x17 DSPs with AvgPool's 4x 16x16 reciprocal multiply.
-                wire [15:0] pd_a16_l = (ml < 2) ? pd_s1_rnd[31:16] : pd_s1_rnd[15:0];
-                wire [15:0] pd_b16_l = ((ml == 0) || (ml == 2)) ? pd_s1_rcp[31:16] : pd_s1_rcp[15:0];
-                assign mul_a_l = pd_active ? $signed({1'b0, pd_a16_l}) : op_a_l;
-                assign mul_b_l = pd_active ? $signed({1'b0, pd_b16_l}) : op_b_l;
-            end else begin : g_mul_mux_i8
-                assign mul_a_l = op_a_l;
-                assign mul_b_l = op_b_l;
+                wire signed [OP_AC_W-1:0] mul_a_l;
+                wire signed [OP_BD_W-1:0] mul_b_l;
+                if (HAS_INT16 != 0) begin : g_mul_mux_i16
+                    // Time-share the 4x 17x17 DSPs with AvgPool's 4x 16x16 reciprocal multiply.
+                    wire [15:0] pd_a16_l = (ml < 2) ? pd_s1_rnd[31:16] : pd_s1_rnd[15:0];
+                    wire [15:0] pd_b16_l = ((ml == 0) || (ml == 2)) ? pd_s1_rcp[31:16] : pd_s1_rcp[15:0];
+                    if ((HAS_MUL != 0) || (HAS_BILINEAR_RESIZE != 0)) begin : g_mul_mux_both
+                        assign mul_a_l = pd_active ? $signed({1'b0, pd_a16_l}) : op_a_l;
+                        assign mul_b_l = pd_active ? $signed({1'b0, pd_b16_l}) : op_b_l;
+                    end else begin : g_mul_pd_only
+                        wire _unused_op = (&{1'b0, op_a_l, op_b_l});
+                        assign mul_a_l = $signed({1'b0, pd_a16_l});
+                        assign mul_b_l = $signed({1'b0, pd_b16_l});
+                    end
+                end else begin : g_mul_mux_i8
+                    assign mul_a_l = op_a_l;
+                    assign mul_b_l = op_b_l;
+                end
+
+                wire signed [VEC_PROD_W-1:0] p_w = mul_a_l * mul_b_l;
+
+                always @(posedge clk) begin
+                    if (!stall)
+                        mul_p_r[ml] <= p_w;
+                end
             end
-
-            wire signed [VEC_PROD_W-1:0] p_w = mul_a_l * mul_b_l;
-
-            always @(posedge clk) begin
-                if (!stall)
-                    mul_p_r[ml] <= p_w;
+        end else begin : g_vec_bank_off
+            wire _unused_vec_ops = (&{1'b0, op_a_flat, op_b_flat});
+            for (ml = 0; ml < VEC_N; ml = ml + 1) begin : g_vec_zero
+                always @(posedge clk) begin
+                    if (!stall)
+                        mul_p_r[ml] <= {VEC_PROD_W{1'b0}};
+                end
             end
         end
 
-        for (sl = 0; sl < SLOTS; sl = sl + 1) begin : g_acc_slot
-            wire slot_hit_w = (SLOTS == 2) ? (mul_slot[0] == sl[0]) : (mul_slot == sl[1:0]);
-            for (al = 0; al < VEC_N; al = al + 1) begin : g_acc_lane
-                always @(posedge clk) begin
-                    if (!stall && mul_we && slot_hit_w)
-                        vec_acc_r[sl*VEC_N + al] <= mul_p_r[al];
+        if (HAS_MUL != 0) begin : g_mul_acc
+            reg signed [VEC_PROD_W-1:0] vec_acc_r [0:PPU_N-1];
+            for (sl = 0; sl < SLOTS; sl = sl + 1) begin : g_acc_slot
+                wire slot_hit_w = (SLOTS == 2) ? (mul_slot[0] == sl[0]) : (mul_slot == sl[1:0]);
+                for (al = 0; al < VEC_N; al = al + 1) begin : g_acc_lane
+                    always @(posedge clk) begin
+                        if (!stall && mul_we && slot_hit_w)
+                            vec_acc_r[sl*VEC_N + al] <= mul_p_r[al];
+                    end
+                    assign av_acc_flat[VEC_PROD_W*(sl*VEC_N + al) +: VEC_PROD_W] = vec_acc_r[sl*VEC_N + al];
                 end
-                assign av_acc_flat[VEC_PROD_W*(sl*VEC_N + al) +: VEC_PROD_W] = vec_acc_r[sl*VEC_N + al];
             end
+        end else begin : g_mul_acc_off
+            wire _unused_mul_ctl = (&{1'b0, mul_we, mul_slot});
+            assign av_acc_flat = {(VEC_PROD_W*PPU_N){1'b0}};
         end
     endgenerate
 
     // ─── 3. Bilinear Resize Interpolation Combiners (lanes 0..3) ───
     // Force fabric adders so Vivado does not duplicate the 4 multiplier DSPs.
     generate
-        if (HAS_INT16 != 0) begin : g_rsz_i16
+        if ((HAS_BILINEAR_RESIZE != 0) && (HAS_INT16 != 0)) begin : g_rsz_i16
 `ifdef TARGET_FPGA_XILINX
             (* use_dsp = "no" *) wire signed [25:0] rsz_top_w = mul_p_r[0][25:0] + mul_p_r[1][25:0];
             (* use_dsp = "no" *) wire signed [25:0] rsz_bot_w = mul_p_r[2][25:0] + mul_p_r[3][25:0];
@@ -141,7 +164,7 @@ module npu_vec_alu #(
             assign rsz_ip_top = rsz_top_w;
             assign rsz_ip_bot = rsz_bot_w;
             assign rsz_ip_rnd = rsz_sum_w;
-        end else begin : g_rsz_i8
+        end else if (HAS_BILINEAR_RESIZE != 0) begin : g_rsz_i8
 `ifdef TARGET_FPGA_XILINX
             (* use_dsp = "no" *) wire signed [15:0] rsz_top_w = mul_p_r[0][15:0] + mul_p_r[1][15:0];
             (* use_dsp = "no" *) wire signed [15:0] rsz_bot_w = mul_p_r[2][15:0] + mul_p_r[3][15:0];
@@ -162,6 +185,10 @@ module npu_vec_alu #(
             assign rsz_ip_top = rsz_top_w;
             assign rsz_ip_bot = rsz_bot_w;
             assign rsz_ip_rnd = rsz_sum_w;
+        end else begin : g_rsz_off
+            assign rsz_ip_top = {RSZ_TOP_W{1'b0}};
+            assign rsz_ip_bot = {RSZ_TOP_W{1'b0}};
+            assign rsz_ip_rnd = {RSZ_RND_W{1'b0}};
         end
     endgenerate
 

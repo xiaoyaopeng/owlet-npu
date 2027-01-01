@@ -18,6 +18,8 @@ GATEWARE := build/xilinx_ultra96_v2/gateware
 PS_BUILD := build/ps
 XSA      := $(GATEWARE)/ultra96_npu.xsa
 BIT      := $(GATEWARE)/xilinx_ultra96_v2.bit
+OP_ARGS  := --has-bilinear-resize $(HAS_BILINEAR_RESIZE) --has-deconv $(HAS_DECONV) --has-mul $(HAS_MUL) \
+            $(if $(HAS_PERF_HIST),--has-perf-hist $(HAS_PERF_HIST),)
 # settings64.sh may leave XILINX_VITIS unexported, so fall back to the vitis binary.
 ifeq ($(XILINX_VITIS),)
 XILINX_VITIS := $(abspath $(dir $(shell command -v vitis 2>/dev/null))/..)
@@ -31,7 +33,7 @@ ultra96-gen:
 		--cpu-type zynqmp --no-uart \
 		--sys-clk-freq $(SYS_CLK_FREQ) \
 		--dma-bus-width $(ULTRA96_DMA_BUS_WIDTH) --dma-bus-proto $(ULTRA96_DMA_PROTO) \
-		--ppu-lanes $(PPU_LANES) --has-int16 $(HAS_INT16) \
+		--ppu-lanes $(PPU_LANES) --has-int16 $(HAS_INT16) $(OP_ARGS) \
 		--wgt-align-64b $(WGT_ALIGN_64B) --ch-align-4b $(CH_ALIGN_4B) --dma-align-16b $(DMA_ALIGN_16B) \
 		--vivado-max-threads $(VIVADO_MAX_THREADS)
 
@@ -56,7 +58,7 @@ ultra96-build:
 		--cpu-type zynqmp --no-uart \
 		--sys-clk-freq $(SYS_CLK_FREQ) \
 		--dma-bus-width $(ULTRA96_DMA_BUS_WIDTH) --dma-bus-proto $(ULTRA96_DMA_PROTO) \
-		--ppu-lanes $(PPU_LANES) --has-int16 $(HAS_INT16) \
+		--ppu-lanes $(PPU_LANES) --has-int16 $(HAS_INT16) $(OP_ARGS) \
 		--wgt-align-64b $(WGT_ALIGN_64B) --ch-align-4b $(CH_ALIGN_4B) --dma-align-16b $(DMA_ALIGN_16B) \
 		--vivado-max-threads $(VIVADO_MAX_THREADS)
 

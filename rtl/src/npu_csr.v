@@ -23,9 +23,12 @@ module npu_csr #(
     parameter VERSION_MINOR = 8'd0,
     parameter VERSION_PATCH = 8'd0,
     // Hardware config
-    parameter HAS_INT16     = `HAS_INT16,
-    parameter HAS_LUT       = 0,
-    parameter HAS_IPU       = 0,
+    parameter HAS_INT16           = `HAS_INT16,
+    parameter HAS_PERF_HIST       = `HAS_PERF_HIST,
+    parameter HAS_BILINEAR_RESIZE = `HAS_BILINEAR_RESIZE,
+    parameter HAS_DECONV          = `HAS_DECONV,
+    parameter HAS_LUT             = 0,
+    parameter HAS_IPU             = 0,
     parameter DMA_BUS_W_P   = `DMA_BUS_WIDTH,
     parameter DMA_PROTO_P   = `DMA_BUS_PROTO,
     parameter IFM_DEPTH_P   = `IFM_DEPTH,
@@ -834,8 +837,9 @@ module npu_csr #(
     assign reg_padding          = {4'd0, r_eff_desc[7][27:24], 4'd0, r_eff_desc[7][19:16],
                                    4'd0, r_eff_desc[7][11:8],  4'd0, r_eff_desc[7][3:0]};
     assign reg_pool_cfg         = {11'd0, r_eff_desc[8][20:0]};
-    assign reg_resize_cfg       = {8'd0, r_eff_desc[9][23:0]};
-    assign reg_deconv_cfg       = {16'd0, r_eff_desc[10][15:0]};
+    assign reg_resize_cfg       = {8'd0, r_eff_desc[9][23:1],
+                                   ((HAS_BILINEAR_RESIZE != 0) ? r_eff_desc[9][0] : 1'b0)};
+    assign reg_deconv_cfg       = (HAS_DECONV != 0) ? {16'd0, r_eff_desc[10][15:0]} : 32'd0;
     assign reg_concat_cfg       = {4'd0, r_eff_desc[11][27:16], 4'd0, r_eff_desc[11][11:0]};
     assign reg_tile_cfg         = {6'd0, r_eff_desc[12][25:16], 6'd0, r_eff_desc[12][9:0]};
     assign reg_tile_count       = {8'd0, r_eff_desc[13][23:16], 8'd0, r_eff_desc[13][7:0]};
@@ -1204,32 +1208,25 @@ module npu_csr #(
                         12'h024: wb_dat_o <= hw_serial_lo;
                         12'h028: wb_dat_o <= hw_serial_hi;
                         12'h02C: wb_dat_o <= hw_vendor_id;
-                        12'h030: wb_dat_o <= r_layer_count;
                         12'h034: wb_dat_o <= hw_perf_dma_cnt;
                         12'h038: wb_dat_o <= hw_perf_compute_cnt;
                         12'h03C: wb_dat_o <= hw_perf_overlap_cnt;
-                        // 0x1A0-0x1BC: compute FSM cycle histogram. Summing
-                        // these over a layer gives the in-layer breakdown
-                        // between MAC issue and the data-supply / writeback
-                        // machinery around it.
-                        12'h1A0: wb_dat_o <= hw_perf_st_mac_cnt;
-                        12'h1A4: wb_dat_o <= hw_perf_st_wait_cnt;
-                        12'h1A8: wb_dat_o <= hw_perf_st_wb_cnt;
-                        12'h1AC: wb_dat_o <= hw_perf_st_pool_cnt;
-                        12'h1B0: wb_dat_o <= hw_perf_st_add_cnt;
-                        12'h1B4: wb_dat_o <= hw_perf_st_rsz_cnt;
-                        12'h1B8: wb_dat_o <= hw_perf_st_cfg_cnt;
-                        12'h1BC: wb_dat_o <= hw_perf_st_oth_cnt;
-                        // 0x1C0-0x1CC: split of the "wait" bucket, plus the
-                        // count of MAC-state cycles that issued no MAC.
-                        12'h1C0: wb_dat_o <= hw_perf_wait_act_cnt;
-                        12'h1C4: wb_dat_o <= hw_perf_wait_wgt_cnt;
-                        12'h1C8: wb_dat_o <= hw_perf_wait_db_cnt;
-                        12'h1CC: wb_dat_o <= hw_perf_mac_idle_cnt;
-                        12'h1D0: wb_dat_o <= hw_perf_wait_store_cnt;
+                        // 0x1A0-0x1D0: compute FSM cycle histogram (gated by HAS_PERF_HIST).
+                        12'h1A0: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_st_mac_cnt     : 32'd0;
+                        12'h1A4: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_st_wait_cnt    : 32'd0;
+                        12'h1A8: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_st_wb_cnt      : 32'd0;
+                        12'h1AC: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_st_pool_cnt    : 32'd0;
+                        12'h1B0: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_st_add_cnt     : 32'd0;
+                        12'h1B4: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_st_rsz_cnt     : 32'd0;
+                        12'h1B8: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_st_cfg_cnt     : 32'd0;
+                        12'h1BC: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_st_oth_cnt     : 32'd0;
+                        12'h1C0: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_wait_act_cnt   : 32'd0;
+                        12'h1C4: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_wait_wgt_cnt   : 32'd0;
+                        12'h1C8: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_wait_db_cnt    : 32'd0;
+                        12'h1CC: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_mac_idle_cnt   : 32'd0;
+                        12'h1D0: wb_dat_o <= (HAS_PERF_HIST != 0) ? hw_perf_wait_store_cnt : 32'd0;
 
                         // Status & live-pointer registers (always readable)
-                        12'h108: wb_dat_o <= r_dma_wgt_addr; // retained for soft_rst retention check
                         12'h11C: wb_dat_o <= dma_status;
                         12'h15C: wb_dat_o <= {PARAM_HALF_WORDS, 15'd0,
                                               hw_next_param_ready};
@@ -1241,8 +1238,10 @@ module npu_csr #(
                         12'h1EC: wb_dat_o <= cmdq_status_reg;
 
 `ifndef TARGET_FPGA_XILINX
-                        // Write-only in FPGA builds to trim ~1,500 LUTs of unused
-                        // config readback mux; retained in sim for CSR RW unit tests.
+                        // Write-only in FPGA builds to trim unused config readback mux;
+                        // retained in sim for CSR RW / soft_rst retention unit tests.
+                        12'h030: wb_dat_o <= r_layer_count;
+                        12'h108: wb_dat_o <= r_dma_wgt_addr; // retained for soft_rst retention check
                         // Group 1: Layer Parameters
                         12'h040: wb_dat_o <= r_layer_mode;
                         12'h044: wb_dat_o <= r_in_dim_hw;

@@ -76,7 +76,8 @@ class CRG(Module):
 class ZC706NPUSoC(SoCCore):
     def __init__(self, platform, sys_clk_freq=100e6, npu_clk_freq=80e6,
                  dma_bus_width=128, dma_bus_proto="axi4", ppu_lanes=16,
-                 has_int16=1, wgt_align_64b=1, ch_align_4b=1, dma_align_16b=1, **kwargs):
+                 has_int16=1, has_bilinear_resize=1, has_deconv=1, has_mul=1,
+                 has_perf_hist=0, wgt_align_64b=1, ch_align_4b=1, dma_align_16b=1, **kwargs):
         if dma_bus_width not in (32, 64, 128):
             raise ValueError(f"Unsupported dma_bus_width={dma_bus_width}; must be 32, 64, or 128")
         if dma_bus_proto not in ("wb", "axi4"):
@@ -127,6 +128,10 @@ class ZC706NPUSoC(SoCCore):
         verilog_defines = [
             "TARGET_FPGA_XILINX=1",
             f"HAS_INT16={has_int16}",
+            f"HAS_BILINEAR_RESIZE={has_bilinear_resize}",
+            f"HAS_DECONV={has_deconv}",
+            f"HAS_MUL={has_mul}",
+            f"HAS_PERF_HIST={has_perf_hist}",
             f"DMA_BUS_WIDTH={dma_bus_width}",
             f"PPU_LANES={ppu_lanes}",
             f"WGT_ALIGN_64B={wgt_align_64b}",
@@ -203,6 +208,14 @@ def main():
                                help="Parallel PPU/Eltwise lanes (default: 16; 8 for compact LUT/DSP)")
     parser.add_target_argument("--has-int16", default=1, type=int, choices=[0, 1],
                                help="Enable INT16 datapath (default: 1; 0 for compact pure-INT8)")
+    parser.add_target_argument("--has-bilinear-resize", default=1, type=int, choices=[0, 1],
+                               help="Enable Bilinear Resize datapath (default: 1)")
+    parser.add_target_argument("--has-deconv", default=1, type=int, choices=[0, 1],
+                               help="Enable Deconv2D op=6 datapath (default: 1)")
+    parser.add_target_argument("--has-mul", default=1, type=int, choices=[0, 1],
+                               help="Enable Eltwise Mul op=8 datapath (default: 1)")
+    parser.add_target_argument("--has-perf-hist", default=0, type=int, choices=[0, 1],
+                               help="Enable FSM cycle-histogram debug counters (default: 0)")
     parser.add_target_argument("--wgt-align-64b", default=1, type=int, choices=[0, 1],
                                help="S1: 64B-aligned weight groups (default: 1)")
     parser.add_target_argument("--ch-align-4b", default=1, type=int, choices=[0, 1],
@@ -220,6 +233,10 @@ def main():
         dma_bus_proto=args.dma_bus_proto,
         ppu_lanes=args.ppu_lanes,
         has_int16=args.has_int16,
+        has_bilinear_resize=args.has_bilinear_resize,
+        has_deconv=args.has_deconv,
+        has_mul=args.has_mul,
+        has_perf_hist=args.has_perf_hist,
         wgt_align_64b=args.wgt_align_64b,
         ch_align_4b=args.ch_align_4b,
         dma_align_16b=args.dma_align_16b,

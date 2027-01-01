@@ -12,7 +12,14 @@
 #            | TARGET_ASIC | TARGET_FPGA_XILINX | TARGET_FPGA_ALTERA
 HW_TARGET      ?=
 # Precision mode: 1 = INT8+INT16 (default, backward compatible), 0 = pure INT8 (compact)
-HAS_INT16      ?= 1
+HAS_INT16           ?= 1
+# Optional operator switches: 1 = full ISA (default), 0 = trim unused op datapaths
+HAS_BILINEAR_RESIZE ?= 1
+HAS_DECONV          ?= 1
+HAS_MUL             ?= 1
+# Compute FSM cycle-histogram debug counters (0x1A0-0x1D0):
+# empty -> npu_defines.vh default (0 under TARGET_FPGA_XILINX, 1 otherwise)
+HAS_PERF_HIST       ?=
 # PPU & Eltwise vector width: 16 (default, peak throughput) or 8 (compact: -7K LUT / -32 DSP)
 PPU_LANES      ?= 16
 # Legacy DW fallback lane width alias (dense MAC array is always 64 lanes)

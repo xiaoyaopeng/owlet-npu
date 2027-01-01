@@ -150,6 +150,29 @@
 `endif
 `endif
 
+// Optional 13-bucket compute FSM cycle-histogram counters (0x1A0-0x1D0).
+// Costs 13 DSP48E2s + CSR readback mux LUTs; disabled by default on compact
+// Xilinx FPGA builds (override with -DHAS_PERF_HIST=1 for profiling).
+`ifndef HAS_PERF_HIST
+`ifdef TARGET_FPGA_XILINX
+`define HAS_PERF_HIST  0
+`else
+`define HAS_PERF_HIST  1
+`endif
+`endif
+
+// Optional operator feature switches (default 1 for full ISA & unit/E2E coverage;
+// set to 0 to trim unused operator datapaths on area-constrained FPGA/ASIC builds).
+`ifndef HAS_BILINEAR_RESIZE
+`define HAS_BILINEAR_RESIZE 1
+`endif
+`ifndef HAS_DECONV
+`define HAS_DECONV          1
+`endif
+`ifndef HAS_MUL
+`define HAS_MUL             1
+`endif
+
 // ─── Register map base addresses ───
 `define CSR_BASE       12'h000  // Control & Status (Group 0)
 `define LAYER_BASE     12'h040  // Layer parameters (Group 1)

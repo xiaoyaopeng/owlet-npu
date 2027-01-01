@@ -22,7 +22,9 @@ module npu_ctrl #(
     parameter integer OFM_DEPTH   = `OFM_DEPTH,
     parameter integer WGT_DEPTH   = `WGT_DEPTH_W,
     parameter integer PARAM_DEPTH = `PARAM_DEPTH_W,
-    parameter integer HAS_INT16   = `HAS_INT16
+    parameter integer HAS_INT16   = `HAS_INT16,
+    parameter integer HAS_DECONV  = `HAS_DECONV,
+    parameter integer HAS_MUL     = `HAS_MUL
 )(
     input  wire         clk,
     input  wire         rst_n,
@@ -284,7 +286,7 @@ module npu_ctrl #(
     // Per-channel param size: 4 words (16 bytes) per channel
     wire [15:0] param_words = (cfg_layer_mode[3:0] == 4'd4
                                || cfg_layer_mode[3:0] == 4'd7
-                               || cfg_layer_mode[3:0] == 4'd8)
+                               || ((HAS_MUL != 0) && (cfg_layer_mode[3:0] == 4'd8)))
                               ? cfg_param_count        // Add/Concat/Mul: direct word count
                               : cfg_param_count * 4;  // Conv2D: 4 words per channel
 
@@ -336,7 +338,7 @@ module npu_ctrl #(
     wire        wgt_k_slice = cfg_wgt_layout && cfg_dma_wgt_per_oc[31]
                             && (cfg_layer_mode[3:0] == 4'd0
                                 || cfg_layer_mode[3:0] == 4'd2
-                                || cfg_layer_mode[3:0] == 4'd6);
+                                || ((HAS_DECONV != 0) && (cfg_layer_mode[3:0] == 4'd6)));
     wire        wgt_half_cap = cfg_dma_wgt_per_oc[30] && !cfg_dma_wgt_per_oc[31];
     wire [31:0] wgt_group_stride = wgt_k_slice
                                  ? {1'b0, cfg_dma_wgt_per_oc[30:0]}
@@ -551,11 +553,12 @@ module npu_ctrl #(
     wire skip_store    = (fuse_start | fuse_mid) & (cfg_tile_h == 16'd0);
     wire is_add_op     = (cfg_layer_mode[3:0] == 4'd4);
     wire is_concat_op  = (cfg_layer_mode[3:0] == 4'd7);
-    wire is_mul_op     = (cfg_layer_mode[3:0] == 4'd8);
+    wire is_mul_op     = (HAS_MUL != 0) && (cfg_layer_mode[3:0] == 4'd8);
     wire is_dual_in    = is_add_op || (is_mul_op && (cfg_dma_wgt_size == 32'd0));
 
     // ─── DW / Global-Pool slice-streaming detect (latched in S_START_PREP / super slot) ───
-    localparam integer ASZ_SH = $clog2(`ARRAY_SIZE);
+    // Both dw_stream (64-lane Row-Engine) and pool_vec_stream (64ch INT8 / 32ch INT16)
+    // stream contiguous per-pixel channel slices from DDR via 2D DMA.
     wire [31:0] in_hw_elems      = cfg_in_hw_elems;
     wire        dw_stream_c      = (cfg_layer_mode[3:0] == 4'd1) && (cfg_tile_h == 16'd0)
                                 && ({8'd0, cfg_kernel_h} == cfg_in_h)
@@ -572,37 +575,33 @@ module npu_ctrl #(
     wire        pool_vec_stream  = r_pool_vec_stream;
     wire        slice_stream     = r_dw_stream | r_pool_stream;
     wire [15:0] dws_row_len      = pool_vec_stream ? 16'd16
-                                 : (eff_int16 ? (`ARRAY_SIZE >> 1) : (`ARRAY_SIZE >> 2));
+                                 : (eff_int16 ? 16'd32 : 16'd16);
     wire [15:0] dws_row_count    = in_hw_elems[15:0];
     wire [31:0] dws_stride       = in_pixel_bytes;
     wire [31:0] dws_act_words32  = pool_vec_stream ? (in_hw_elems << 4)
-                                 : (eff_int16 ? (in_hw_elems << (ASZ_SH - 1))
-                                              : (in_hw_elems << (ASZ_SH - 2)));
-    wire [31:0] dws_wgt_words32  = sh_esz32(dw_k_elems << (ASZ_SH - 2), cfg_int16);
+                                 : (eff_int16 ? (in_hw_elems << 5)
+                                              : (in_hw_elems << 4));
+    wire [31:0] dws_wgt_words32  = sh_esz32(dw_k_elems << 4, cfg_int16);
     wire [15:0] dws_wgt_words    = dws_wgt_words32[15:0];
 
     wire [31:0] initial_wgt_words = r_use_dense_init_wgt
                                   ? r_init_dense_wgt_words
                                   : r_init_wgt_words_other;
-    // Dense row groups are 64/32/16/8/... channels depending on what fits
-    // WGT SRAM. Vectorized global-pool streaming reloads 64ch INT8 / 32ch INT16.
-    wire        row_param_grp_c = cfg_wgt_layout && !dw_stream_c
+    // Dense & DW row groups (including 64-lane dw_stream) reload params per OC group.
+    // Vectorized global-pool streaming reloads 64ch INT8 / 32ch INT16.
+    wire        row_param_grp_c = cfg_wgt_layout
                                && ((cfg_layer_mode[3:0] == 4'd0)
                                    || (cfg_layer_mode[3:0] == 4'd2)
-                                   || (cfg_layer_mode[3:0] == 4'd6)
+                                   || ((HAS_DECONV != 0) && (cfg_layer_mode[3:0] == 4'd6))
                                    || ((cfg_layer_mode[3:0] == 4'd1)
                                        && (dw_k_elems != 32'd0)));
     wire        row_param_grp   = r_row_param_grp;
     wire [15:0] param_grp_words_c = row_param_grp_c
                                   ? ({9'd0, row_ctrl_group_c} << 2)
-                                  : pool_vec_stream_c
-                                  ? (eff_int16 ? 16'd128 : 16'd256)
-                                  : (`ARRAY_SIZE * 4);
+                                  : (eff_int16 ? 16'd128 : 16'd256);
     wire [15:0] param_grp_words   = row_param_grp
                                   ? ({9'd0, row_ctrl_group} << 2)
-                                  : pool_vec_stream
-                                  ? (eff_int16 ? 16'd128 : 16'd256)
-                                  : (`ARRAY_SIZE * 4);
+                                  : (eff_int16 ? 16'd128 : 16'd256);
     wire [31:0] initial_param_words = param_needs_reload ? {16'd0, param_grp_words}
                                                          : {16'd0, param_words};
     wire [15:0] padded_tile_out_row_words = (cfg_ctrl_out_row_w[15:0] != 16'd0)
@@ -628,7 +627,7 @@ module npu_ctrl #(
                              && ({16'd0, cfg_in_c} <= 16'd1024)
                              && (row_dense_grp != 7'd0)
                              && (kd_elems32 != 32'd0);
-    wire        deconv_on_row = cfg_wgt_layout
+    wire        deconv_on_row = (HAS_DECONV != 0) && cfg_wgt_layout
                              && (cfg_layer_mode[3:0] == 4'd6)
                              && ({16'd0, cfg_in_c} <= 16'd1024)
                              && (row_dense_grp != 7'd0)
@@ -638,6 +637,7 @@ module npu_ctrl #(
                              && (row_dense_grp != 7'd0)
                              && (kd_elems32 != 32'd0);
     wire        no_engine     = ((cfg_layer_mode[3:0] == 4'd6) && !deconv_on_row)
+                             || ((HAS_MUL == 0) && (cfg_layer_mode[3:0] == 4'd8))
                              || ((cfg_layer_mode[3:0] == 4'd2) && !fc_on_row)
                              || ((cfg_layer_mode[3:0] == 4'd0) && !conv_on_row);
     // Guard helpers (evaluated at S_IDLE, see E4-E7 below)
@@ -1023,7 +1023,7 @@ module npu_ctrl #(
                           && cfg_wgt_layout
                           && ((cfg_layer_mode[3:0] == 4'd0)
                               || (cfg_layer_mode[3:0] == 4'd2)
-                              || (cfg_layer_mode[3:0] == 4'd6))
+                              || ((HAS_DECONV != 0) && (cfg_layer_mode[3:0] == 4'd6)))
                           && (cfg_wgt_sram_base == 32'd0)
                           && (wgt_group_stride != 32'd0)
                           && (wgt_group_stride <= {16'd0, eff_wgt_half})
@@ -1073,8 +1073,7 @@ module npu_ctrl #(
     wire [31:0] shared_param_grp_off_bytes =
         row_param_grp ? ((row_ctrl_group == 7'd0) ? 32'd0
                          : (({16'd0, sel_param_grp_idx} << 4) << row_ctrl_sh))
-      : pool_stream   ? ({16'd0, sel_param_grp_idx} << 4)
-                      : ({16'd0, sel_param_grp_idx} << (ASZ_SH + 4));
+                      : ({16'd0, sel_param_grp_idx} << 4);
     // Shared factored DMA launch operands (deduplicates repeated 32-bit adders/subtractors/muxes)
     wire [31:0] nxt_tile_2d_off_w      = next_row_addr_off + next_col_addr_off;
     wire [31:0] nxt_tile_ext_w         = use_2d_load ? next_tile_in_addr_2d : next_tile_ddr_addr;
@@ -1107,7 +1106,7 @@ module npu_ctrl #(
     wire        sh_dma_pf_addb_w   = (state == S_WAIT_COMP) && dma_done && prefetch_active && bg_prefetch_en
                                   && (is_dual_in || is_concat_op) && (cfg_dma_add_b_addr != 32'd0) && !prefetch_b_step;
     wire [31:0] sh_dws_act_off_w   = sh_esz32(dw_stream
-                                       ? ({16'd0, oc_group_idx} << ASZ_SH)
+                                       ? ({10'd0, oc_group_idx, 6'd0})
                                        : {16'd0, oc_group_idx}, cfg_int16);
     wire [31:0] sh_dma_off3_a_w    = (state == S_TILE_STORE)      ? r_tile_ddr_offset
                                    : (state == S_RELOAD_WGT_FIRE) ? r_rel_grp_off_b
@@ -1625,7 +1624,7 @@ module npu_ctrl #(
                                            && cfg_wgt_layout
                                            && (cfg_layer_mode[3:0] == 4'd0
                                                || cfg_layer_mode[3:0] == 4'd2
-                                               || cfg_layer_mode[3:0] == 4'd6);
+                                               || ((HAS_DECONV != 0) && (cfg_layer_mode[3:0] == 4'd6)));
                     r_init_wgt_words_other <= dw_stream ? {16'd0, dws_wgt_words}
                                             : wgt_k_slice ? (sh_esz32(init_ks_elems_c << 6, cfg_int16) >> 2)
                                             : (cfg_dma_wgt_per_oc != 32'd0) ? wgt_group_stride
@@ -1643,7 +1642,7 @@ module npu_ctrl #(
                         r_start_err_early <= 4'd5;
                     else if ((cfg_layer_mode[3:0] == 4'd0
                               || cfg_layer_mode[3:0] == 4'd2
-                              || cfg_layer_mode[3:0] == 4'd6)
+                              || ((HAS_DECONV != 0) && (cfg_layer_mode[3:0] == 4'd6)))
                              && (kd_elems32 > 32'd65535))
                         r_start_err_early <= 4'd6;
                     else if (avg_gpool_bad_cnt)

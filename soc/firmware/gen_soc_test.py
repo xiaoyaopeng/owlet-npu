@@ -1567,7 +1567,7 @@ def realign_kmajor_weights(meta, data):
     for i, (m, d) in enumerate(zip(meta, data)):
         if m.get('wgt_layout', 0) != WGT_LAYOUT_K_MAJOR or len(d.get('wgt', [])) == 0:
             continue
-        if m['op_type'] == 1 and not _dw_stream(m):
+        if m['op_type'] == 1:
             if WGT_ALIGN_64B and not m.get('_wgt_aligned_64b', False):
                 es = 2 if m.get('data_type', 0) == 1 else 1
                 dtype = np.int16 if es == 2 else np.int8
@@ -1605,31 +1605,6 @@ def prepare_row_weights(meta, data):
     for i, (m, d) in enumerate(zip(meta, data)):
         op = m['op_type']
         if op not in (0, 1, 2) or len(d['wgt']) == 0:
-            continue
-        if op == 1 and _dw_stream(m):
-            # The streaming engine reloads contiguous 16-channel blocks where
-            # every channel owns KH*KW adjacent elements ([C][KH][KW]).  Fresh
-            # converter output can already be K-major ([KH][KW][C]); changing
-            # only the descriptor bit would then make every reload interpret
-            # the right bytes in the wrong order.
-            if m.get('wgt_layout', 0) == WGT_LAYOUT_K_MAJOR:
-                es = 2 if m.get('data_type', 0) == 1 else 1
-                dtype = np.int16 if es == 2 else np.int8
-                kh, kw, oc = m['kernel_h'], m['kernel_w'], m['out_c']
-                raw = _words_to_bytes(d['wgt'])
-                expect = oc * kh * kw * es
-                if len(raw) != expect:
-                    raise RuntimeError(
-                        f"L{i} DW-stream weight bytes {len(raw)} != {expect}")
-                weights = dw_weights_from_blob(
-                    raw, WGT_LAYOUT_K_MAJOR, oc, kh, kw, dtype)
-                d['wgt'] = _bytes_to_words(
-                    dw_weights_to_blob(weights, WGT_LAYOUT_OC_MAJOR))
-                print(f"  L{i} depthwise stream K-major -> OC-major")
-            else:
-                print(f"  L{i} depthwise stream stays OC-major")
-            m['wgt_layout'] = WGT_LAYOUT_OC_MAJOR
-            m['wgt_per_oc_words'] = 0
             continue
         if m.get('wgt_layout', 0) == WGT_LAYOUT_K_MAJOR:
             # Already K-major. Realign the group width to this layer's weight
