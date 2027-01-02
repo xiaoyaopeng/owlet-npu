@@ -35,6 +35,7 @@ module npu_act_pool #(
     parameter PRE_ROT_A      = 0, // 1 = p0_a_wdata is already pre-rotated by a_addr[1:0] at DMA FF output (0 LUTs before 160 BRAM DIBDI pins)
     parameter NO_SCALAR_B_WR = 0, // 1 = all Port B writes use non-zero b_wmask + b_wdata_wide (drops 512b wr_scalar mux)
     parameter WGT_ALIGN_64B  = `WGT_ALIGN_64B, // 1 = S1: p2 Port-B reads are 64B (16-word) aligned (drops p2 rotr512_w + p2 straddle)
+    parameter CH_ALIGN_16B   = `CH_ALIGN_16B,  // 1 = 16B (4-word) aligned Port-B act/ofm (drops 2-cycle split + halves 512b rotators)
     parameter DMA_ALIGN_16B  = `DMA_ALIGN_16B, // 1 = S4: Port-A 128b accesses are 16B (4-word) aligned (drops Port-A straddle + sub-bank adders)
     parameter PORT_A_WR_ONLY = 0,              // 1 = Port A write-only (drops p*_a_rdata muxes; top bank always WGT-only -> 1W1R SDP)
     parameter MERGE_ACT_RD   = 0               // 1 = fold act_role_swap/act_rd_ofm inside pool: p0_b_rdata=comp (1x rotr512+p1buf), p1_b_rdata=dma (128b chunk rot only under S4)
@@ -119,6 +120,7 @@ module npu_act_pool #(
     localparam USE_EXT_ROT  = 0;
 `endif
     localparam USE_WGT_A64  = USE_EXT_ROT && (WGT_ALIGN_64B != 0);
+    localparam USE_ACT_A16  = USE_EXT_ROT && (CH_ALIGN_16B  != 0);
     localparam USE_ALIGN_A4 = USE_EXT_ROT && (DMA_ALIGN_16B != 0) && (PORT_A_WORDS == 4);
     localparam USE_MERGE_RD = USE_EXT_ROT && (MERGE_ACT_RD != 0) && USE_ALIGN_A4;
     wire _unused_merge_rd = &{1'b0, act_role_swap, comp_rd_en, comp_rd_ofm, dma_rd_en};
@@ -160,7 +162,7 @@ module npu_act_pool #(
         end
     endfunction
 
-    // 128-bit chunk-only right-rotator (2 stages instead of 4; used by S4 16B-aligned Store DMA)
+    // 128-bit chunk-only rotators (2 stages instead of 4; used by S4 DMA and CH_ALIGN_16B)
     function [511:0] rotr512_q;
         input [511:0] din;
         input [1:0]   qsh;
@@ -168,6 +170,26 @@ module npu_act_pool #(
         begin
             s0        = qsh[0] ? {din[127:0], din[511:128]} : din;
             rotr512_q = qsh[1] ? { s0[255:0],  s0[511:256]} : s0;
+        end
+    endfunction
+
+    function [511:0] rotl512_q;
+        input [511:0] din;
+        input [1:0]   qsh;
+        reg   [511:0] s0;
+        begin
+            s0        = qsh[0] ? {din[383:0], din[511:384]} : din;
+            rotl512_q = qsh[1] ? { s0[255:0],  s0[511:256]} : s0;
+        end
+    endfunction
+
+    function [63:0] rotl64_q;
+        input [63:0] din;
+        input [1:0]  qsh;
+        reg   [63:0] s0;
+        begin
+            s0       = qsh[0] ? {din[47:0], din[63:48]} : din;
+            rotl64_q = qsh[1] ? { s0[31:0],  s0[63:32]} : s0;
         end
     endfunction
 
@@ -249,10 +271,10 @@ module npu_act_pool #(
     wire [ADDR_W:0]   p1_p2_ext_w  = {1'b0, p1_b_addr[ADDR_W-1:2], 2'b00} + {{(ADDR_W-4){1'b0}}, 5'd16};
     wire [ADDR_W:0]   p2_p2_ext_w  = {1'b0, p2_b_addr[ADDR_W-1:2], 2'b00} + {{(ADDR_W-4){1'b0}}, 5'd16};
 
-    wire p0_start_p2_w = USE_EXT_ROT && (!r_p0_p2_act) && (!p0_b_freeze) && p0_b_en
+    wire p0_start_p2_w = USE_EXT_ROT && (!USE_ACT_A16) && (!r_p0_p2_act) && (!p0_b_freeze) && p0_b_en
                       && (p0_b_addr[1:0] != 2'b00)
                       && (p0_b_we ? (|p0_tail_wm_w) : 1'b1);
-    wire p1_start_p2_w = USE_EXT_ROT && (!r_p1_p2_act) && (!p1_b_freeze) && p1_b_en
+    wire p1_start_p2_w = USE_EXT_ROT && (!USE_ACT_A16) && (!r_p1_p2_act) && (!p1_b_freeze) && p1_b_en
                       && (p1_b_addr[1:0] != 2'b00)
                       && (p1_b_we ? (|p1_tail_wm_w) : 1'b1);
     wire p2_start_p2_w = USE_EXT_ROT && (!USE_WGT_A64) && (!r_p2_p2_act) && (!p2_b_freeze) && p2_b_en
@@ -337,30 +359,30 @@ module npu_act_pool #(
         end
     end
 
-    assign p0_b_busy = USE_EXT_ROT ? r_p0_p2_act : 1'b0;
-    assign p1_b_busy = USE_EXT_ROT ? r_p1_p2_act : 1'b0;
+    assign p0_b_busy = (USE_EXT_ROT && !USE_ACT_A16) ? r_p0_p2_act : 1'b0;
+    assign p1_b_busy = (USE_EXT_ROT && !USE_ACT_A16) ? r_p1_p2_act : 1'b0;
     assign p2_b_busy = (USE_EXT_ROT && !USE_WGT_A64) ? r_p2_p2_act : 1'b0;
 
     // Effective Port-B inputs after Pass-2 mux & freeze gating
-    wire                  p0_b_en_eff   = (USE_EXT_ROT && r_p0_p2_act) ? 1'b1 : (p0_b_en && !p0_b_freeze);
-    wire                  p0_b_we_eff   = (USE_EXT_ROT && r_p0_p2_act) ? r_p0_p2_we : (p0_b_we && !p0_b_freeze);
-    wire [ADDR_W-1:0]     p0_b_addr_eff = (USE_EXT_ROT && r_p0_p2_act) ? r_p0_p2_addr : p0_b_addr;
-    wire                  p0_b_oob_eff  = (USE_EXT_ROT && r_p0_p2_act) ? r_p0_p2_oob  : 1'b0;
-    wire [BEAT_BYTES-1:0] p0_b_wm_eff   = (USE_EXT_ROT && r_p0_p2_act) ? (r_p0_p2_we ? {52'd0, r_p0_p2_wm} : {BEAT_BYTES{1'b0}})
-                                        : USE_EXT_ROT ? split_keep_wm(p0_b_wmask, p0_b_addr[1:0])
+    wire                  p0_b_en_eff   = (USE_EXT_ROT && !USE_ACT_A16 && r_p0_p2_act) ? 1'b1 : (p0_b_en && !p0_b_freeze);
+    wire                  p0_b_we_eff   = (USE_EXT_ROT && !USE_ACT_A16 && r_p0_p2_act) ? r_p0_p2_we : (p0_b_we && !p0_b_freeze);
+    wire [ADDR_W-1:0]     p0_b_addr_eff = (USE_EXT_ROT && !USE_ACT_A16 && r_p0_p2_act) ? r_p0_p2_addr : p0_b_addr;
+    wire                  p0_b_oob_eff  = (USE_EXT_ROT && !USE_ACT_A16 && r_p0_p2_act) ? r_p0_p2_oob  : 1'b0;
+    wire [BEAT_BYTES-1:0] p0_b_wm_eff   = (USE_EXT_ROT && !USE_ACT_A16 && r_p0_p2_act) ? (r_p0_p2_we ? {52'd0, r_p0_p2_wm} : {BEAT_BYTES{1'b0}})
+                                        : (USE_EXT_ROT && !USE_ACT_A16) ? split_keep_wm(p0_b_wmask, p0_b_addr[1:0])
                                         : p0_b_wmask;
-    wire [BEAT_W-1:0]     p0_b_wd_eff   = (USE_EXT_ROT && r_p0_p2_act) ? {416'd0, r_p0_p2_wd} : p0_wd_src;
-    wire                  p0_b_sc_eff   = (USE_EXT_ROT && r_p0_p2_act) ? 1'b0 : (p0_b_we && !p0_b_freeze && (p0_b_wmask == {BEAT_BYTES{1'b0}}));
+    wire [BEAT_W-1:0]     p0_b_wd_eff   = (USE_EXT_ROT && !USE_ACT_A16 && r_p0_p2_act) ? {416'd0, r_p0_p2_wd} : p0_wd_src;
+    wire                  p0_b_sc_eff   = (USE_EXT_ROT && !USE_ACT_A16 && r_p0_p2_act) ? 1'b0 : (p0_b_we && !p0_b_freeze && (p0_b_wmask == {BEAT_BYTES{1'b0}}));
 
-    wire                  p1_b_en_eff   = (USE_EXT_ROT && r_p1_p2_act) ? 1'b1 : (p1_b_en && !p1_b_freeze);
-    wire                  p1_b_we_eff   = (USE_EXT_ROT && r_p1_p2_act) ? r_p1_p2_we : (p1_b_we && !p1_b_freeze);
-    wire [ADDR_W-1:0]     p1_b_addr_eff = (USE_EXT_ROT && r_p1_p2_act) ? r_p1_p2_addr : p1_b_addr;
-    wire                  p1_b_oob_eff  = (USE_EXT_ROT && r_p1_p2_act) ? r_p1_p2_oob  : 1'b0;
-    wire [BEAT_BYTES-1:0] p1_b_wm_eff   = (USE_EXT_ROT && r_p1_p2_act) ? (r_p1_p2_we ? {52'd0, r_p1_p2_wm} : {BEAT_BYTES{1'b0}})
-                                        : USE_EXT_ROT ? split_keep_wm(p1_b_wmask, p1_b_addr[1:0])
+    wire                  p1_b_en_eff   = (USE_EXT_ROT && !USE_ACT_A16 && r_p1_p2_act) ? 1'b1 : (p1_b_en && !p1_b_freeze);
+    wire                  p1_b_we_eff   = (USE_EXT_ROT && !USE_ACT_A16 && r_p1_p2_act) ? r_p1_p2_we : (p1_b_we && !p1_b_freeze);
+    wire [ADDR_W-1:0]     p1_b_addr_eff = (USE_EXT_ROT && !USE_ACT_A16 && r_p1_p2_act) ? r_p1_p2_addr : p1_b_addr;
+    wire                  p1_b_oob_eff  = (USE_EXT_ROT && !USE_ACT_A16 && r_p1_p2_act) ? r_p1_p2_oob  : 1'b0;
+    wire [BEAT_BYTES-1:0] p1_b_wm_eff   = (USE_EXT_ROT && !USE_ACT_A16 && r_p1_p2_act) ? (r_p1_p2_we ? {52'd0, r_p1_p2_wm} : {BEAT_BYTES{1'b0}})
+                                        : (USE_EXT_ROT && !USE_ACT_A16) ? split_keep_wm(p1_b_wmask, p1_b_addr[1:0])
                                         : p1_b_wmask;
-    wire [BEAT_W-1:0]     p1_b_wd_eff   = (USE_EXT_ROT && r_p1_p2_act) ? {416'd0, r_p1_p2_wd} : p1_wd_src;
-    wire                  p1_b_sc_eff   = (USE_EXT_ROT && r_p1_p2_act) ? 1'b0 : (p1_b_we && !p1_b_freeze && (p1_b_wmask == {BEAT_BYTES{1'b0}}));
+    wire [BEAT_W-1:0]     p1_b_wd_eff   = (USE_EXT_ROT && !USE_ACT_A16 && r_p1_p2_act) ? {416'd0, r_p1_p2_wd} : p1_wd_src;
+    wire                  p1_b_sc_eff   = (USE_EXT_ROT && !USE_ACT_A16 && r_p1_p2_act) ? 1'b0 : (p1_b_we && !p1_b_freeze && (p1_b_wmask == {BEAT_BYTES{1'b0}}));
 
     wire                  p2_b_en_eff   = (USE_EXT_ROT && !USE_WGT_A64 && r_p2_p2_act) ? 1'b1 : (p2_b_en && !p2_b_freeze);
     wire [ADDR_W-1:0]     p2_b_addr_eff = (USE_EXT_ROT && !USE_WGT_A64 && r_p2_p2_act) ? r_p2_p2_addr : p2_b_addr;
@@ -526,8 +548,10 @@ module npu_act_pool #(
             wire [511:0] wr_b_wd_in = {p0_wd_src[511:96],
                                        p0_b_we_eff ? p0_b_wd_eff[95:0] : p1_b_wd_eff[95:0]};
 
-            wire [511:0] wr_wd_rot  = rotl512_w(wr_b_wd_in, wr_b_rot);
-            wire [63:0]  wr_wm_rot  = rotl64_n(wr_b_wm_in,  wr_b_rot);
+            wire [511:0] wr_wd_rot  = USE_ACT_A16 ? rotl512_q(wr_b_wd_in, wr_b_rot[3:2])
+                                                  : rotl512_w(wr_b_wd_in, wr_b_rot);
+            wire [63:0]  wr_wm_rot  = USE_ACT_A16 ? rotl64_q(wr_b_wm_in,  wr_b_rot[3:2])
+                                                  : rotl64_n(wr_b_wm_in,  wr_b_rot);
             wire         wr_scalar  = (NO_SCALAR_B_WR != 0)
                                     ? 1'b0
                                     : (p0_b_sc_eff || p1_b_sc_eff);
@@ -563,10 +587,14 @@ module npu_act_pool #(
             wire [3:0] p1_b_rot = p1_b_off[3:0];
             wire [3:0] p2_b_rot = p2_b_off[3:0];
 
-            wire [511:0] p0_wd_rot = rotl512_w(p0_b_wd_eff, p0_b_rot);
-            wire [63:0]  p0_wm_rot = rotl64_n(p0_b_wm_eff,  p0_b_rot);
-            wire [511:0] p1_wd_rot = rotl512_w(p1_b_wd_eff, p1_b_rot);
-            wire [63:0]  p1_wm_rot = rotl64_n(p1_b_wm_eff,  p1_b_rot);
+            wire [511:0] p0_wd_rot = USE_ACT_A16 ? rotl512_q(p0_b_wd_eff, p0_b_rot[3:2])
+                                                 : rotl512_w(p0_b_wd_eff, p0_b_rot);
+            wire [63:0]  p0_wm_rot = USE_ACT_A16 ? rotl64_q(p0_b_wm_eff,  p0_b_rot[3:2])
+                                                 : rotl64_n(p0_b_wm_eff,  p0_b_rot);
+            wire [511:0] p1_wd_rot = USE_ACT_A16 ? rotl512_q(p1_b_wd_eff, p1_b_rot[3:2])
+                                                 : rotl512_w(p1_b_wd_eff, p1_b_rot);
+            wire [63:0]  p1_wm_rot = USE_ACT_A16 ? rotl64_q(p1_b_wm_eff,  p1_b_rot[3:2])
+                                                 : rotl64_n(p1_b_wm_eff,  p1_b_rot);
 
             wire p0_b_scalar_we = p0_b_sc_eff;
             wire p1_b_scalar_we = p1_b_sc_eff;
@@ -993,18 +1021,29 @@ module npu_act_pool #(
                 end
             end
 
-            wire [511:0] comp_b_rot = rotr512_w(comp_b_raw, r_comp_b_meta);
+            wire [511:0] comp_b_rot = USE_ACT_A16 ? rotr512_q(comp_b_raw, r_comp_b_meta[3:2])
+                                                  : rotr512_w(comp_b_raw, r_comp_b_meta);
             wire [511:0] p2_b_rot   = USE_WGT_A64 ? p2_b_raw : rotr512_w(p2_b_raw, r_p2_b_meta);
 
             wire [511:0] comp_rdata_oob, dma_rdata_oob, p2_rdata_oob;
             wire [3:0] dma_zero;
             genvar mwz, mqz;
-            for (mwz = 0; mwz < 16; mwz = mwz + 1) begin : g_moob_c
-                wire cwz = (!r_comp_b_valid)
-                        || (r_comp_b_tail_oob && (({1'b0, mwz[3:0]} + {1'b0, r_comp_b_meta}) >= 5'd16));
+            if (USE_ACT_A16) begin : g_moob_c_a16
+                for (mqz = 0; mqz < 4; mqz = mqz + 1) begin : g_cqz
+                    wire cwz_q = (!r_comp_b_valid)
+                              || (r_comp_b_tail_oob && (({1'b0, mqz[1:0]} + {1'b0, r_comp_b_meta[3:2]}) >= 3'd4));
+                    assign comp_rdata_oob[128*mqz +: 128] = cwz_q ? 128'd0 : comp_b_rot[128*mqz +: 128];
+                end
+            end else begin : g_moob_c_a4
+                for (mwz = 0; mwz < 16; mwz = mwz + 1) begin : g_moob_c
+                    wire cwz = (!r_comp_b_valid)
+                            || (r_comp_b_tail_oob && (({1'b0, mwz[3:0]} + {1'b0, r_comp_b_meta}) >= 5'd16));
+                    assign comp_rdata_oob[32*mwz +: 32] = cwz ? 32'd0 : comp_b_rot[32*mwz +: 32];
+                end
+            end
+            for (mwz = 0; mwz < 16; mwz = mwz + 1) begin : g_moob_p2
                 wire pwz = (!r_p2_b_valid)
                         || (r_p2_b_tail_oob && (({1'b0, mwz[3:0]} + {1'b0, r_p2_b_meta}) >= 5'd16));
-                assign comp_rdata_oob[32*mwz +: 32] = cwz ? 32'd0 : comp_b_rot[32*mwz +: 32];
                 assign p2_rdata_oob[32*mwz +: 32]   = pwz ? 32'd0 : p2_b_rot[32*mwz +: 32];
             end
             // Raw 4x128b sub-bank order for u_dma_wr (RAW_WIDE_Q=1): drops 512b rotr512_q
@@ -1019,15 +1058,20 @@ module npu_act_pool #(
                 assign dma_rdata_oob[128*mqz +: 128] = dma_zero[mqz] ? 128'd0 : dma_b_raw[128*mqz +: 128];
             end
 
-            // Single 480-bit Pass-1 buffer + merge_p1_p2 for Compute only (DMA never splits under S4)
-            reg [479:0] r_comp_p1_buf;
-            always @(posedge clk) begin
-                if (comp_rd_p2_w)
-                    r_comp_p1_buf <= comp_rdata_oob[479:0];
+            // Single 480-bit Pass-1 buffer + merge_p1_p2 for Compute only (omitted under CH_ALIGN_16B)
+            wire [511:0] comp_rdata_final;
+            if (!USE_ACT_A16) begin : g_mcomp_merge
+                reg [479:0] r_comp_p1_buf;
+                always @(posedge clk) begin
+                    if (comp_rd_p2_w)
+                        r_comp_p1_buf <= comp_rdata_oob[479:0];
+                end
+                assign comp_rdata_final = r_comp_p2_merge
+                                        ? merge_p1_p2(r_comp_p1_buf, comp_rdata_oob[95:0], r_comp_p2_mk)
+                                        : comp_rdata_oob;
+            end else begin : g_mcomp_nomerge
+                assign comp_rdata_final = comp_rdata_oob;
             end
-            wire [511:0] comp_rdata_final = r_comp_p2_merge
-                                          ? merge_p1_p2(r_comp_p1_buf, comp_rdata_oob[95:0], r_comp_p2_mk)
-                                          : comp_rdata_oob;
 
             wire [511:0] p2_rdata_final;
             if (!USE_WGT_A64) begin : g_mp2_merge

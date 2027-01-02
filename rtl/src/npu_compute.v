@@ -38,7 +38,10 @@ module npu_compute #(
     parameter HAS_INT16           = `HAS_INT16,
     parameter HAS_BILINEAR_RESIZE = `HAS_BILINEAR_RESIZE,
     parameter HAS_DECONV          = `HAS_DECONV,
-    parameter HAS_MUL             = `HAS_MUL
+    parameter HAS_MUL             = `HAS_MUL,
+    parameter HAS_SUPER_BLOCK     = `HAS_SUPER_BLOCK,
+    parameter HAS_HW_TILING       = `HAS_HW_TILING,
+    parameter CH_ALIGN_16B        = `CH_ALIGN_16B
 )(
     input  wire                         clk,
     input  wire                         rst_n,
@@ -294,12 +297,16 @@ module npu_compute #(
     assign dbg_state = state;
     // Group-major owns the spatial loop and is therefore incompatible with
     // an externally owned single-tile invocation.
-    wire group_major_active = cfg_group_major && !single_tile_active;
+    localparam integer EFF_SUPER_BLOCK = (HAS_SUPER_BLOCK != 0) && (HAS_HW_TILING != 0);
+    wire single_tile_eff     = (EFF_SUPER_BLOCK != 0) && single_tile_active;
+    wire external_origin_eff = (EFF_SUPER_BLOCK != 0) && external_origin_active;
+    wire halo_expand_eff     = (EFF_SUPER_BLOCK != 0) && halo_expand_active;
+    wire group_major_active  = (HAS_HW_TILING != 0) && cfg_group_major && !single_tile_eff;
     wire signed [17:0] halo_global_oh = external_origin_h
                                       + $signed({1'b0, ppu_oh});
     wire signed [17:0] halo_global_ow = external_origin_w
                                       + $signed({1'b0, ppu_ow});
-    wire halo_output_pad = halo_expand_active
+    wire halo_output_pad = halo_expand_eff
                          && ((halo_global_oh < 0)
                              || (halo_global_oh >= $signed({2'b0, cfg_out_h}))
                              || (halo_global_ow < 0)
@@ -1027,12 +1034,12 @@ module npu_compute #(
     reg signed [18:0] inw_sub_org_pl_m4_r;
     reg signed [18:0] dec_org_h_add_pt_r;
     reg signed [18:0] dec_org_w_add_pl_r;
-    wire signed [18:0] tile_org_h_s19 = external_origin_active
+    wire signed [18:0] tile_org_h_s19 = external_origin_eff
                                       ? {{2{external_origin_h[16]}}, external_origin_h}
-                                      : $signed({3'd0, tile_oh_origin});
-    wire signed [18:0] tile_org_w_s19 = external_origin_active
+                                      : ((HAS_HW_TILING != 0) ? $signed({3'd0, tile_oh_origin}) : 19'sd0);
+    wire signed [18:0] tile_org_w_s19 = external_origin_eff
                                       ? {{2{external_origin_w[16]}}, external_origin_w}
-                                      : $signed({3'd0, tile_ow_origin});
+                                      : ((HAS_HW_TILING != 0) ? $signed({3'd0, tile_ow_origin}) : 19'sd0);
 `ifdef TARGET_FPGA_XILINX
     // FPGA-only: map 19x4 tile origin stride multiplies to idle DSP48E2s
     (* use_dsp = "yes" *) wire signed [27:0] org_h_sh_p28 = tile_org_h_s19 * $signed({1'b0, cfg_stride_h});
@@ -1351,6 +1358,18 @@ module npu_compute #(
         end
     endfunction
 
+    // 3-stage 512-bit 8-byte-chunk left-rotator (CH_ALIGN_16B=1, sh[5:3] only)
+    function [511:0] rotl512_q8;
+        input [511:0] din;
+        input [2:0]   sh;
+        reg   [511:0] s0, s1;
+        begin
+            s0         = sh[0] ? {din[447:0], din[511:448]} : din;
+            s1         = sh[1] ? { s0[383:0],  s0[511:384]} : s0;
+            rotl512_q8 = sh[2] ? { s1[255:0],  s1[511:256]} : s1;
+        end
+    endfunction
+
     // 4-stage 512-bit word left-rotator (S2: CH_ALIGN_4B=1, sh[5:2] only)
     function [511:0] rotl512_w;
         input [511:0] din;
@@ -1414,10 +1433,14 @@ module npu_compute #(
 `else
     wire [5:0]   act_rot_b_pre  = act_rot_b_base;
 `endif
-    wire [5:0]   act_rot_b      = (`CH_ALIGN_4B != 0)
+    wire [5:0]   act_rot_b      = (CH_ALIGN_16B != 0)
+                                ? {act_rot_b_pre[5:3], 3'b000}
+                                : (`CH_ALIGN_4B != 0)
                                 ? {act_rot_b_pre[5:2], 2'b00}
                                 : (act_rot_b_pre - {4'd0, ga_f_skip[4][1:0]});
-    wire [511:0] act_aln_w      = (`CH_ALIGN_4B != 0)
+    wire [511:0] act_aln_w      = (CH_ALIGN_16B != 0)
+                                ? rotl512_q8(act_rd_data, act_rot_b_pre[5:3])
+                                : (`CH_ALIGN_4B != 0)
                                 ? rotl512_w(act_rd_data, act_rot_b_pre[5:2])
                                 : rotl512_b(act_rd_data, act_rot_b);
     // Hoist zero-point padding onto the 512-bit beat BEFORE 64x16b sign-extension
@@ -1756,17 +1779,18 @@ module npu_compute #(
     wire [3:0]  giss_slot_new  = dw_col_mode ? {dw_col_iss[1:0], ga_fh[1:0]} : ga_t[3:0];
 
     // ─── Offline Geometry Selectors & Multiplier-Free Raster Wires ───
-    wire [15:0] tile_oh_w     = tile_oh_r;
-    wire [15:0] tile_ow_w     = tile_ow_r;
-    wire        is_last_ty_w  = (cfg_tile_h != 16'd0) && ((tile_y + 16'd1) >= cfg_tile_num_h);
-    wire        is_last_tx_w  = (cfg_tile_h != 16'd0) && ((tile_x + 16'd1) >= cfg_tile_num_w);
-    wire [15:0] cur_tile_h_w  = single_tile_active ? single_tile_h_actual
-                              : (cfg_tile_h == 16'd0) ? cfg_out_h
+    wire [15:0] tile_oh_w     = (HAS_HW_TILING != 0) ? tile_oh_r : 16'd0;
+    wire [15:0] tile_ow_w     = (HAS_HW_TILING != 0) ? tile_ow_r : 16'd0;
+    wire        is_last_ty_w  = (HAS_HW_TILING != 0) && (cfg_tile_h != 16'd0) && ((tile_y + 16'd1) >= cfg_tile_num_h);
+    wire        is_last_tx_w  = (HAS_HW_TILING != 0) && (cfg_tile_h != 16'd0) && ((tile_x + 16'd1) >= cfg_tile_num_w);
+    wire [15:0] cur_tile_h_w  = single_tile_eff ? single_tile_h_actual
+                              : (HAS_HW_TILING == 0 || cfg_tile_h == 16'd0) ? cfg_out_h
                               : is_last_ty_w ? cfg_tile_tail_hw[15:0] : cfg_tile_h;
-    wire [15:0] cur_tile_w_w  = single_tile_active ? single_tile_w_actual
-                              : (cfg_tile_h == 16'd0) ? cfg_out_w
+    wire [15:0] cur_tile_w_w  = single_tile_eff ? single_tile_w_actual
+                              : (HAS_HW_TILING == 0 || cfg_tile_h == 16'd0) ? cfg_out_w
                               : is_last_tx_w ? cfg_tile_tail_hw[31:16] : cfg_tile_w;
-    wire [31:0] cur_tile_vol_w = ({is_last_ty_w, is_last_tx_w} == 2'b00) ? cfg_tile_vol_00
+    wire [31:0] cur_tile_vol_w = (HAS_HW_TILING == 0) ? cfg_tile_vol_00
+                               : ({is_last_ty_w, is_last_tx_w} == 2'b00) ? cfg_tile_vol_00
                                : ({is_last_ty_w, is_last_tx_w} == 2'b01) ? cfg_tile_vol_01
                                : ({is_last_ty_w, is_last_tx_w} == 2'b10) ? cfg_tile_vol_10
                                                                          : cfg_tile_vol_11;
@@ -1780,8 +1804,8 @@ module npu_compute #(
                                                      : {3'd0, row_pv, 3'd0};
 
     // Add/Concat element volume: normal tiled mode uses padded interior volume (cfg_tile_vol_00);
-    // Super-Block (single_tile_active) uses registered border-clipped volume (cur_tile_vol_r).
-    wire [31:0] add_ept_w        = single_tile_active ? cur_tile_vol_r : cfg_tile_vol_00;
+    // Super-Block (single_tile_eff) uses registered border-clipped volume (cur_tile_vol_r).
+    wire [31:0] add_ept_w        = single_tile_eff ? cur_tile_vol_r : cfg_tile_vol_00;
     wire [31:0] concat_wb_boff_w = (concat_pix_off_acc
                                   + {16'd0, concat_offset} + {16'd0, concat_ch_cnt})
                                  << (cfg_int16 ? 1 : 0);
@@ -2274,11 +2298,13 @@ module npu_compute #(
     wire        abuf_wr_en_w    = ga_smp_en_w && !row_dw;
     // S2 gathers whole words: C, the slice boundaries and the 64-byte
     // continuation step are word-aligned. Share each four-byte write enable.
-    wire [5:0]  abuf_wr_off0_w  = (`CH_ALIGN_4B != 0) ? {act_rot_b_base[5:2], 2'b00}
-                                                       : act_rot_b_base;
+    wire [5:0]  abuf_wr_off0_w  = (CH_ALIGN_16B != 0) ? {act_rot_b_base[5:4], 4'b0000}
+                                : (`CH_ALIGN_4B != 0) ? {act_rot_b_base[5:2], 2'b00}
+                                                      : act_rot_b_base;
     wire [6:0]  abuf_take_b_w   = cfg_int16 ? {gs_take_el_w[5:0], 1'b0} : gs_take_el_w;
-    wire [6:0]  abuf_wr_nb_w    = (`CH_ALIGN_4B != 0) ? {abuf_take_b_w[6:2], 2'b00}
-                                                       : abuf_take_b_w;
+    wire [6:0]  abuf_wr_nb_w    = (CH_ALIGN_16B != 0) ? {abuf_take_b_w[6:4], 4'b0000}
+                                : (`CH_ALIGN_4B != 0) ? {abuf_take_b_w[6:2], 2'b00}
+                                                      : abuf_take_b_w;
     wire [6:0]  abuf_wr_end_w   = {1'b0, abuf_wr_off0_w} + abuf_wr_nb_w;
 
     wire        abuf_b0_par_w   = cfg_int16 ? gs_dst0_w[5] : gs_dst0_w[6];
@@ -4578,12 +4604,7 @@ module npu_compute #(
                     oc_kd_prod = oc_kd_acc;
                     if (cfg_wgt_per_oc != 0 || dw_stream)
                         wgt_base <= cfg_wgt_base;
-                    else if (!use_row) begin
-                        if (cfg_int16)
-                            wgt_base <= cfg_wgt_base + ((oc_kd_prod << COL_W) >> 1);
-                        else
-                            wgt_base <= cfg_wgt_base + ((oc_kd_prod << COL_W) >> 2);
-                    end else if (cfg_op_type == 8'd1)
+                    else if (cfg_op_type == 8'd1)
                         wgt_base <= (`WGT_ALIGN_64B != 0)
                                   ? (cfg_wgt_base + (cfg_int16
                                         ? ((dw_grp_ntap_acc << 5) >> COL_W)
@@ -5218,7 +5239,7 @@ module npu_compute #(
             end
 
             S_TILE_NEXT: begin
-                if (single_tile_active) begin
+                if ((HAS_HW_TILING == 0) || single_tile_eff) begin
                     state <= S_DONE;
                 end else if (cfg_tile_h == 17'd0) begin
                     state <= S_DONE;

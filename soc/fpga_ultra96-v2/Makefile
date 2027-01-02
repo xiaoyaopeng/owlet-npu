@@ -19,6 +19,7 @@ PS_BUILD := build/ps
 XSA      := $(GATEWARE)/ultra96_npu.xsa
 BIT      := $(GATEWARE)/xilinx_ultra96_v2.bit
 OP_ARGS  := --has-bilinear-resize $(HAS_BILINEAR_RESIZE) --has-deconv $(HAS_DECONV) --has-mul $(HAS_MUL) \
+            --has-super-block $(HAS_SUPER_BLOCK) --has-hw-tiling $(HAS_HW_TILING) --ch-align-16b $(CH_ALIGN_16B) \
             $(if $(HAS_PERF_HIST),--has-perf-hist $(HAS_PERF_HIST),)
 # settings64.sh may leave XILINX_VITIS unexported, so fall back to the vitis binary.
 ifeq ($(XILINX_VITIS),)

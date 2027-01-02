@@ -17,6 +17,11 @@ HAS_INT16           ?= 1
 HAS_BILINEAR_RESIZE ?= 1
 HAS_DECONV          ?= 1
 HAS_MUL             ?= 1
+# Control-plane hardware scheduler switches:
+#   HAS_SUPER_BLOCK: 1 = hardware 3/4-slot super-block (default), 0 = offline CMDQ
+#   HAS_HW_TILING:   1 = hardware 2D tiling / DB_EN / group-major (default), 0 = offline CMDQ tile unroll
+HAS_SUPER_BLOCK     ?= 1
+HAS_HW_TILING       ?= 1
 # Compute FSM cycle-histogram debug counters (0x1A0-0x1D0):
 # empty -> npu_defines.vh default (0 under TARGET_FPGA_XILINX, 1 otherwise)
 HAS_PERF_HIST       ?=
@@ -36,6 +41,8 @@ endif
 WGT_ALIGN_64B  ?= 1
 # CH_ALIGN_4B:   1 = S2 (4-byte aligned tensor channels: INT8 C%4==0, INT16 C%2==0)
 CH_ALIGN_4B    ?= 1
+# CH_ALIGN_16B:  0 = standard 4B alignment (default), 1 = 16B aligned channels (INT8 C%16==0, INT16 C%8==0)
+CH_ALIGN_16B   ?= 0
 # DMA_ALIGN_16B: 1 = S4 (16-byte aligned DMA transfers when DMA_BUS_WIDTH==128)
 DMA_ALIGN_16B  ?= 1
 

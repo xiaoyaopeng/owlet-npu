@@ -77,7 +77,8 @@ class ZC706NPUSoC(SoCCore):
     def __init__(self, platform, sys_clk_freq=100e6, npu_clk_freq=80e6,
                  dma_bus_width=128, dma_bus_proto="axi4", ppu_lanes=16,
                  has_int16=1, has_bilinear_resize=1, has_deconv=1, has_mul=1,
-                 has_perf_hist=0, wgt_align_64b=1, ch_align_4b=1, dma_align_16b=1, **kwargs):
+                 has_perf_hist=0, has_super_block=1, has_hw_tiling=1,
+                 wgt_align_64b=1, ch_align_4b=1, ch_align_16b=0, dma_align_16b=1, **kwargs):
         if dma_bus_width not in (32, 64, 128):
             raise ValueError(f"Unsupported dma_bus_width={dma_bus_width}; must be 32, 64, or 128")
         if dma_bus_proto not in ("wb", "axi4"):
@@ -132,10 +133,13 @@ class ZC706NPUSoC(SoCCore):
             f"HAS_DECONV={has_deconv}",
             f"HAS_MUL={has_mul}",
             f"HAS_PERF_HIST={has_perf_hist}",
+            f"HAS_SUPER_BLOCK={has_super_block}",
+            f"HAS_HW_TILING={has_hw_tiling}",
             f"DMA_BUS_WIDTH={dma_bus_width}",
             f"PPU_LANES={ppu_lanes}",
             f"WGT_ALIGN_64B={wgt_align_64b}",
             f"CH_ALIGN_4B={ch_align_4b}",
+            f"CH_ALIGN_16B={ch_align_16b}",
             f"DMA_ALIGN_16B={dma_align_16b}",
         ]
         if dma_bus_proto == "axi4":
@@ -216,10 +220,16 @@ def main():
                                help="Enable Eltwise Mul op=8 datapath (default: 1)")
     parser.add_target_argument("--has-perf-hist", default=0, type=int, choices=[0, 1],
                                help="Enable FSM cycle-histogram debug counters (default: 0)")
+    parser.add_target_argument("--has-super-block", default=1, type=int, choices=[0, 1],
+                               help="Enable hardware Super-Block scheduler (default: 1)")
+    parser.add_target_argument("--has-hw-tiling", default=1, type=int, choices=[0, 1],
+                               help="Enable hardware 2D tiling scheduler (default: 1)")
     parser.add_target_argument("--wgt-align-64b", default=1, type=int, choices=[0, 1],
                                help="S1: 64B-aligned weight groups (default: 1)")
     parser.add_target_argument("--ch-align-4b", default=1, type=int, choices=[0, 1],
                                help="S2: 4B-aligned tensor channels (default: 1)")
+    parser.add_target_argument("--ch-align-16b", default=0, type=int, choices=[0, 1],
+                               help="16B-aligned tensor channels (default: 0)")
     parser.add_target_argument("--dma-align-16b", default=1, type=int, choices=[0, 1],
                                help="S4: 16B-aligned 128-bit DMA transfers (default: 1)")
     args = parser.parse_args()
@@ -237,8 +247,11 @@ def main():
         has_deconv=args.has_deconv,
         has_mul=args.has_mul,
         has_perf_hist=args.has_perf_hist,
+        has_super_block=args.has_super_block,
+        has_hw_tiling=args.has_hw_tiling,
         wgt_align_64b=args.wgt_align_64b,
         ch_align_4b=args.ch_align_4b,
+        ch_align_16b=args.ch_align_16b,
         dma_align_16b=args.dma_align_16b,
         **parser.soc_argdict,
     )

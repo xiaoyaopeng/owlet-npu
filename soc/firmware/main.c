@@ -1525,6 +1525,169 @@ static int run_layer_row_strips(const uint32_t *e, uint32_t runtime_in_addr) {
     return 0;
 }
 
+#ifdef OFFLINE_TILE
+/* Unroll any tiled layer (1D or 2D) into individual untiled single-tile CMDQ
+ * packets so HAS_HW_TILING=0 hardware executes full models bit-exact without
+ * hardware 2D tiling / DB_EN / PTS / Group-Major state machines. */
+static int run_layer_offline_tiles(const uint32_t *e,
+                                   uint32_t runtime_in_addr,
+                                   uint32_t runtime_add_b_addr) {
+    uint32_t sub[LAYER_ENTRY_HDR_WORDS];
+    uint32_t op = e[4] & 0xFu;
+    uint32_t eb = (e[5] & 1u) ? 2u : 1u;
+    uint32_t in_h = e[6] >> 16, in_w = e[6] & 0xFFFFu, in_c = e[7];
+    uint32_t out_h = e[8] >> 16, out_w = e[8] & 0xFFFFu, out_c = e[9];
+    uint32_t th = e[19] & 0xFFFFu, tw = e[19] >> 16;
+    uint32_t nh = e[20] & 0xFFFFu, nw = e[20] >> 16;
+    uint32_t kh = 1u, kw = 1u, dh = 1u, dw = 1u, sh = 1u, sw = 1u;
+    uint32_t pt = e[12] & 0xFFu, pl = (e[12] >> 8) & 0xFFu;
+    uint32_t kh_eff = 1u, kw_eff = 1u;
+    uint32_t in_row_bytes  = in_w  * in_c  * eb;
+    uint32_t out_row_bytes = out_w * out_c * eb;
+    uint32_t banks_only    = e[21] & 0xFF00u;
+    int is_nhwc_input      = (runtime_in_addr != e[32]);
+    int cache_wgt          = (e[16] != 0u) && (e[26] == 0u);
+    int cache_param        = (e[14] != 0u) && (e[14] * 4u <= 3072u);
+    uint32_t total_tiles   = nh * nw;
+    uint32_t t_idx         = 0u;
+
+    if (op == 3u) {
+        kh = (e[18] >> 4) & 0xFu;  kw = (e[18] >> 8) & 0xFu;
+        sh = (e[18] >> 12) & 0xFu; sw = (e[18] >> 16) & 0xFu;
+        kh_eff = kh; kw_eff = kw;
+    } else if (op == 0u || op == 1u) {
+        kh = e[10] & 0xFFu; kw = (e[10] >> 8) & 0xFFu;
+        dh = (e[10] >> 16) & 0xFFu; dw = (e[10] >> 24) & 0xFFu;
+        if (!dh) dh = 1u;
+        if (!dw) dw = 1u;
+        sh = e[11] & 0xFFu; sw = (e[11] >> 8) & 0xFFu;
+        kh_eff = (kh - 1u) * dh + 1u;
+        kw_eff = (kw - 1u) * dw + 1u;
+    }
+    uint32_t packed_in_h = (th - 1u) * sh + kh_eff;
+    uint32_t packed_in_w = (tw - 1u) * sw + kw_eff;
+    {
+        uint32_t max_ih = (op == 4u || op == 7u) ? th : ((packed_in_h < in_h) ? packed_in_h : in_h);
+        uint32_t max_iw = (op == 4u || op == 7u) ? tw : ((packed_in_w < in_w) ? packed_in_w : in_w);
+        uint32_t need_ifm = max_ih * max_iw * in_c * eb;
+        uint32_t need_ofm = th * tw * out_c * eb;
+        uint32_t need_wgt = (e[26] != 0u) ? 65536u : e[16];
+        uint32_t bb = NPU_POOL_BANK_BYTES;
+        uint32_t n_banks = ((g_act_words + g_ofm_words + g_wgt_words) * 4u) / bb;
+        uint32_t wb = (need_wgt + bb - 1u) / bb;
+        if (wb < 1u) wb = 1u;
+        if (wb + 2u > n_banks) wb = n_banks - 2u;
+        uint32_t ib = (need_ifm + bb - 1u) / bb;
+        if (ib < 1u) ib = 1u;
+        if (ib + wb + 1u > n_banks) ib = n_banks - wb - 1u;
+        if (op == 4u) need_ifm *= 2u;
+        if (need_ifm > ib * bb && (ib + 1u + wb < n_banks)) ib++;
+        if (ib * bb >= need_ifm && (n_banks - wb - ib) * bb >= need_ofm)
+            banks_only = ((wb & 0xFu) << 12) | ((ib & 0xFu) << 8);
+    }
+
+    for (uint32_t ty = 0u; ty < nh; ty++) {
+        uint32_t out_y0 = ty * th;
+        uint32_t valid_oh = out_h - out_y0;
+        if (valid_oh > th) valid_oh = th;
+        for (uint32_t tx = 0u; tx < nw; tx++, t_idx++) {
+            uint32_t out_x0 = tx * tw;
+            uint32_t valid_ow = out_w - out_x0;
+            if (valid_ow > tw) valid_ow = tw;
+
+            uint32_t local_in_h, local_in_w, local_pt, local_pl;
+            uint32_t tile_in_addr, tile_in_size, tile_in_stride;
+            uint32_t tile_add_b = 0u;
+
+            if (!is_nhwc_input) {
+                /* Pre-packed layer-0 tiles in DDR already include in_zp padding
+                 * rows/cols at the tile borders, so local_pt = local_pl = 0. */
+                local_in_h = packed_in_h;
+                local_in_w = packed_in_w;
+                local_pt   = 0u;
+                local_pl   = 0u;
+                tile_in_addr   = runtime_in_addr + t_idx * e[23];
+                tile_in_size   = e[23];
+                tile_in_stride = 0u;
+            } else if (op == 4u || op == 7u) {
+                local_in_h = valid_oh;
+                local_in_w = valid_ow;
+                local_pt   = 0u;
+                local_pl   = 0u;
+                tile_in_addr   = runtime_in_addr + out_y0 * in_row_bytes + out_x0 * in_c * eb;
+                tile_in_size   = local_in_h * local_in_w * in_c * eb;
+                tile_in_stride = (local_in_w == in_w) ? 0u : in_row_bytes;
+                if (runtime_add_b_addr != 0u) {
+                    if (op == 7u)
+                        tile_add_b = runtime_add_b_addr + out_y0 * out_row_bytes + out_x0 * out_c * eb;
+                    else
+                        tile_add_b = runtime_add_b_addr + out_y0 * in_row_bytes + out_x0 * in_c * eb;
+                }
+            } else {
+                int32_t iy_min = (int32_t)(out_y0 * sh) - (int32_t)pt;
+                int32_t iy_max = (int32_t)((out_y0 + valid_oh - 1u) * sh)
+                               - (int32_t)pt + (int32_t)kh_eff;
+                int32_t ix_min = (int32_t)(out_x0 * sw) - (int32_t)pl;
+                int32_t ix_max = (int32_t)((out_x0 + valid_ow - 1u) * sw)
+                               - (int32_t)pl + (int32_t)kw_eff;
+                uint32_t in_y0 = (iy_min < 0) ? 0u : (uint32_t)iy_min;
+                uint32_t in_y1 = (iy_max > (int32_t)in_h) ? in_h : (uint32_t)iy_max;
+                uint32_t in_x0 = (ix_min < 0) ? 0u : (uint32_t)ix_min;
+                uint32_t in_x1 = (ix_max > (int32_t)in_w) ? in_w : (uint32_t)ix_max;
+                local_pt   = (iy_min < 0) ? (uint32_t)(-iy_min) : 0u;
+                local_pl   = (ix_min < 0) ? (uint32_t)(-ix_min) : 0u;
+                local_in_h = in_y1 - in_y0;
+                local_in_w = in_x1 - in_x0;
+                tile_in_addr   = runtime_in_addr + in_y0 * in_row_bytes + in_x0 * in_c * eb;
+                tile_in_size   = local_in_h * local_in_w * in_c * eb;
+                tile_in_stride = (local_in_w == in_w) ? 0u : in_row_bytes;
+            }
+
+            uint32_t tile_out_addr   = e[31] + out_y0 * out_row_bytes + out_x0 * out_c * eb;
+            uint32_t tile_out_size   = valid_oh * valid_ow * out_c * eb;
+            uint32_t tile_out_stride = (valid_ow == out_w) ? 0u : out_row_bytes;
+            int skip_wgt   = (t_idx > 0u) && cache_wgt;
+            int skip_param = (t_idx > 0u) && cache_param;
+
+            copy_layer_entry(sub, e);
+            sub[6]  = local_in_w | (local_in_h << 16);
+            sub[8]  = valid_ow   | (valid_oh   << 16);
+            sub[12] = local_pt   | (local_pl   << 8);
+            sub[15] = tile_in_size;
+            sub[16] = skip_wgt ? 0u : e[16];
+            sub[17] = tile_out_size;
+            sub[19] = 0u;
+            sub[20] = 0x00010001u;
+            sub[21] = banks_only;
+            sub[22] = 0u;
+            sub[23] = 0u;
+            sub[24] = 0u;
+            sub[25] = 0u;
+            sub[31] = tile_out_addr;
+
+            if (g_bake_mode)
+                bake_begin_hw_run(t_idx == 0u ? BAKE_FLG_SOFT_RST : 0u);
+            else
+                NPU_REG(REG_IRQ_STATUS) = 0x7;
+            npu_program_layer(sub, tile_in_addr, tile_add_b, 0u, banks_only,
+                              skip_param, 0u, 0u, 0u, 0u);
+            if (tile_in_stride != 0u)
+                npu_cfg_write(REG_DMA_IN_STRIDE, tile_in_stride);
+            if (tile_out_stride != 0u)
+                npu_cfg_write(REG_DMA_OUT_STRIDE, tile_out_stride);
+            if (g_bake_mode) {
+                bake_commit_hw_run((t_idx + 1u == total_tiles) ? BAKE_FLG_LOGICAL_END : 0u);
+            } else {
+                npu_ctrl_start();
+                if (npu_wait_done() != 0)
+                    return -3;
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
 /* ═══════════════════════════════════════════════════════════════════
  *  Chained model inference
  *  ═══════════════════════════════════════════════════════════════════ */
@@ -1959,6 +2122,7 @@ static int run_chained_model(test_case_t *tc) {
         const uint32_t *prev = (l > 0) ? layer_e[l - 1] : 0;
         const uint32_t *next = (l + 1 < num_layers) ? layer_e[l + 1] : 0;
 
+#if !defined(OFFLINE_TILE) && !defined(NO_SUPER_BLOCK)
         if (((e[4] & 0xFu) == 0u) && (e[21] & SCHED_SUPER_BLOCK) && l + 2 < num_layers) {
             const uint32_t *dw_cursor =
                 cursor + LAYER_ENTRY_HDR_WORDS + e[0] + e[1] + e[2] + e[3];
@@ -2014,6 +2178,7 @@ static int run_chained_model(test_case_t *tc) {
             l += has_add ? 3u : 2u;
             continue;
         }
+#endif
 
         if ((e[21] & SCHED_FUSE_STRIP) && next) {
             const uint32_t *pool_cursor =
@@ -2097,6 +2262,20 @@ static int run_chained_model(test_case_t *tc) {
             runtime_add_b_addr = e[33];
         }
 
+#ifdef OFFLINE_TILE
+        if (layer_tile_h(e) != 0u) {
+            int ret = run_layer_offline_tiles(e, runtime_in_addr, runtime_add_b_addr);
+            if (ret != 0) {
+                g_bake_mode = 0;
+                uart_puts("  L");
+                uart_put_dec(l);
+                uart_puts(": OFFLINE TILE BAKE ERROR\n");
+                return -1;
+            }
+            prev_kept_in_sram = 0;
+            chain_swap = 0;
+        } else
+#endif
         if (need_row_strip_fallback(e, l)) {
             int ret = run_layer_row_strips(e, runtime_in_addr);
             if (ret != 0) {

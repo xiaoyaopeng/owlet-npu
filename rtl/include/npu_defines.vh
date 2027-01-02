@@ -173,6 +173,27 @@
 `define HAS_MUL             1
 `endif
 
+// Optional control-plane hardware scheduler switches (default 1; set to 0 when
+// offline software / CMDQ schedules layers and unrolls tiles directly):
+//   - HAS_HW_TILING   : 1 = hardware 2D tiling / DB_EN / group-major / per-tile store
+//                       0 = offline tile unrolling via CMDQ (single-tile 1D/2D DMA)
+//   - HAS_SUPER_BLOCK : 1 = hardware 3/4-slot Super-Block engine (r_super_mem + r_eff_desc)
+//                       0 = offline CMDQ scheduling (drops 2 BRAM + duplicate CSR shadow)
+`ifndef HAS_HW_TILING
+`define HAS_HW_TILING       1
+`endif
+`ifndef HAS_SUPER_BLOCK
+`define HAS_SUPER_BLOCK     1
+`endif
+
+// Optional 16B channel alignment contract (default 0 = standard S2 4B alignment).
+// When 1 (INT8 C%16==0, INT16 C%8==0), Port-B activation/output accesses are
+// 16B (4-word) aligned, removing the 2-cycle unaligned split FSM and halving
+// 512-bit Port-B read/write barrel rotators in npu_act_pool & npu_compute.
+`ifndef CH_ALIGN_16B
+`define CH_ALIGN_16B        0
+`endif
+
 // ─── Register map base addresses ───
 `define CSR_BASE       12'h000  // Control & Status (Group 0)
 `define LAYER_BASE     12'h040  // Layer parameters (Group 1)

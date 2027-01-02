@@ -12,9 +12,10 @@ module npu_ppu_bank #(
     parameter DATA_W    = `DATA_WIDTH,
     parameter BIAS_W    = `BIAS_WIDTH,
     parameter MULT_W    = `PARAM_M_BITS,
-    parameter SHIFT_W   = `PARAM_S_BITS,
-    parameter ZP_W      = `PARAM_ZP_BITS,
-    parameter HAS_INT16 = `HAS_INT16
+    parameter SHIFT_W             = `PARAM_S_BITS,
+    parameter ZP_W                = `PARAM_ZP_BITS,
+    parameter HAS_INT16           = `HAS_INT16,
+    parameter HAS_BILINEAR_RESIZE = `HAS_BILINEAR_RESIZE
 )(
     input  wire                         clk,
     input  wire                         rst_n,
@@ -88,7 +89,7 @@ module npu_ppu_bank #(
             wire [5:0]              s_i;
             wire signed [ZP_W-1:0]  zp_i;
 
-            if (gi == 0) begin : lane0
+            if ((gi == 0) && (HAS_BILINEAR_RESIZE != 0)) begin : lane0
                 assign val_i  = valid_wide[0] | valid_s;
                 assign acc_i  = valid_wide[0] ? acc_wide[ACC_W-1:0] : acc_s;
                 assign bias_i = valid_wide[0] ? bias_wide[ACC_W-1:0] : bias_s;
@@ -96,6 +97,9 @@ module npu_ppu_bank #(
                 assign s_i    = valid_wide[0] ? shift_wide[5:0] : shift_s;
                 assign zp_i   = valid_wide[0] ? zp_wide[ZP_W-1:0] : zp_s;
             end else begin : lanen
+                if (gi == 0) begin : g_unused_sc
+                    wire _unused_s = &{1'b0, valid_s, acc_s, bias_s, mult_s, shift_s, zp_s};
+                end
                 assign val_i  = valid_wide[gi];
                 assign acc_i  = acc_wide[ACC_W*gi +: ACC_W];
                 assign bias_i = bias_wide[ACC_W*gi +: ACC_W];

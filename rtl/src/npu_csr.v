@@ -27,6 +27,8 @@ module npu_csr #(
     parameter HAS_PERF_HIST       = `HAS_PERF_HIST,
     parameter HAS_BILINEAR_RESIZE = `HAS_BILINEAR_RESIZE,
     parameter HAS_DECONV          = `HAS_DECONV,
+    parameter HAS_SUPER_BLOCK     = `HAS_SUPER_BLOCK,
+    parameter HAS_HW_TILING       = `HAS_HW_TILING,
     parameter HAS_LUT             = 0,
     parameter HAS_IPU             = 0,
     parameter DMA_BUS_W_P   = `DMA_BUS_WIDTH,
@@ -288,70 +290,13 @@ module npu_csr #(
     reg              r_super_frozen;
     reg [DATA_W-1:0] r_cmdq_addr;     // 0x1E4
     reg [DATA_W-1:0] r_cmdq_ctrl;     // 0x1E8 ([0]=start pulse, [1]=step_en, [2]=state_rst pulse)
+    localparam integer EFF_SUPER_BLOCK = (HAS_SUPER_BLOCK != 0) && (HAS_HW_TILING != 0);
     // Freeze on the bus acceptance edge, not one cycle later when r_ctrl[0]
     // becomes visible as ctrl_start. This closes the first legal Wishbone
     // write slot after START against descriptor/window selection mutation.
-    wire super_start_accept = wr_fire
+    wire super_start_accept = (EFF_SUPER_BLOCK != 0) && wr_fire
                             && (wr_addr == 12'h000) && wr_data[0]
                             && r_super_ctrl[0];
-    // 0x400-0x4FF: selected descriptor window (44 implemented words, 4 slots).
-    // Slots 0..2 hold Conv1x1 -> DW3x3 -> Conv1x1; slot 3 holds optional residual Add.
-    // Stored in 4 parallel distributed RAM / RF banks (word w lives in bank w[1:0]).
-    // Switching super slots streams 4 words/cycle into r_eff_desc[0:43] (11 cycles +
-    // 1 derived-latch cycle), eliminating the 4x44x32 FF mux tree.
-    // - TARGET_FPGA_XILINX / TARGET_FPGA_ALTERA: 64-entry depth ({slot, w[5:2]})
-    //   for native RAM64M / MLAB LUTRAM inference.
-    // - TARGET_ASIC: compact 44-entry depth (slot*11 + w[5:2], 0 wasted entries,
-    //   saves 2,560 FFs vs 64-deep array; replace with 4x 44x32 1R1W RF macros).
-`ifdef TARGET_FPGA_XILINX
-    // Xilinx FPGA: pack 4x64x32b super-descriptor table into 2 SDP RAMB36E2
-    // tiles (64-bit wide x 64 deep each) with 1-cycle synchronous lookahead,
-    // replacing 160 LUTRAMs with idle Block RAMs (ASIC keeps 44-entry RF).
-    localparam SUPER_MEM_DEPTH = 64;
-    (* ram_style = "block" *) reg [63:0] r_super_mem_01 [0:63];
-    (* ram_style = "block" *) reg [63:0] r_super_mem_23 [0:63];
-    reg [63:0] super_ld_q01;
-    reg [63:0] super_ld_q23;
-`elsif TARGET_FPGA_ALTERA
-    localparam SUPER_MEM_DEPTH = 64;
-    (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b0 [0:63];
-    (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b1 [0:63];
-    (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b2 [0:63];
-    (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b3 [0:63];
-`else
-    localparam SUPER_MEM_DEPTH = 44;
-    // TARGET_ASIC: replace with 4x 44x32-bit 1R1W RF macros (or latch array) in backend.
-    reg [DATA_W-1:0] r_super_mem_b0 [0:43];
-    reg [DATA_W-1:0] r_super_mem_b1 [0:43];
-    reg [DATA_W-1:0] r_super_mem_b2 [0:43];
-    reg [DATA_W-1:0] r_super_mem_b3 [0:43];
-`endif
-    // synopsys translate_off
-    integer sm_init_i;
-    initial begin
-`ifdef TARGET_FPGA_XILINX
-        super_ld_q01 = 64'd0;
-        super_ld_q23 = 64'd0;
-        for (sm_init_i = 0; sm_init_i < SUPER_MEM_DEPTH; sm_init_i = sm_init_i + 1) begin
-            r_super_mem_01[sm_init_i] = 64'd0;
-            r_super_mem_23[sm_init_i] = 64'd0;
-        end
-`else
-        for (sm_init_i = 0; sm_init_i < SUPER_MEM_DEPTH; sm_init_i = sm_init_i + 1) begin
-            r_super_mem_b0[sm_init_i] = 32'd0;
-            r_super_mem_b1[sm_init_i] = 32'd0;
-            r_super_mem_b2[sm_init_i] = 32'd0;
-            r_super_mem_b3[sm_init_i] = 32'd0;
-        end
-`endif
-    end
-    // synopsys translate_on
-    reg [DATA_W-1:0] r_super_slot0_dma_ctrl;
-    reg              r_eff_is_super;
-    reg [1:0]        r_eff_super_slot;
-    reg              r_super_dirty;
-    reg              super_ld_active;
-    reg [3:0]        super_ld_step;
 
     // ─── Group 3: Post-Processing Configuration ───
     reg [DATA_W-1:0] r_post_ctrl;     // 0x180
@@ -471,22 +416,21 @@ module npu_csr #(
     assign cmdq_step_en   = r_cmdq_ctrl[1];
     assign cmdq_state_rst = r_cmdq_ctrl[2];
     assign reg_cmdq_addr  = r_cmdq_addr;
-    assign ctrl_super_req = r_super_ctrl[0];
-    assign ctrl_super_has_add = r_super_ctrl[3];
-    assign ctrl_super_stream_param = r_super_ctrl[4];
-    assign ctrl_super_slot = (r_super_frozen && hw_super_slot_en)
-                           ? hw_super_slot
-                           : (r_super_frozen ? r_super_active_slot
-                                             : r_super_ctrl[2:1]);
-    assign ctrl_super_slot_valid = r_super_ctrl[3] ? 1'b1 : (ctrl_super_slot < 2'd3);
+    assign ctrl_super_req          = (EFF_SUPER_BLOCK != 0) ? r_super_ctrl[0] : 1'b0;
+    assign ctrl_super_has_add      = (EFF_SUPER_BLOCK != 0) ? r_super_ctrl[3] : 1'b0;
+    assign ctrl_super_stream_param = (EFF_SUPER_BLOCK != 0) ? r_super_ctrl[4] : 1'b0;
+    assign ctrl_super_slot         = (EFF_SUPER_BLOCK != 0)
+                                   ? ((r_super_frozen && hw_super_slot_en)
+                                      ? hw_super_slot
+                                      : (r_super_frozen ? r_super_active_slot
+                                                        : r_super_ctrl[2:1]))
+                                   : 2'd0;
+    assign ctrl_super_slot_valid   = (EFF_SUPER_BLOCK != 0)
+                                   ? (r_super_ctrl[3] ? 1'b1 : (ctrl_super_slot < 2'd3))
+                                   : 1'b0;
     assign reg_layer_count = r_layer_count[7:0];
 
-    // ─── Register outputs (registered super-slot loader / normal mux) ───
-    // Normal CSR mode copies norm_desc[0:43] into r_eff_desc[0:43] in 1 cycle
-    // (unchanged). Super-block mode streams 4 words/cycle from r_super_mem_b0..b3
-    // into r_eff_desc[0:43] over 11 cycles (+1 cycle to latch derived geometry)
-    // and holds ctrl_super_busy=1 while loading; npu_ctrl waits on ctrl_super_busy
-    // in S_SUPER_SLOT_WAIT / S_SUPER_TILE_SLOT0 / S_SUPER_STAGE_WAIT.
+    // ─── Register outputs (registered super-slot loader / direct normal mode) ───
     wire super_mux = ctrl_super_req && ctrl_super_slot_valid;
     wire [DATA_W-1:0] norm_desc [0:43];
     assign norm_desc[0]  = r_layer_mode;
@@ -534,44 +478,7 @@ module npu_csr #(
     assign norm_desc[42] = 32'd0;
     assign norm_desc[43] = 32'd0;
 
-    // Super-block slot-specific kernel geometry (Conv1x1 / DW3x3 / Conv1x1 / Add)
-    // derived from r_eff_desc once the 11-cycle RAM load completes.
-    wire [31:0] super_dw_k_depth = (r_eff_desc[2] << 3) + r_eff_desc[2];
-    wire [31:0] super_kernel_eff = (r_eff_super_slot == 2'd1) ? {16'd3, 16'd3}
-                                 : (r_eff_super_slot == 2'd3) ? 32'd0 : {16'd1, 16'd1};
-    wire [31:0] super_kernel_vol = (r_eff_super_slot == 2'd1) ? {16'd0, 16'd9}
-                                 : (r_eff_super_slot == 2'd3) ? 32'd0 : {16'd0, 16'd1};
-    wire [31:0] super_k_depth    = (r_eff_super_slot == 2'd1) ? super_dw_k_depth
-                                 : (r_eff_super_slot == 2'd3) ? 32'd0 : r_eff_desc[2];
-    wire [31:0] super_in_total_words = r_eff_desc[24] >> 2;
-    wire [31:0] sp_th_w  = {16'd0, r_eff_desc[12][15:0]};
-    wire [31:0] sp_tw_w  = {16'd0, r_eff_desc[12][31:16]};
-    wire [31:0] sp_lth_w = {16'd0, r_tile_tail_hw[15:0]};
-    wire [31:0] sp_ltw_w = {16'd0, r_tile_tail_hw[31:16]};
-    wire [31:0] super_tile_vol_00 = (r_eff_super_slot == 2'd3)
-                                  ? {14'd0, r_ctrl_out_xfer_0[15:0], 2'b00}
-                                  : (r_eff_super_slot == 2'd0)
-                                  ? (r_tile_vol_00 + ((sp_th_w + sp_tw_w) << 1) + 32'd4)
-                                  : r_tile_vol_00;
-    wire [31:0] super_tile_vol_01 = (r_eff_super_slot == 2'd3)
-                                  ? {14'd0, r_ctrl_out_xfer_0[31:16], 2'b00}
-                                  : (r_eff_super_slot == 2'd0)
-                                  ? (r_tile_vol_01 + ((sp_th_w + sp_ltw_w) << 1) + 32'd4)
-                                  : r_tile_vol_01;
-    wire [31:0] super_tile_vol_10 = (r_eff_super_slot == 2'd3)
-                                  ? {14'd0, r_ctrl_out_xfer_1[15:0], 2'b00}
-                                  : (r_eff_super_slot == 2'd0)
-                                  ? (r_tile_vol_10 + ((sp_lth_w + sp_tw_w) << 1) + 32'd4)
-                                  : r_tile_vol_10;
-    wire [31:0] super_tile_vol_11 = (r_eff_super_slot == 2'd3)
-                                  ? {14'd0, r_ctrl_out_xfer_1[31:16], 2'b00}
-                                  : (r_eff_super_slot == 2'd0)
-                                  ? (r_tile_vol_11 + ((sp_lth_w + sp_ltw_w) << 1) + 32'd4)
-                                  : r_tile_vol_11;
-
-    // Pre-decode elastic SRAM pool partition split in parallel with r_eff_desc
-    // registration. In super-block mode, slot 0's dma_ctrl shadow provides
-    // immediate bank counts on cycle 0 of START.
+    // Pre-decode elastic SRAM pool partition split.
     localparam CSR_ACT_BANK_DEPTH = (((IFM_DEPTH_P % `POOL_BANK_DEPTH) == 0)
                                   && ((OFM_DEPTH_P % `POOL_BANK_DEPTH) == 0)
                                   && ((WGT_DEPTH_P % `POOL_BANK_DEPTH) == 0))
@@ -585,9 +492,10 @@ module npu_csr #(
     localparam CSR_DEF_P0_BANKS   = IFM_DEPTH_P / CSR_ACT_BANK_DEPTH;
     localparam CSR_DEF_WGT_BANKS  = WGT_DEPTH_P / CSR_ACT_BANK_DEPTH;
 
+    wire [15:0] comb_tile_h_eff = (HAS_HW_TILING != 0) ? norm_desc[12][15:0] : 16'd0;
     wire        comb_dw_stream_cfg = !super_mux
                                   && (norm_desc[0][3:0] == 4'd1)
-                                  && (norm_desc[12][15:0] == 16'd0)
+                                  && (comb_tile_h_eff == 16'd0)
                                   && ({8'd0, norm_desc[5][7:0]} == norm_desc[1][31:16])
                                   && ({8'd0, norm_desc[5][15:8]} == norm_desc[1][15:0])
                                   && (norm_desc[3] == 32'h0001_0001)
@@ -595,10 +503,11 @@ module npu_csr #(
     wire        comb_pool_stream_cfg = !super_mux
                                     && (norm_desc[0][3:0] == 4'd3)
                                     && norm_desc[8][20]
-                                    && (norm_desc[12][15:0] == 16'd0)
+                                    && (comb_tile_h_eff == 16'd0)
                                     && ((norm_desc[24] >> 2) > IFM_DEPTH_P);
     wire        comb_slice_stream_cfg = comb_dw_stream_cfg || comb_pool_stream_cfg;
-    wire [31:0] comb_dma_ctrl_eff  = super_mux ? r_super_slot0_dma_ctrl : norm_desc[21];
+    wire [31:0] super_slot0_dma_ctrl_w;
+    wire [31:0] comb_dma_ctrl_eff  = super_mux ? super_slot0_dma_ctrl_w : norm_desc[21];
     wire [3:0]  comb_raw_ifm_banks = comb_dma_ctrl_eff[11:8];
     wire [3:0]  comb_raw_wgt_banks = comb_dma_ctrl_eff[15:12];
     wire [3:0]  comb_req_wgt_banks = (comb_slice_stream_cfg
@@ -617,203 +526,336 @@ module npu_csr #(
                                    : comb_raw_ifm_banks;
     wire        comb_req_keeps_sram = !super_mux
                                    && (norm_desc[21][2] || norm_desc[21][3])
-                                   && (norm_desc[12][15:0] == 16'd0);
+                                   && (comb_tile_h_eff == 16'd0);
 
-    // ─── Super-block RAM write/read & 4-word/cycle slot loader ───
-    wire        super_win_we   = wr_fire
-                              && (wr_addr[11:8] == 4'h4)
-                              && !r_super_frozen
-                              && (r_super_ctrl[3] || r_super_ctrl[9:8] < 2'd3)
-                              && (wr_addr[7:2] < 6'd44);
-`ifdef TARGET_FPGA_XILINX
-    wire [5:0]  super_wr_raddr     = {r_super_ctrl[9:8], wr_addr[7:4]};
-    wire [3:0]  super_ld_step_nxt  = (!super_ld_active || (r_eff_super_slot != ctrl_super_slot))
-                                   ? 4'd0 : (super_ld_step + 4'd1);
-    wire [5:0]  super_ld_raddr_nxt = {ctrl_super_slot, super_ld_step_nxt};
-
-    always @(posedge clk) begin
-        if (super_win_we) begin
-            if (wr_addr[3:2] == 2'd0) r_super_mem_01[super_wr_raddr][31: 0] <= wr_data;
-            if (wr_addr[3:2] == 2'd1) r_super_mem_01[super_wr_raddr][63:32] <= wr_data;
-            if (wr_addr[3:2] == 2'd2) r_super_mem_23[super_wr_raddr][31: 0] <= wr_data;
-            if (wr_addr[3:2] == 2'd3) r_super_mem_23[super_wr_raddr][63:32] <= wr_data;
-        end
-        super_ld_q01 <= r_super_mem_01[super_ld_raddr_nxt];
-        super_ld_q23 <= r_super_mem_23[super_ld_raddr_nxt];
-    end
-
-    wire [DATA_W-1:0] super_ld_d0 = super_ld_q01[31: 0];
-    wire [DATA_W-1:0] super_ld_d1 = super_ld_q01[63:32];
-    wire [DATA_W-1:0] super_ld_d2 = super_ld_q23[31: 0];
-    wire [DATA_W-1:0] super_ld_d3 = super_ld_q23[63:32];
-`else
-`ifdef TARGET_ASIC
-    function [5:0] super_compact_addr;
-        input [1:0] sl;
-        input [3:0] st;
-        reg [3:0] st_c;
-        begin
-            st_c = (st < 4'd11) ? st : 4'd0;
-            super_compact_addr = {1'b0, sl, 3'd0} + {3'd0, sl, 1'b0} + {4'd0, sl} + {2'd0, st_c};
-        end
-    endfunction
-    wire [5:0]  super_wr_raddr = super_compact_addr(r_super_ctrl[9:8], wr_addr[7:4]);
-    wire [5:0]  super_ld_raddr = super_compact_addr(ctrl_super_slot, super_ld_step);
-`else
-    wire [5:0]  super_wr_raddr = {r_super_ctrl[9:8], wr_addr[7:4]};
-    wire [5:0]  super_ld_raddr = {ctrl_super_slot, super_ld_step};
-`endif
-
-    always @(posedge clk) begin
-        if (super_win_we) begin
-            case (wr_addr[3:2])
-                2'd0: r_super_mem_b0[super_wr_raddr] <= wr_data;
-                2'd1: r_super_mem_b1[super_wr_raddr] <= wr_data;
-                2'd2: r_super_mem_b2[super_wr_raddr] <= wr_data;
-                2'd3: r_super_mem_b3[super_wr_raddr] <= wr_data;
-            endcase
-        end
-    end
-
-    wire [DATA_W-1:0] super_ld_d0 = r_super_mem_b0[super_ld_raddr];
-    wire [DATA_W-1:0] super_ld_d1 = r_super_mem_b1[super_ld_raddr];
-    wire [DATA_W-1:0] super_ld_d2 = r_super_mem_b2[super_ld_raddr];
-    wire [DATA_W-1:0] super_ld_d3 = r_super_mem_b3[super_ld_raddr];
-`endif
-
-    wire super_slot_mismatch = !r_eff_is_super || (r_eff_super_slot != ctrl_super_slot);
-    wire super_need_ld       = super_mux && (super_slot_mismatch || r_super_dirty);
-    assign ctrl_super_busy   = super_mux && (super_slot_mismatch || r_super_dirty || super_ld_active);
-
-    reg [DATA_W-1:0] r_eff_desc [0:43];
-`ifdef TARGET_FPGA_XILINX
-    (* max_fanout = 64 *) reg        r_eff_int16;
-    (* max_fanout = 64 *) reg [3:0]  r_eff_op_mode;
-`else
-    reg              r_eff_int16;
-    reg [3:0]        r_eff_op_mode;
-`endif
     reg [3:0]        r_req_p0_banks;
     reg [3:0]        r_req_wgt_banks;
     reg              r_req_keeps_sram;
-    reg [DATA_W-1:0] r_eff_kernel_eff;
-    reg [DATA_W-1:0] r_eff_kernel_vol;
-    reg [DATA_W-1:0] r_eff_k_depth;
-    reg [DATA_W-1:0] r_eff_in_total_words;
-    reg [DATA_W-1:0] r_eff_tile_vol_00;
-    reg [DATA_W-1:0] r_eff_tile_vol_01;
-    reg [DATA_W-1:0] r_eff_tile_vol_10;
-    reg [DATA_W-1:0] r_eff_tile_vol_11;
-
-    integer eff_k, eff_g;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            for (eff_k = 0; eff_k < 44; eff_k = eff_k + 1)
-                r_eff_desc[eff_k] <= 32'd0;
-            r_eff_int16            <= 1'b0;
-            r_eff_op_mode          <= 4'd0;
-            r_req_p0_banks         <= CSR_DEF_P0_BANKS[3:0];
-            r_req_wgt_banks        <= CSR_DEF_WGT_BANKS[3:0];
-            r_req_keeps_sram       <= 1'b0;
-            r_eff_kernel_eff       <= 32'd0;
-            r_eff_kernel_vol       <= 32'd0;
-            r_eff_k_depth          <= 32'd0;
-            r_eff_in_total_words   <= 32'd0;
-            r_eff_tile_vol_00      <= 32'd0;
-            r_eff_tile_vol_01      <= 32'd0;
-            r_eff_tile_vol_10      <= 32'd0;
-            r_eff_tile_vol_11      <= 32'd0;
-            r_super_slot0_dma_ctrl <= 32'd0;
-            r_eff_is_super         <= 1'b0;
-            r_eff_super_slot       <= 2'd0;
-            r_super_dirty          <= 1'b0;
-            super_ld_active        <= 1'b0;
-            super_ld_step          <= 4'd0;
+            r_req_p0_banks   <= CSR_DEF_P0_BANKS[3:0];
+            r_req_wgt_banks  <= CSR_DEF_WGT_BANKS[3:0];
+            r_req_keeps_sram <= 1'b0;
         end else begin
-            if (super_win_we && (r_super_ctrl[9:8] == 2'd0) && (wr_addr[7:2] == 6'd21))
-                r_super_slot0_dma_ctrl <= wr_data;
-
             r_req_p0_banks   <= comb_req_p0_banks;
             r_req_wgt_banks  <= comb_req_wgt_banks;
             r_req_keeps_sram <= comb_req_keeps_sram;
-
-            if (!super_mux) begin
-                for (eff_k = 0; eff_k < 44; eff_k = eff_k + 1)
-                    r_eff_desc[eff_k] <= norm_desc[eff_k];
-                r_eff_int16          <= norm_desc[37][7];
-                r_eff_op_mode        <= norm_desc[0][3:0];
-                r_eff_kernel_eff     <= r_kernel_eff;
-                r_eff_kernel_vol     <= r_kernel_vol;
-                r_eff_k_depth        <= r_k_depth;
-                r_eff_in_total_words <= r_in_total_words;
-                r_eff_tile_vol_00    <= r_tile_vol_00;
-                r_eff_tile_vol_01    <= r_tile_vol_01;
-                r_eff_tile_vol_10    <= r_tile_vol_10;
-                r_eff_tile_vol_11    <= r_tile_vol_11;
-                r_eff_is_super       <= 1'b0;
-                r_super_dirty        <= 1'b0;
-                super_ld_active      <= 1'b0;
-                super_ld_step        <= 4'd0;
-            end else if (super_win_we && (r_super_ctrl[9:8] == ctrl_super_slot)) begin
-                r_super_dirty   <= 1'b1;
-                super_ld_active <= 1'b0;
-                super_ld_step   <= 4'd0;
-            end else if (super_ld_active) begin
-                if (r_eff_super_slot != ctrl_super_slot) begin
-                    r_eff_super_slot <= ctrl_super_slot;
-                    r_eff_is_super   <= 1'b0;
-                    super_ld_step    <= 4'd0;
-                end else if (super_ld_step < 4'd11) begin
-                    for (eff_g = 0; eff_g < 11; eff_g = eff_g + 1) begin
-                        if (super_ld_step == eff_g[3:0]) begin
-                            r_eff_desc[4*eff_g + 0] <= super_ld_d0;
-                            r_eff_desc[4*eff_g + 1] <= super_ld_d1;
-                            r_eff_desc[4*eff_g + 2] <= super_ld_d2;
-                            r_eff_desc[4*eff_g + 3] <= super_ld_d3;
-                        end
-                    end
-                    super_ld_step <= super_ld_step + 4'd1;
-                end else begin
-                    r_eff_int16          <= r_eff_desc[37][7];
-                    r_eff_op_mode        <= r_eff_desc[0][3:0];
-                    r_eff_kernel_eff     <= super_kernel_eff;
-                    r_eff_kernel_vol     <= super_kernel_vol;
-                    r_eff_k_depth        <= super_k_depth;
-                    r_eff_in_total_words <= super_in_total_words;
-                    r_eff_tile_vol_00    <= super_tile_vol_00;
-                    r_eff_tile_vol_01    <= super_tile_vol_01;
-                    r_eff_tile_vol_10    <= super_tile_vol_10;
-                    r_eff_tile_vol_11    <= super_tile_vol_11;
-                    r_eff_is_super       <= 1'b1;
-                    r_super_dirty        <= 1'b0;
-                    super_ld_active      <= 1'b0;
-                    super_ld_step        <= 4'd0;
-                end
-            end else if (super_need_ld) begin
-`ifdef TARGET_FPGA_XILINX
-                // Cycle 0 of BRAM reload: super_ld_raddr_nxt={ctrl_super_slot,0}
-                // primes words 0..3 into super_ld_q01/q23 for step 0 next cycle.
-                r_eff_super_slot <= ctrl_super_slot;
-                r_eff_is_super   <= 1'b0;
-                r_super_dirty    <= 1'b0;
-                super_ld_active  <= 1'b1;
-                super_ld_step    <= 4'd0;
-`else
-                // Cycle 0 of reload: super_ld_step is already 0, so words 0..3
-                // are available on super_ld_d0..d3 immediately.
-                r_eff_desc[0]    <= super_ld_d0;
-                r_eff_desc[1]    <= super_ld_d1;
-                r_eff_desc[2]    <= super_ld_d2;
-                r_eff_desc[3]    <= super_ld_d3;
-                r_eff_super_slot <= ctrl_super_slot;
-                r_eff_is_super   <= 1'b0;
-                r_super_dirty    <= 1'b0;
-                super_ld_active  <= 1'b1;
-                super_ld_step    <= 4'd1;
-`endif
-            end
         end
     end
+
+    wire [DATA_W-1:0] eff_desc [0:43];
+    wire              eff_int16;
+    wire [3:0]        eff_op_mode;
+    wire [DATA_W-1:0] eff_kernel_eff;
+    wire [DATA_W-1:0] eff_kernel_vol;
+    wire [DATA_W-1:0] eff_k_depth;
+    wire [DATA_W-1:0] eff_in_total_words;
+    wire [DATA_W-1:0] eff_tile_vol_00;
+    wire [DATA_W-1:0] eff_tile_vol_01;
+    wire [DATA_W-1:0] eff_tile_vol_10;
+    wire [DATA_W-1:0] eff_tile_vol_11;
+
+    genvar g_ed;
+    generate
+        if (EFF_SUPER_BLOCK != 0) begin : g_super_desc
+`ifdef TARGET_FPGA_XILINX
+            localparam SUPER_MEM_DEPTH = 64;
+            (* ram_style = "block" *) reg [63:0] r_super_mem_01 [0:63];
+            (* ram_style = "block" *) reg [63:0] r_super_mem_23 [0:63];
+            reg [63:0] super_ld_q01;
+            reg [63:0] super_ld_q23;
+`elsif TARGET_FPGA_ALTERA
+            localparam SUPER_MEM_DEPTH = 64;
+            (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b0 [0:63];
+            (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b1 [0:63];
+            (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b2 [0:63];
+            (* ramstyle = "MLAB, no_rw_check" *) reg [DATA_W-1:0] r_super_mem_b3 [0:63];
+`else
+            localparam SUPER_MEM_DEPTH = 44;
+            reg [DATA_W-1:0] r_super_mem_b0 [0:43];
+            reg [DATA_W-1:0] r_super_mem_b1 [0:43];
+            reg [DATA_W-1:0] r_super_mem_b2 [0:43];
+            reg [DATA_W-1:0] r_super_mem_b3 [0:43];
+`endif
+            // synopsys translate_off
+            integer sm_init_i;
+            initial begin
+`ifdef TARGET_FPGA_XILINX
+                super_ld_q01 = 64'd0;
+                super_ld_q23 = 64'd0;
+                for (sm_init_i = 0; sm_init_i < SUPER_MEM_DEPTH; sm_init_i = sm_init_i + 1) begin
+                    r_super_mem_01[sm_init_i] = 64'd0;
+                    r_super_mem_23[sm_init_i] = 64'd0;
+                end
+`else
+                for (sm_init_i = 0; sm_init_i < SUPER_MEM_DEPTH; sm_init_i = sm_init_i + 1) begin
+                    r_super_mem_b0[sm_init_i] = 32'd0;
+                    r_super_mem_b1[sm_init_i] = 32'd0;
+                    r_super_mem_b2[sm_init_i] = 32'd0;
+                    r_super_mem_b3[sm_init_i] = 32'd0;
+                end
+`endif
+            end
+            // synopsys translate_on
+            reg [DATA_W-1:0] r_super_slot0_dma_ctrl;
+            reg              r_eff_is_super;
+            reg [1:0]        r_eff_super_slot;
+            reg              r_super_dirty;
+            reg              super_ld_active;
+            reg [3:0]        super_ld_step;
+            assign super_slot0_dma_ctrl_w = r_super_slot0_dma_ctrl;
+
+            reg [DATA_W-1:0] r_eff_desc [0:43];
+`ifdef TARGET_FPGA_XILINX
+            (* max_fanout = 64 *) reg        r_eff_int16;
+            (* max_fanout = 64 *) reg [3:0]  r_eff_op_mode;
+`else
+            reg              r_eff_int16;
+            reg [3:0]        r_eff_op_mode;
+`endif
+            reg [DATA_W-1:0] r_eff_kernel_eff;
+            reg [DATA_W-1:0] r_eff_kernel_vol;
+            reg [DATA_W-1:0] r_eff_k_depth;
+            reg [DATA_W-1:0] r_eff_in_total_words;
+            reg [DATA_W-1:0] r_eff_tile_vol_00;
+            reg [DATA_W-1:0] r_eff_tile_vol_01;
+            reg [DATA_W-1:0] r_eff_tile_vol_10;
+            reg [DATA_W-1:0] r_eff_tile_vol_11;
+
+            wire [31:0] super_dw_k_depth = (r_eff_desc[2] << 3) + r_eff_desc[2];
+            wire [31:0] super_kernel_eff = (r_eff_super_slot == 2'd1) ? {16'd3, 16'd3}
+                                         : (r_eff_super_slot == 2'd3) ? 32'd0 : {16'd1, 16'd1};
+            wire [31:0] super_kernel_vol = (r_eff_super_slot == 2'd1) ? {16'd0, 16'd9}
+                                         : (r_eff_super_slot == 2'd3) ? 32'd0 : {16'd0, 16'd1};
+            wire [31:0] super_k_depth    = (r_eff_super_slot == 2'd1) ? super_dw_k_depth
+                                         : (r_eff_super_slot == 2'd3) ? 32'd0 : r_eff_desc[2];
+            wire [31:0] super_in_total_words = r_eff_desc[24] >> 2;
+            wire [31:0] sp_th_w  = {16'd0, r_eff_desc[12][15:0]};
+            wire [31:0] sp_tw_w  = {16'd0, r_eff_desc[12][31:16]};
+            wire [31:0] sp_lth_w = {16'd0, r_tile_tail_hw[15:0]};
+            wire [31:0] sp_ltw_w = {16'd0, r_tile_tail_hw[31:16]};
+            wire [31:0] super_tile_vol_00 = (r_eff_super_slot == 2'd3)
+                                          ? {14'd0, r_ctrl_out_xfer_0[15:0], 2'b00}
+                                          : (r_eff_super_slot == 2'd0)
+                                          ? (r_tile_vol_00 + ((sp_th_w + sp_tw_w) << 1) + 32'd4)
+                                          : r_tile_vol_00;
+            wire [31:0] super_tile_vol_01 = (r_eff_super_slot == 2'd3)
+                                          ? {14'd0, r_ctrl_out_xfer_0[31:16], 2'b00}
+                                          : (r_eff_super_slot == 2'd0)
+                                          ? (r_tile_vol_01 + ((sp_th_w + sp_ltw_w) << 1) + 32'd4)
+                                          : r_tile_vol_01;
+            wire [31:0] super_tile_vol_10 = (r_eff_super_slot == 2'd3)
+                                          ? {14'd0, r_ctrl_out_xfer_1[15:0], 2'b00}
+                                          : (r_eff_super_slot == 2'd0)
+                                          ? (r_tile_vol_10 + ((sp_lth_w + sp_tw_w) << 1) + 32'd4)
+                                          : r_tile_vol_10;
+            wire [31:0] super_tile_vol_11 = (r_eff_super_slot == 2'd3)
+                                          ? {14'd0, r_ctrl_out_xfer_1[31:16], 2'b00}
+                                          : (r_eff_super_slot == 2'd0)
+                                          ? (r_tile_vol_11 + ((sp_lth_w + sp_ltw_w) << 1) + 32'd4)
+                                          : r_tile_vol_11;
+
+            wire super_win_we = wr_fire
+                             && (wr_addr[11:8] == 4'h4)
+                             && !r_super_frozen
+                             && (r_super_ctrl[3] || r_super_ctrl[9:8] < 2'd3)
+                             && (wr_addr[7:2] < 6'd44);
+`ifdef TARGET_FPGA_XILINX
+            wire [5:0]  super_wr_raddr     = {r_super_ctrl[9:8], wr_addr[7:4]};
+            wire [3:0]  super_ld_step_nxt  = (!super_ld_active || (r_eff_super_slot != ctrl_super_slot))
+                                           ? 4'd0 : (super_ld_step + 4'd1);
+            wire [5:0]  super_ld_raddr_nxt = {ctrl_super_slot, super_ld_step_nxt};
+
+            always @(posedge clk) begin
+                if (super_win_we) begin
+                    if (wr_addr[3:2] == 2'd0) r_super_mem_01[super_wr_raddr][31: 0] <= wr_data;
+                    if (wr_addr[3:2] == 2'd1) r_super_mem_01[super_wr_raddr][63:32] <= wr_data;
+                    if (wr_addr[3:2] == 2'd2) r_super_mem_23[super_wr_raddr][31: 0] <= wr_data;
+                    if (wr_addr[3:2] == 2'd3) r_super_mem_23[super_wr_raddr][63:32] <= wr_data;
+                end
+                super_ld_q01 <= r_super_mem_01[super_ld_raddr_nxt];
+                super_ld_q23 <= r_super_mem_23[super_ld_raddr_nxt];
+            end
+
+            wire [DATA_W-1:0] super_ld_d0 = super_ld_q01[31: 0];
+            wire [DATA_W-1:0] super_ld_d1 = super_ld_q01[63:32];
+            wire [DATA_W-1:0] super_ld_d2 = super_ld_q23[31: 0];
+            wire [DATA_W-1:0] super_ld_d3 = super_ld_q23[63:32];
+`else
+`ifdef TARGET_ASIC
+            function [5:0] super_compact_addr;
+                input [1:0] sl;
+                input [3:0] st;
+                reg [3:0] st_c;
+                begin
+                    st_c = (st < 4'd11) ? st : 4'd0;
+                    super_compact_addr = {1'b0, sl, 3'd0} + {3'd0, sl, 1'b0} + {4'd0, sl} + {2'd0, st_c};
+                end
+            endfunction
+            wire [5:0]  super_wr_raddr = super_compact_addr(r_super_ctrl[9:8], wr_addr[7:4]);
+            wire [5:0]  super_ld_raddr = super_compact_addr(ctrl_super_slot, super_ld_step);
+`else
+            wire [5:0]  super_wr_raddr = {r_super_ctrl[9:8], wr_addr[7:4]};
+            wire [5:0]  super_ld_raddr = {ctrl_super_slot, super_ld_step};
+`endif
+
+            always @(posedge clk) begin
+                if (super_win_we) begin
+                    case (wr_addr[3:2])
+                        2'd0: r_super_mem_b0[super_wr_raddr] <= wr_data;
+                        2'd1: r_super_mem_b1[super_wr_raddr] <= wr_data;
+                        2'd2: r_super_mem_b2[super_wr_raddr] <= wr_data;
+                        2'd3: r_super_mem_b3[super_wr_raddr] <= wr_data;
+                    endcase
+                end
+            end
+
+            wire [DATA_W-1:0] super_ld_d0 = r_super_mem_b0[super_ld_raddr];
+            wire [DATA_W-1:0] super_ld_d1 = r_super_mem_b1[super_ld_raddr];
+            wire [DATA_W-1:0] super_ld_d2 = r_super_mem_b2[super_ld_raddr];
+            wire [DATA_W-1:0] super_ld_d3 = r_super_mem_b3[super_ld_raddr];
+`endif
+
+            wire super_slot_mismatch = !r_eff_is_super || (r_eff_super_slot != ctrl_super_slot);
+            wire super_need_ld       = super_mux && (super_slot_mismatch || r_super_dirty);
+            assign ctrl_super_busy   = super_mux && (super_slot_mismatch || r_super_dirty || super_ld_active);
+
+            integer eff_k, eff_g;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    for (eff_k = 0; eff_k < 44; eff_k = eff_k + 1)
+                        r_eff_desc[eff_k] <= 32'd0;
+                    r_eff_int16            <= 1'b0;
+                    r_eff_op_mode          <= 4'd0;
+                    r_eff_kernel_eff       <= 32'd0;
+                    r_eff_kernel_vol       <= 32'd0;
+                    r_eff_k_depth          <= 32'd0;
+                    r_eff_in_total_words   <= 32'd0;
+                    r_eff_tile_vol_00      <= 32'd0;
+                    r_eff_tile_vol_01      <= 32'd0;
+                    r_eff_tile_vol_10      <= 32'd0;
+                    r_eff_tile_vol_11      <= 32'd0;
+                    r_super_slot0_dma_ctrl <= 32'd0;
+                    r_eff_is_super         <= 1'b0;
+                    r_eff_super_slot       <= 2'd0;
+                    r_super_dirty          <= 1'b0;
+                    super_ld_active        <= 1'b0;
+                    super_ld_step          <= 4'd0;
+                end else begin
+                    if (super_win_we && (r_super_ctrl[9:8] == 2'd0) && (wr_addr[7:2] == 6'd21))
+                        r_super_slot0_dma_ctrl <= wr_data;
+
+                    if (!super_mux) begin
+                        for (eff_k = 0; eff_k < 44; eff_k = eff_k + 1)
+                            r_eff_desc[eff_k] <= norm_desc[eff_k];
+                        r_eff_int16          <= norm_desc[37][7];
+                        r_eff_op_mode        <= norm_desc[0][3:0];
+                        r_eff_kernel_eff     <= r_kernel_eff;
+                        r_eff_kernel_vol     <= r_kernel_vol;
+                        r_eff_k_depth        <= r_k_depth;
+                        r_eff_in_total_words <= r_in_total_words;
+                        r_eff_tile_vol_00    <= r_tile_vol_00;
+                        r_eff_tile_vol_01    <= r_tile_vol_01;
+                        r_eff_tile_vol_10    <= r_tile_vol_10;
+                        r_eff_tile_vol_11    <= r_tile_vol_11;
+                        r_eff_is_super       <= 1'b0;
+                        r_super_dirty        <= 1'b0;
+                        super_ld_active      <= 1'b0;
+                        super_ld_step        <= 4'd0;
+                    end else if (super_win_we && (r_super_ctrl[9:8] == ctrl_super_slot)) begin
+                        r_super_dirty   <= 1'b1;
+                        super_ld_active <= 1'b0;
+                        super_ld_step   <= 4'd0;
+                    end else if (super_ld_active) begin
+                        if (r_eff_super_slot != ctrl_super_slot) begin
+                            r_eff_super_slot <= ctrl_super_slot;
+                            r_eff_is_super   <= 1'b0;
+                            super_ld_step    <= 4'd0;
+                        end else if (super_ld_step < 4'd11) begin
+                            for (eff_g = 0; eff_g < 11; eff_g = eff_g + 1) begin
+                                if (super_ld_step == eff_g[3:0]) begin
+                                    r_eff_desc[4*eff_g + 0] <= super_ld_d0;
+                                    r_eff_desc[4*eff_g + 1] <= super_ld_d1;
+                                    r_eff_desc[4*eff_g + 2] <= super_ld_d2;
+                                    r_eff_desc[4*eff_g + 3] <= super_ld_d3;
+                                end
+                            end
+                            super_ld_step <= super_ld_step + 4'd1;
+                        end else begin
+                            r_eff_int16          <= r_eff_desc[37][7];
+                            r_eff_op_mode        <= r_eff_desc[0][3:0];
+                            r_eff_kernel_eff     <= super_kernel_eff;
+                            r_eff_kernel_vol     <= super_kernel_vol;
+                            r_eff_k_depth        <= super_k_depth;
+                            r_eff_in_total_words <= super_in_total_words;
+                            r_eff_tile_vol_00    <= super_tile_vol_00;
+                            r_eff_tile_vol_01    <= super_tile_vol_01;
+                            r_eff_tile_vol_10    <= super_tile_vol_10;
+                            r_eff_tile_vol_11    <= super_tile_vol_11;
+                            r_eff_is_super       <= 1'b1;
+                            r_super_dirty        <= 1'b0;
+                            super_ld_active      <= 1'b0;
+                            super_ld_step        <= 4'd0;
+                        end
+                    end else if (super_need_ld) begin
+`ifdef TARGET_FPGA_XILINX
+                        r_eff_super_slot <= ctrl_super_slot;
+                        r_eff_is_super   <= 1'b0;
+                        r_super_dirty    <= 1'b0;
+                        super_ld_active  <= 1'b1;
+                        super_ld_step    <= 4'd0;
+`else
+                        r_eff_desc[0]    <= super_ld_d0;
+                        r_eff_desc[1]    <= super_ld_d1;
+                        r_eff_desc[2]    <= super_ld_d2;
+                        r_eff_desc[3]    <= super_ld_d3;
+                        r_eff_super_slot <= ctrl_super_slot;
+                        r_eff_is_super   <= 1'b0;
+                        r_super_dirty    <= 1'b0;
+                        super_ld_active  <= 1'b1;
+                        super_ld_step    <= 4'd1;
+`endif
+                    end
+                end
+            end
+
+            for (g_ed = 0; g_ed < 44; g_ed = g_ed + 1) begin : g_ed_out
+                assign eff_desc[g_ed] = r_eff_desc[g_ed];
+            end
+            assign eff_int16          = r_eff_int16;
+            assign eff_op_mode        = r_eff_op_mode;
+            assign eff_kernel_eff     = r_eff_kernel_eff;
+            assign eff_kernel_vol     = r_eff_kernel_vol;
+            assign eff_k_depth        = r_eff_k_depth;
+            assign eff_in_total_words = r_eff_in_total_words;
+            assign eff_tile_vol_00    = r_eff_tile_vol_00;
+            assign eff_tile_vol_01    = r_eff_tile_vol_01;
+            assign eff_tile_vol_10    = r_eff_tile_vol_10;
+            assign eff_tile_vol_11    = r_eff_tile_vol_11;
+        end else begin : g_no_super_desc
+            // Direct normal descriptor path: drops 2 BRAM36 super-block tables and
+            // 44x32-bit duplicate shadow registers (~1,408 FFs + muxes).
+            wire _unused_super_in = &{1'b0, hw_super_slot_en, hw_super_slot,
+                                      r_super_ctrl, r_super_active_slot, r_super_frozen,
+                                      r_super_in_xfer_0, r_super_in_xfer_1,
+                                      r_super_in_row_w, r_super_in_col_w};
+            assign super_slot0_dma_ctrl_w = 32'd0;
+            assign ctrl_super_busy        = 1'b0;
+            for (g_ed = 0; g_ed < 44; g_ed = g_ed + 1) begin : g_ed_direct
+                assign eff_desc[g_ed] = norm_desc[g_ed];
+            end
+            assign eff_int16          = norm_desc[37][7];
+            assign eff_op_mode        = norm_desc[0][3:0];
+            assign eff_kernel_eff     = r_kernel_eff;
+            assign eff_kernel_vol     = r_kernel_vol;
+            assign eff_k_depth        = r_k_depth;
+            assign eff_in_total_words = r_in_total_words;
+            assign eff_tile_vol_00    = r_tile_vol_00;
+            assign eff_tile_vol_01    = r_tile_vol_01;
+            assign eff_tile_vol_10    = r_tile_vol_10;
+            assign eff_tile_vol_11    = r_tile_vol_11;
+        end
+    endgenerate
 
     assign reg_req_p0_banks     = r_req_p0_banks;
     assign reg_req_wgt_banks    = r_req_wgt_banks;
@@ -826,81 +868,81 @@ module npu_csr #(
     //   k_depth <= 1M (20b)  |  hw_elems / tile_vol <= 4M (22b)
     // Unobserved upper FFs in r_* / r_eff_desc are pruned in FPGA/ASIC synthesis
     // while sim RW readback remains 100% intact.
-    assign reg_layer_mode       = {8'd0, r_eff_desc[0][23:8], 4'd0, r_eff_op_mode};
-    assign reg_in_dim_hw        = {4'd0, r_eff_desc[1][27:16], 4'd0, r_eff_desc[1][11:0]};
-    assign reg_in_dim_c         = {20'd0, r_eff_desc[2][11:0]};
-    assign reg_out_dim_hw       = {4'd0, r_eff_desc[3][27:16], 4'd0, r_eff_desc[3][11:0]};
-    assign reg_out_dim_c        = {20'd0, r_eff_desc[4][11:0]};
-    assign reg_kernel_size      = {4'd0, r_eff_desc[5][27:24], 4'd0, r_eff_desc[5][19:16],
-                                   3'd0, r_eff_desc[5][12:8],  3'd0, r_eff_desc[5][4:0]};
-    assign reg_stride           = {20'd0, r_eff_desc[6][11:8], 4'd0, r_eff_desc[6][3:0]};
-    assign reg_padding          = {4'd0, r_eff_desc[7][27:24], 4'd0, r_eff_desc[7][19:16],
-                                   4'd0, r_eff_desc[7][11:8],  4'd0, r_eff_desc[7][3:0]};
-    assign reg_pool_cfg         = {11'd0, r_eff_desc[8][20:0]};
-    assign reg_resize_cfg       = {8'd0, r_eff_desc[9][23:1],
-                                   ((HAS_BILINEAR_RESIZE != 0) ? r_eff_desc[9][0] : 1'b0)};
-    assign reg_deconv_cfg       = (HAS_DECONV != 0) ? {16'd0, r_eff_desc[10][15:0]} : 32'd0;
-    assign reg_concat_cfg       = {4'd0, r_eff_desc[11][27:16], 4'd0, r_eff_desc[11][11:0]};
-    assign reg_tile_cfg         = {6'd0, r_eff_desc[12][25:16], 6'd0, r_eff_desc[12][9:0]};
-    assign reg_tile_count       = {8'd0, r_eff_desc[13][23:16], 8'd0, r_eff_desc[13][7:0]};
-    assign reg_sram_base        = r_eff_desc[14];
-    assign reg_dma_in_addr      = r_eff_desc[15];
-    assign reg_dma_out_addr     = r_eff_desc[16];
-    assign reg_dma_wgt_addr     = r_eff_desc[17];
-    assign reg_dma_param_addr   = r_eff_desc[18];
-    assign reg_dma_in_stride    = r_eff_desc[19];
-    assign reg_dma_out_stride   = r_eff_desc[20];
-    assign reg_dma_ctrl         = r_eff_desc[21];
-    assign reg_dma_add_b_addr   = r_eff_desc[22];
-    assign reg_dma_add_param_addr = r_eff_desc[23];
-    assign reg_dma_in_size      = r_eff_desc[24];
-    assign reg_dma_wgt_size     = r_eff_desc[25];
-    assign reg_dma_out_size     = r_eff_desc[26];
-    assign reg_dma_tile_in_size = r_eff_desc[27];
-    assign reg_dma_tile_out_size = r_eff_desc[28];
-    assign reg_dma_store_mode   = {30'd0, r_eff_desc[29][1:0]};
-    assign reg_dma_row_cfg      = r_eff_desc[30];
-    assign reg_dma_wgt_per_oc   = r_eff_desc[31];
+    assign reg_layer_mode       = {8'd0, eff_desc[0][23:8], 4'd0, eff_op_mode};
+    assign reg_in_dim_hw        = {4'd0, eff_desc[1][27:16], 4'd0, eff_desc[1][11:0]};
+    assign reg_in_dim_c         = {20'd0, eff_desc[2][11:0]};
+    assign reg_out_dim_hw       = {4'd0, eff_desc[3][27:16], 4'd0, eff_desc[3][11:0]};
+    assign reg_out_dim_c        = {20'd0, eff_desc[4][11:0]};
+    assign reg_kernel_size      = {4'd0, eff_desc[5][27:24], 4'd0, eff_desc[5][19:16],
+                                   3'd0, eff_desc[5][12:8],  3'd0, eff_desc[5][4:0]};
+    assign reg_stride           = {20'd0, eff_desc[6][11:8], 4'd0, eff_desc[6][3:0]};
+    assign reg_padding          = {4'd0, eff_desc[7][27:24], 4'd0, eff_desc[7][19:16],
+                                   4'd0, eff_desc[7][11:8],  4'd0, eff_desc[7][3:0]};
+    assign reg_pool_cfg         = {11'd0, eff_desc[8][20:0]};
+    assign reg_resize_cfg       = {8'd0, eff_desc[9][23:1],
+                                   ((HAS_BILINEAR_RESIZE != 0) ? eff_desc[9][0] : 1'b0)};
+    assign reg_deconv_cfg       = (HAS_DECONV != 0) ? {16'd0, eff_desc[10][15:0]} : 32'd0;
+    assign reg_concat_cfg       = {4'd0, eff_desc[11][27:16], 4'd0, eff_desc[11][11:0]};
+    assign reg_tile_cfg         = (HAS_HW_TILING != 0) ? {6'd0, eff_desc[12][25:16], 6'd0, eff_desc[12][9:0]} : 32'd0;
+    assign reg_tile_count       = (HAS_HW_TILING != 0) ? {8'd0, eff_desc[13][23:16], 8'd0, eff_desc[13][7:0]} : 32'd0;
+    assign reg_sram_base        = eff_desc[14];
+    assign reg_dma_in_addr      = eff_desc[15];
+    assign reg_dma_out_addr     = eff_desc[16];
+    assign reg_dma_wgt_addr     = eff_desc[17];
+    assign reg_dma_param_addr   = eff_desc[18];
+    assign reg_dma_in_stride    = eff_desc[19];
+    assign reg_dma_out_stride   = eff_desc[20];
+    assign reg_dma_ctrl         = eff_desc[21];
+    assign reg_dma_add_b_addr   = eff_desc[22];
+    assign reg_dma_add_param_addr = eff_desc[23];
+    assign reg_dma_in_size      = eff_desc[24];
+    assign reg_dma_wgt_size     = eff_desc[25];
+    assign reg_dma_out_size     = eff_desc[26];
+    assign reg_dma_tile_in_size = (HAS_HW_TILING != 0) ? eff_desc[27] : 32'd0;
+    assign reg_dma_tile_out_size = (HAS_HW_TILING != 0) ? eff_desc[28] : 32'd0;
+    assign reg_dma_store_mode   = (HAS_HW_TILING != 0) ? {30'd0, eff_desc[29][1:0]} : 32'd0;
+    assign reg_dma_row_cfg      = eff_desc[30];
+    assign reg_dma_wgt_per_oc   = eff_desc[31];
     assign reg_wgt_layout       = 32'd1;
-    assign reg_tile_in_hw       = {6'd0, r_eff_desc[33][25:16], 6'd0, r_eff_desc[33][9:0]};
-    assign reg_next_param_addr  = r_eff_desc[34];
-    assign reg_next_param_cfg   = r_eff_desc[35];
-    assign reg_param_bank_ctrl  = r_eff_desc[36];
-    assign reg_post_ctrl        = {24'd0, ((HAS_INT16 != 0) ? r_eff_int16 : 1'b0), r_eff_desc[37][6:0]};
-    assign reg_post_param_addr  = r_eff_desc[18]; // dual-mapped
-    assign reg_post_param_count = {20'd0, r_eff_desc[38][11:0]};
-    assign reg_post_clamp       = {16'd0, r_eff_desc[39][15:0]};
+    assign reg_tile_in_hw       = (HAS_HW_TILING != 0) ? {6'd0, eff_desc[33][25:16], 6'd0, eff_desc[33][9:0]} : 32'd0;
+    assign reg_next_param_addr  = eff_desc[34];
+    assign reg_next_param_cfg   = eff_desc[35];
+    assign reg_param_bank_ctrl  = eff_desc[36];
+    assign reg_post_ctrl        = {24'd0, ((HAS_INT16 != 0) ? eff_int16 : 1'b0), eff_desc[37][6:0]};
+    assign reg_post_param_addr  = eff_desc[18]; // dual-mapped
+    assign reg_post_param_count = {20'd0, eff_desc[38][11:0]};
+    assign reg_post_clamp       = {16'd0, eff_desc[39][15:0]};
     assign reg_post_act_cfg     = 32'd0;
-    assign reg_post_add_param_addr = r_eff_desc[23]; // dual-mapped
-    assign reg_post_add_input_addr = r_eff_desc[22]; // dual-mapped
+    assign reg_post_add_param_addr = eff_desc[23]; // dual-mapped
+    assign reg_post_add_input_addr = eff_desc[22]; // dual-mapped
     assign reg_post_add_stride  = 32'd0;
-    assign reg_wgt_sram_base    = {16'd0, r_eff_desc[42][15:0]};
-    assign reg_param_sram_base  = {16'd0, r_eff_desc[43][15:0]};
+    assign reg_wgt_sram_base    = (EFF_SUPER_BLOCK != 0) ? {16'd0, eff_desc[42][15:0]} : 32'd0;
+    assign reg_param_sram_base  = (EFF_SUPER_BLOCK != 0) ? {16'd0, eff_desc[43][15:0]} : 32'd0;
 
-    assign reg_kernel_eff     = {10'd0, r_eff_kernel_eff[21:16], 10'd0, r_eff_kernel_eff[5:0]};
-    assign reg_kernel_vol     = {r_eff_kernel_vol[31:16], 6'd0, r_eff_kernel_vol[9:0]};
-    assign reg_k_depth        = {12'd0, r_eff_k_depth[19:0]};
+    assign reg_kernel_eff     = {10'd0, eff_kernel_eff[21:16], 10'd0, eff_kernel_eff[5:0]};
+    assign reg_kernel_vol     = {eff_kernel_vol[31:16], 6'd0, eff_kernel_vol[9:0]};
+    assign reg_k_depth        = {12'd0, eff_k_depth[19:0]};
     assign reg_in_hw_elems    = {10'd0, r_in_hw_elems[21:0]};
-    assign reg_in_total_words = {10'd0, r_eff_in_total_words[21:0]};
-    assign reg_tile_tail_hw   = {6'd0, r_tile_tail_hw[25:16], 6'd0, r_tile_tail_hw[9:0]};
-    assign reg_tile_vol_00    = {10'd0, r_eff_tile_vol_00[21:0]};
-    assign reg_tile_vol_01    = {10'd0, r_eff_tile_vol_01[21:0]};
-    assign reg_tile_vol_10    = {10'd0, r_eff_tile_vol_10[21:0]};
-    assign reg_tile_vol_11    = {10'd0, r_eff_tile_vol_11[21:0]};
-    assign reg_ctrl_load_cfg     = r_ctrl_load_cfg;
-    assign reg_ctrl_2d_xfer_0    = r_ctrl_2d_xfer_0;
-    assign reg_ctrl_2d_xfer_1    = r_ctrl_2d_xfer_1;
+    assign reg_in_total_words = {10'd0, eff_in_total_words[21:0]};
+    assign reg_tile_tail_hw   = (HAS_HW_TILING != 0) ? {6'd0, r_tile_tail_hw[25:16], 6'd0, r_tile_tail_hw[9:0]} : 32'd0;
+    assign reg_tile_vol_00    = {10'd0, eff_tile_vol_00[21:0]};
+    assign reg_tile_vol_01    = (HAS_HW_TILING != 0) ? {10'd0, eff_tile_vol_01[21:0]} : 32'd0;
+    assign reg_tile_vol_10    = (HAS_HW_TILING != 0) ? {10'd0, eff_tile_vol_10[21:0]} : 32'd0;
+    assign reg_tile_vol_11    = (HAS_HW_TILING != 0) ? {10'd0, eff_tile_vol_11[21:0]} : 32'd0;
+    assign reg_ctrl_load_cfg     = (HAS_HW_TILING != 0) ? r_ctrl_load_cfg     : 32'd0;
+    assign reg_ctrl_2d_xfer_0    = (HAS_HW_TILING != 0) ? r_ctrl_2d_xfer_0    : 32'd0;
+    assign reg_ctrl_2d_xfer_1    = (HAS_HW_TILING != 0) ? r_ctrl_2d_xfer_1    : 32'd0;
     assign reg_ctrl_in_stride_b  = r_ctrl_in_stride_b;
     assign reg_ctrl_out_stride_b = r_ctrl_out_stride_b;
-    assign reg_ctrl_in_first_y   = r_ctrl_in_first_y;
-    assign reg_ctrl_in_step_y    = r_ctrl_in_step_y;
-    assign reg_ctrl_in_first_x   = r_ctrl_in_first_x;
-    assign reg_ctrl_in_step_x    = r_ctrl_in_step_x;
-    assign reg_ctrl_out_step_y   = r_ctrl_out_step_y;
-    assign reg_ctrl_out_step_x   = r_ctrl_out_step_x;
-    assign reg_ctrl_out_row_w    = r_ctrl_out_row_w;
-    assign reg_ctrl_out_xfer_0   = r_ctrl_out_xfer_0;
-    assign reg_ctrl_out_xfer_1   = r_ctrl_out_xfer_1;
+    assign reg_ctrl_in_first_y   = (HAS_HW_TILING != 0) ? r_ctrl_in_first_y   : 32'd0;
+    assign reg_ctrl_in_step_y    = (HAS_HW_TILING != 0) ? r_ctrl_in_step_y    : 32'd0;
+    assign reg_ctrl_in_first_x   = (HAS_HW_TILING != 0) ? r_ctrl_in_first_x   : 32'd0;
+    assign reg_ctrl_in_step_x    = (HAS_HW_TILING != 0) ? r_ctrl_in_step_x    : 32'd0;
+    assign reg_ctrl_out_step_y   = (HAS_HW_TILING != 0) ? r_ctrl_out_step_y   : 32'd0;
+    assign reg_ctrl_out_step_x   = (HAS_HW_TILING != 0) ? r_ctrl_out_step_x   : 32'd0;
+    assign reg_ctrl_out_row_w    = (HAS_HW_TILING != 0) ? r_ctrl_out_row_w    : 32'd0;
+    assign reg_ctrl_out_xfer_0   = (HAS_HW_TILING != 0) ? r_ctrl_out_xfer_0   : 32'd0;
+    assign reg_ctrl_out_xfer_1   = (HAS_HW_TILING != 0) ? r_ctrl_out_xfer_1   : 32'd0;
     assign reg_ctrl_last_wgt_w   = 32'd0;
     assign reg_ctrl_gm_xfer      = 32'd0;
     assign reg_pool_recip        = r_pool_recip;
@@ -908,18 +950,18 @@ module npu_csr #(
     assign reg_rsz_scale_h_hi    = r_rsz_scale_h_hi;
     assign reg_rsz_scale_w_lo    = r_rsz_scale_w_lo;
     assign reg_rsz_scale_w_hi    = r_rsz_scale_w_hi;
-    assign reg_rsz_tstep_h_lo    = r_rsz_tstep_h_lo;
-    assign reg_rsz_tstep_h_hi    = r_rsz_tstep_h_hi;
-    assign reg_rsz_tstep_w_lo    = r_rsz_tstep_w_lo;
-    assign reg_rsz_tstep_w_hi    = r_rsz_tstep_w_hi;
-    assign reg_rsz_cstep_h_lo    = r_rsz_cstep_h_lo;
-    assign reg_rsz_cstep_h_hi    = r_rsz_cstep_h_hi;
-    assign reg_rsz_cstep_w_lo    = r_rsz_cstep_w_lo;
-    assign reg_rsz_cstep_w_hi    = r_rsz_cstep_w_hi;
-    assign reg_super_in_xfer_0   = r_super_in_xfer_0;
-    assign reg_super_in_xfer_1   = r_super_in_xfer_1;
-    assign reg_super_in_row_w    = r_super_in_row_w;
-    assign reg_super_in_col_w    = r_super_in_col_w;
+    assign reg_rsz_tstep_h_lo    = (HAS_HW_TILING != 0) ? r_rsz_tstep_h_lo    : 32'd0;
+    assign reg_rsz_tstep_h_hi    = (HAS_HW_TILING != 0) ? r_rsz_tstep_h_hi    : 32'd0;
+    assign reg_rsz_tstep_w_lo    = (HAS_HW_TILING != 0) ? r_rsz_tstep_w_lo    : 32'd0;
+    assign reg_rsz_tstep_w_hi    = (HAS_HW_TILING != 0) ? r_rsz_tstep_w_hi    : 32'd0;
+    assign reg_rsz_cstep_h_lo    = (HAS_HW_TILING != 0) ? r_rsz_cstep_h_lo    : 32'd0;
+    assign reg_rsz_cstep_h_hi    = (HAS_HW_TILING != 0) ? r_rsz_cstep_h_hi    : 32'd0;
+    assign reg_rsz_cstep_w_lo    = (HAS_HW_TILING != 0) ? r_rsz_cstep_w_lo    : 32'd0;
+    assign reg_rsz_cstep_w_hi    = (HAS_HW_TILING != 0) ? r_rsz_cstep_w_hi    : 32'd0;
+    assign reg_super_in_xfer_0   = (EFF_SUPER_BLOCK != 0) ? r_super_in_xfer_0 : 32'd0;
+    assign reg_super_in_xfer_1   = (EFF_SUPER_BLOCK != 0) ? r_super_in_xfer_1 : 32'd0;
+    assign reg_super_in_row_w    = (EFF_SUPER_BLOCK != 0) ? r_super_in_row_w  : 32'd0;
+    assign reg_super_in_col_w    = (EFF_SUPER_BLOCK != 0) ? r_super_in_col_w  : 32'd0;
 
     // ─── Status register (assembled from hw inputs) ───
     wire [DATA_W-1:0] status_reg = {16'd0, hw_curr_layer, 3'd0, cmdq_busy,
@@ -1233,7 +1275,7 @@ module npu_csr #(
                         // bit0=implemented capability (0 for this isolated
                         // foundation), bit1=frozen, [3:2]=active slot.
                         12'h164: wb_dat_o <= {28'd0, ctrl_super_slot,
-                                              r_super_frozen, 1'b0};
+                                              ((EFF_SUPER_BLOCK != 0) ? r_super_frozen : 1'b0), 1'b0};
                         12'h1E4: wb_dat_o <= r_cmdq_addr;    // live CMDQ cursor read by firmware
                         12'h1EC: wb_dat_o <= cmdq_status_reg;
 

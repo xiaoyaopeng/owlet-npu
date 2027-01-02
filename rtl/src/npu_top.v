@@ -32,7 +32,10 @@ module npu_top #(
     parameter HAS_PERF_HIST       = `HAS_PERF_HIST,
     parameter HAS_BILINEAR_RESIZE = `HAS_BILINEAR_RESIZE,
     parameter HAS_DECONV          = `HAS_DECONV,
-    parameter HAS_MUL             = `HAS_MUL
+    parameter HAS_MUL             = `HAS_MUL,
+    parameter HAS_SUPER_BLOCK     = `HAS_SUPER_BLOCK,
+    parameter HAS_HW_TILING       = `HAS_HW_TILING,
+    parameter CH_ALIGN_16B        = `CH_ALIGN_16B
 )(
     input  wire         clk,
     input  wire         rst_n,
@@ -568,6 +571,8 @@ module npu_top #(
         .HAS_PERF_HIST      (HAS_PERF_HIST),
         .HAS_BILINEAR_RESIZE(HAS_BILINEAR_RESIZE),
         .HAS_DECONV         (HAS_DECONV),
+        .HAS_SUPER_BLOCK    (HAS_SUPER_BLOCK),
+        .HAS_HW_TILING      (HAS_HW_TILING),
         .SPAD_KB_P          (SPAD_KB),
         .PARAM_DEPTH_P      (PARAM_DEPTH),
         .DMA_BUS_W_P        (DMA_DATA_W),
@@ -751,9 +756,11 @@ module npu_top #(
         .OFM_DEPTH   (OFM_DEPTH),
         .WGT_DEPTH   (WGT_DEPTH),
         .PARAM_DEPTH (PARAM_DEPTH),
-        .HAS_INT16   (HAS_INT16),
-        .HAS_DECONV  (HAS_DECONV),
-        .HAS_MUL     (HAS_MUL)
+        .HAS_INT16       (HAS_INT16),
+        .HAS_DECONV      (HAS_DECONV),
+        .HAS_MUL         (HAS_MUL),
+        .HAS_SUPER_BLOCK (HAS_SUPER_BLOCK),
+        .HAS_HW_TILING   (HAS_HW_TILING)
     ) u_ctrl (
         .clk            (clk),
         .rst_n          (rst_n_ctrl),
@@ -1289,6 +1296,7 @@ module npu_top #(
         .SHARED_A_WR    (1),
         .PRE_ROT_A      (DMA_PRE_ROT_A),
         .NO_SCALAR_B_WR (1),
+        .CH_ALIGN_16B   (CH_ALIGN_16B),
         .PORT_A_WR_ONLY (1),
         .MERGE_ACT_RD   (POOL_MERGE_RD)
     ) u_act_pool (
@@ -1466,8 +1474,9 @@ module npu_top #(
         .BIAS_W    (`BIAS_WIDTH),
         .MULT_W    (`PARAM_M_BITS),
         .SHIFT_W   (`PARAM_S_BITS),
-        .ZP_W      (`PARAM_ZP_BITS),
-        .HAS_INT16 (HAS_INT16)
+        .ZP_W                (`PARAM_ZP_BITS),
+        .HAS_INT16           (HAS_INT16),
+        .HAS_BILINEAR_RESIZE (HAS_BILINEAR_RESIZE)
     ) u_ppu_bank (
         .clk        (clk),
         .rst_n      (rst_n_ppu),
@@ -1541,7 +1550,10 @@ module npu_top #(
         .HAS_INT16           (HAS_INT16),
         .HAS_BILINEAR_RESIZE (HAS_BILINEAR_RESIZE),
         .HAS_DECONV          (HAS_DECONV),
-        .HAS_MUL             (HAS_MUL)
+        .HAS_MUL             (HAS_MUL),
+        .HAS_SUPER_BLOCK     (HAS_SUPER_BLOCK),
+        .HAS_HW_TILING       (HAS_HW_TILING),
+        .CH_ALIGN_16B        (CH_ALIGN_16B)
     ) u_compute (
         .clk            (clk),
         .rst_n          (rst_n_compute),

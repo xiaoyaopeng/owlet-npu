@@ -22,9 +22,11 @@ module npu_ctrl #(
     parameter integer OFM_DEPTH   = `OFM_DEPTH,
     parameter integer WGT_DEPTH   = `WGT_DEPTH_W,
     parameter integer PARAM_DEPTH = `PARAM_DEPTH_W,
-    parameter integer HAS_INT16   = `HAS_INT16,
-    parameter integer HAS_DECONV  = `HAS_DECONV,
-    parameter integer HAS_MUL     = `HAS_MUL
+    parameter integer HAS_INT16       = `HAS_INT16,
+    parameter integer HAS_DECONV      = `HAS_DECONV,
+    parameter integer HAS_MUL         = `HAS_MUL,
+    parameter integer HAS_SUPER_BLOCK = `HAS_SUPER_BLOCK,
+    parameter integer HAS_HW_TILING   = `HAS_HW_TILING
 )(
     input  wire         clk,
     input  wire         rst_n,
@@ -663,8 +665,9 @@ module npu_ctrl #(
                                       : out_words;
 
     // ─── Double-buffer control ───
-    wire db_en = cfg_dma_ctrl[0];
-    wire per_tile_store_en = cfg_dma_store_mode[0];  // Per-tile store to NHWC DDR layout
+    localparam integer EFF_SUPER_BLOCK = (HAS_SUPER_BLOCK != 0) && (HAS_HW_TILING != 0);
+    wire db_en             = (HAS_HW_TILING != 0) && cfg_dma_ctrl[0];
+    wire per_tile_store_en = (HAS_HW_TILING != 0) && cfg_dma_store_mode[0];  // Per-tile store to NHWC DDR layout
 
     // Add and Concat park branch B in the IFM region alongside branch A, so
     // under DB_EN both tensors have to fit the same half. Counting only the
@@ -827,8 +830,8 @@ module npu_ctrl #(
     endfunction
 
     // 2D tile DDR address: start of tile (ty,tx) input in NHWC image
-    wire use_2d_load_c = (cfg_tile_h != 16'd0) && (cfg_dma_in_stride != 32'd0);
-    wire use_2d_load   = r_use_2d_load;
+    wire use_2d_load_c = (HAS_HW_TILING != 0) && (cfg_tile_h != 16'd0) && (cfg_dma_in_stride != 32'd0);
+    wire use_2d_load   = (HAS_HW_TILING != 0) && r_use_2d_load;
 
     // Next tile (ty', tx') raster step-lookahead wires (zero-bit flags avoid
     // 16-bit adders & comparators on dma_sram_addr / dma_xfer_len critical paths).
@@ -846,59 +849,79 @@ module npu_ctrl #(
     // 16-step shift-add unit for 2D Tiled Resize next-tile byte offsets & xfer_len
     // (replaces 40-bit restoring dividers and combinational stride multipliers).
     reg         rsz_m_arm;
-    reg  [4:0]  rsz_m_cnt;
-    reg  [15:0] rsz_m_ih, rsz_m_iw, rsz_m_rows, rsz_m_rlen;
-    reg  [31:0] rsz_m_str, rsz_m_pxb;
-    reg  [31:0] rsz_nxt_row_off_r, rsz_nxt_col_off_r;
-    reg  [15:0] rsz_nxt_xfer_r;
-    reg  [15:0] rsz_nxt_rows_r;
-    wire        rsz_m_busy = is_resize && use_2d_load && (rsz_m_arm || (rsz_m_cnt != 5'd0));
+    wire [31:0] rsz_nxt_row_off_r, rsz_nxt_col_off_r;
+    wire [15:0] rsz_nxt_xfer_r;
+    wire [15:0] rsz_nxt_rows_r;
+    wire        rsz_m_busy;
     wire [15:0] rsz_nxt_rows_w = rsz_clamp_rows(tile_in_h_calc, cfg_in_h, rsz_nxt_ih_org);
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            rsz_m_cnt         <= 5'd0;
-            rsz_m_ih          <= 16'd0;
-            rsz_m_iw          <= 16'd0;
-            rsz_m_rows        <= 16'd0;
-            rsz_m_rlen        <= 16'd0;
-            rsz_m_str         <= 32'd0;
-            rsz_m_pxb         <= 32'd0;
-            rsz_nxt_row_off_r <= 32'd0;
-            rsz_nxt_col_off_r <= 32'd0;
-            rsz_nxt_xfer_r    <= 16'd0;
-            rsz_nxt_rows_r    <= 16'd0;
-        end else if (ctrl_soft_rst) begin
-            rsz_m_cnt         <= 5'd0;
-            rsz_nxt_row_off_r <= 32'd0;
-            rsz_nxt_col_off_r <= 32'd0;
-            rsz_nxt_xfer_r    <= 16'd0;
-            rsz_nxt_rows_r    <= 16'd0;
-        end else if (rsz_m_arm) begin
-            rsz_m_ih          <= rsz_nxt_ih_org;
-            rsz_m_iw          <= rsz_nxt_iw_org;
-            rsz_m_rows        <= rsz_nxt_rows_w;
-            rsz_nxt_rows_r    <= rsz_nxt_rows_w;
-            rsz_m_rlen        <= load_row_len[15:0];
-            rsz_m_str         <= load_in_stride;
-            rsz_m_pxb         <= in_pixel_bytes;
-            rsz_nxt_row_off_r <= 32'd0;
-            rsz_nxt_col_off_r <= 32'd0;
-            rsz_nxt_xfer_r    <= 16'd0;
-            rsz_m_cnt         <= 5'd16;
-        end else if (rsz_m_cnt != 5'd0) begin
-            if (rsz_m_ih[0])   rsz_nxt_row_off_r <= rsz_nxt_row_off_r + rsz_m_str;
-            if (rsz_m_iw[0])   rsz_nxt_col_off_r <= rsz_nxt_col_off_r + rsz_m_pxb;
-            if (rsz_m_rows[0]) rsz_nxt_xfer_r    <= rsz_nxt_xfer_r    + rsz_m_rlen;
-            rsz_m_ih   <= {1'b0, rsz_m_ih[15:1]};
-            rsz_m_iw   <= {1'b0, rsz_m_iw[15:1]};
-            rsz_m_rows <= {1'b0, rsz_m_rows[15:1]};
-            rsz_m_str  <= {rsz_m_str[30:0], 1'b0};
-            rsz_m_pxb  <= {rsz_m_pxb[30:0], 1'b0};
-            rsz_m_rlen <= {rsz_m_rlen[14:0], 1'b0};
-            rsz_m_cnt  <= rsz_m_cnt - 5'd1;
+    generate
+        if (HAS_HW_TILING != 0) begin : g_rsz_mul
+            reg  [4:0]  r_rsz_m_cnt;
+            reg  [15:0] r_rsz_m_ih, r_rsz_m_iw, r_rsz_m_rows, r_rsz_m_rlen;
+            reg  [31:0] r_rsz_m_str, r_rsz_m_pxb;
+            reg  [31:0] r_rsz_nxt_row_off, r_rsz_nxt_col_off;
+            reg  [15:0] r_rsz_nxt_xfer;
+            reg  [15:0] r_rsz_nxt_rows;
+            assign rsz_nxt_row_off_r = r_rsz_nxt_row_off;
+            assign rsz_nxt_col_off_r = r_rsz_nxt_col_off;
+            assign rsz_nxt_xfer_r    = r_rsz_nxt_xfer;
+            assign rsz_nxt_rows_r    = r_rsz_nxt_rows;
+            assign rsz_m_busy        = is_resize && use_2d_load && (rsz_m_arm || (r_rsz_m_cnt != 5'd0));
+
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    r_rsz_m_cnt       <= 5'd0;
+                    r_rsz_m_ih        <= 16'd0;
+                    r_rsz_m_iw        <= 16'd0;
+                    r_rsz_m_rows      <= 16'd0;
+                    r_rsz_m_rlen      <= 16'd0;
+                    r_rsz_m_str       <= 32'd0;
+                    r_rsz_m_pxb       <= 32'd0;
+                    r_rsz_nxt_row_off <= 32'd0;
+                    r_rsz_nxt_col_off <= 32'd0;
+                    r_rsz_nxt_xfer    <= 16'd0;
+                    r_rsz_nxt_rows    <= 16'd0;
+                end else if (ctrl_soft_rst) begin
+                    r_rsz_m_cnt       <= 5'd0;
+                    r_rsz_nxt_row_off <= 32'd0;
+                    r_rsz_nxt_col_off <= 32'd0;
+                    r_rsz_nxt_xfer    <= 16'd0;
+                    r_rsz_nxt_rows    <= 16'd0;
+                end else if (rsz_m_arm) begin
+                    r_rsz_m_ih        <= rsz_nxt_ih_org;
+                    r_rsz_m_iw        <= rsz_nxt_iw_org;
+                    r_rsz_m_rows      <= rsz_nxt_rows_w;
+                    r_rsz_nxt_rows    <= rsz_nxt_rows_w;
+                    r_rsz_m_rlen      <= load_row_len[15:0];
+                    r_rsz_m_str       <= load_in_stride;
+                    r_rsz_m_pxb       <= in_pixel_bytes;
+                    r_rsz_nxt_row_off <= 32'd0;
+                    r_rsz_nxt_col_off <= 32'd0;
+                    r_rsz_nxt_xfer    <= 16'd0;
+                    r_rsz_m_cnt       <= 5'd16;
+                end else if (r_rsz_m_cnt != 5'd0) begin
+                    if (r_rsz_m_ih[0])   r_rsz_nxt_row_off <= r_rsz_nxt_row_off + r_rsz_m_str;
+                    if (r_rsz_m_iw[0])   r_rsz_nxt_col_off <= r_rsz_nxt_col_off + r_rsz_m_pxb;
+                    if (r_rsz_m_rows[0]) r_rsz_nxt_xfer    <= r_rsz_nxt_xfer    + r_rsz_m_rlen;
+                    r_rsz_m_ih   <= {1'b0, r_rsz_m_ih[15:1]};
+                    r_rsz_m_iw   <= {1'b0, r_rsz_m_iw[15:1]};
+                    r_rsz_m_rows <= {1'b0, r_rsz_m_rows[15:1]};
+                    r_rsz_m_str  <= {r_rsz_m_str[30:0], 1'b0};
+                    r_rsz_m_pxb  <= {r_rsz_m_pxb[30:0], 1'b0};
+                    r_rsz_m_rlen <= {r_rsz_m_rlen[14:0], 1'b0};
+                    r_rsz_m_cnt  <= r_rsz_m_cnt - 5'd1;
+                end
+            end
+        end else begin : g_no_rsz_mul
+            wire _unused_rsz_m = &{1'b0, rsz_m_arm, rsz_nxt_ih_org, rsz_nxt_iw_org, rsz_nxt_rows_w};
+            assign rsz_nxt_row_off_r = 32'd0;
+            assign rsz_nxt_col_off_r = 32'd0;
+            assign rsz_nxt_xfer_r    = 16'd0;
+            assign rsz_nxt_rows_r    = 16'd0;
+            assign rsz_m_busy        = 1'b0;
         end
-    end
+    endgenerate
 
     wire [31:0] nxt_in_col_ddr_w = wrap_tx_2d ? 32'd0
                                  : (tile_x_is0_r ? cfg_ctrl_in_first_x
@@ -971,30 +994,37 @@ module npu_ctrl #(
     wire [31:0] store_group_off_bytes = sh_esz32({16'd0, store_group_base_ch}, cfg_int16);
     wire [15:0] cur_store_pw          = (tile_out_w_actual != 0) ? tile_out_w_actual
                                       : cur_is_last_x ? cfg_tile_tail_hw[31:16] : cfg_tile_w;
-    // 2-stage continuous pipeline for group-major transfer word count (0 DSPs):
-    // cur_store_pw and store_group_nch are stable throughout tile compute
-    // (>= 9 cycles before tile_done/compute_done).
-    reg  [15:0] r_gm_pw;
-    reg  [6:0]  r_gm_nch;
-    reg  [15:0] r_gm_xfer_words;
+    // 2-stage continuous pipeline for group-major transfer word count:
+    wire [15:0] r_gm_xfer_words;
+    generate
+        if (HAS_HW_TILING != 0) begin : g_gm_mul
+            reg  [15:0] r_gm_pw;
+            reg  [6:0]  r_gm_nch;
+            reg  [15:0] r_gm_xfer_q;
 `ifdef TARGET_FPGA_XILINX
-    // FPGA-only: map 16x7 group-major product onto idle DSP48E2 (saves ~150 LUTs + 16 CARRY8)
-    (* use_dsp = "yes" *) wire [22:0] gm_prod_w = r_gm_pw * r_gm_nch;
+            // FPGA-only: map 16x7 group-major product onto idle DSP48E2 (saves ~150 LUTs + 16 CARRY8)
+            (* use_dsp = "yes" *) wire [22:0] gm_prod_w = r_gm_pw * r_gm_nch;
 `else
-    (* use_dsp = "no" *) wire [22:0] gm_prod_w = r_gm_pw * r_gm_nch;
+            (* use_dsp = "no" *) wire [22:0] gm_prod_w = r_gm_pw * r_gm_nch;
 `endif
-    wire [31:0] gm_xfer_words32_r = sh_esz32({9'd0, gm_prod_w}, cfg_int16) >> 2;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            r_gm_pw         <= 16'd0;
-            r_gm_nch        <= 7'd0;
-            r_gm_xfer_words <= 16'd0;
-        end else begin
-            r_gm_pw         <= cur_store_pw;
-            r_gm_nch        <= store_group_nch[6:0];
-            r_gm_xfer_words <= gm_xfer_words32_r[15:0];
+            wire [31:0] gm_xfer_words32_r = sh_esz32({9'd0, gm_prod_w}, cfg_int16) >> 2;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    r_gm_pw     <= 16'd0;
+                    r_gm_nch    <= 7'd0;
+                    r_gm_xfer_q <= 16'd0;
+                end else begin
+                    r_gm_pw     <= cur_store_pw;
+                    r_gm_nch    <= store_group_nch[6:0];
+                    r_gm_xfer_q <= gm_xfer_words32_r[15:0];
+                end
+            end
+            assign r_gm_xfer_words = r_gm_xfer_q;
+        end else begin : g_no_gm_mul
+            wire _unused_gm = &{1'b0, cur_store_pw, store_group_nch};
+            assign r_gm_xfer_words = 16'd0;
         end
-    end
+    endgenerate
     wire [15:0] prep_store_xfer_words = group_major_en ? r_gm_xfer_words : tile_out_words;
     wire [15:0] prep_tile_row_len     = (tile_out_w_actual != 0) ? actual_tile_out_row_words
                                                                  : tile_out_words;
@@ -1046,7 +1076,7 @@ module npu_ctrl #(
     wire wgt_pp_en        = r_wgt_pp_en;
     wire param_only_pp_en = r_param_only_pp_en;
     assign param_pp_en    = r_param_pp_en;
-    wire bg_prefetch_en   = r_bg_prefetch_en;
+    wire bg_prefetch_en   = (HAS_HW_TILING != 0) && r_bg_prefetch_en;
 
     assign compute_wgt_base = wgt_pp_en ? (wgt_ping_pong ? eff_wgt_half : 16'd0)
                                         : cfg_wgt_sram_base[15:0];
@@ -1539,10 +1569,10 @@ module npu_ctrl #(
                     if (ctrl_start) begin
                         // ─── Unsupported-capacity guards (fail loudly instead of
                         // silently computing garbage) ───
-                        if (ctrl_super_req && !ctrl_super_slot_valid) begin
+                        if ((EFF_SUPER_BLOCK != 0) && ctrl_super_req && !ctrl_super_slot_valid) begin
                             hw_error_code <= 4'd12;
                             state <= S_ERROR;
-                        end else if (ctrl_super_req) begin
+                        end else if ((EFF_SUPER_BLOCK != 0) && ctrl_super_req) begin
                             if (ctrl_super_slot != 2'd0) begin
                                 hw_error_code <= 4'd13;
                                 state <= S_ERROR;
@@ -1757,7 +1787,7 @@ module npu_ctrl #(
                             `endif
                         end else begin
                         dma_xfer_len  <= use_2d_load ? cur_2d_xfer : load_xfer_words;
-                        // 2D load when in_stride != 0 (NHWC chain mode)
+                        // 2D load when in_stride != 0 (NHWC chain mode or offline single-tile 2D DMA)
                         if (use_2d_load) begin
                             `ifdef NPU_SIM_DEBUG
                             $display("[2D_LOAD_INIT] t=%0t use_2d=%0d in_stride=%0d rlen=%0d rcnt=%0d stride=%0d addr=0x%08x sram_pad=%0d",
@@ -1767,6 +1797,11 @@ module npu_ctrl #(
                             dma_row_count  <= cur_2d_row_cnt;
                             dma_out_stride <= load_in_stride;
                             dma_src_row_len<= load_row_len[15:0];
+                        end else if ((HAS_HW_TILING == 0) && (cfg_dma_in_stride != 32'd0) && (cfg_ctrl_in_stride_b[17:2] != 16'd0)) begin
+                            dma_row_len    <= cfg_ctrl_in_stride_b[17:2];
+                            dma_row_count  <= cfg_in_h;
+                            dma_out_stride <= cfg_dma_in_stride;
+                            dma_src_row_len<= 16'd0;
                         end else begin
                             dma_row_len   <= 16'd0;
                             dma_row_count <= 16'd0;
@@ -2903,9 +2938,17 @@ module npu_ctrl #(
                             dma_sram_addr <= cfg_out_base + (db_en && store_bank ? ofm_half_now : 16'd0);
                         // For DB_EN Add/Mul dual-input: use tile_in_words (same as output size per tile)
                         dma_xfer_len  <= (db_en && is_dual_in) ? tile_in_words : out_words;
-                        // 1D mode for final store (clear any 2D params)
-                        dma_row_len   <= 16'd0;
-                        dma_row_count <= 16'd0;
+                        // 1D mode for final store, or 2D single-tile store when HAS_HW_TILING==0
+                        if ((HAS_HW_TILING == 0) && (cfg_dma_out_stride != 32'd0) && (cfg_ctrl_out_stride_b[17:2] != 16'd0)) begin
+                            dma_row_len    <= cfg_ctrl_out_stride_b[17:2];
+                            dma_row_count  <= cfg_out_h;
+                            dma_out_stride <= cfg_dma_out_stride;
+                            dma_src_row_len<= 16'd0;
+                        end else begin
+                            dma_row_len   <= 16'd0;
+                            dma_row_count <= 16'd0;
+                            dma_out_stride<= 32'd0;
+                        end
                         state         <= S_WAIT_STORE;
                     end else begin
                         state <= S_DONE;
@@ -2950,6 +2993,12 @@ module npu_ctrl #(
                             dma_row_len   <= is_concat_op ? concat_b_row_len : load_row_len[15:0];
                             dma_row_count <= is_concat_op ? cfg_tile_h : load_row_count;
                             dma_out_stride<= is_concat_op ? concat_b_row_stride : load_in_stride;
+                        end else if ((HAS_HW_TILING == 0)
+                                     && (is_concat_op ? ((cfg_dma_out_stride != 32'd0) && (cfg_ctrl_out_stride_b[17:2] != 16'd0))
+                                                      : ((cfg_dma_in_stride != 32'd0) && (cfg_ctrl_in_stride_b[17:2] != 16'd0)))) begin
+                            dma_row_len   <= is_concat_op ? cfg_ctrl_out_stride_b[17:2] : cfg_ctrl_in_stride_b[17:2];
+                            dma_row_count <= is_concat_op ? cfg_out_h : cfg_in_h;
+                            dma_out_stride<= is_concat_op ? cfg_dma_out_stride : cfg_dma_in_stride;
                         end else begin
                             dma_row_len   <= 16'd0;
                             dma_row_count <= 16'd0;
