@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from model_packer import (
     MAC_LANES,
     WGT_LAYOUT_OC_MAJOR, WGT_LAYOUT_K_MAJOR,
-    conv_weights_to_blob, conv_weights_from_blob, dw_weights_to_blob,
+    conv_weights_to_blob, conv_weights_from_blob, dw_weights_to_blob, dw_weights_from_blob,
     LayerConfig, PerChannelParam, AddParam, pack_model,
     OP_CONV2D, OP_DW_CONV, OP_FC, OP_POOLING, OP_ELTWISE_ADD, OP_RESIZE, OP_CONCAT,
     POST_BIAS_EN, POST_ZP_EN, POST_RELU_EN, POST_RELU6_EN, POST_INT16_OUT,
@@ -2017,11 +2017,131 @@ def convert_model(model_path, calib_dir, input_path, output_path,
             print(f"    Resize[{len(npu_layers)-1}]: {mode_name} "
                   f"{ih}x{iw}x{ic} → {oh}x{ow}x{oc}")
 
+    # 4a. S2 (CH_ALIGN_4B): pad internal/output channel counts to a multiple of
+    #     4/elem_bytes (INT8: 4, INT16: 2) with zero weights/params so every
+    #     NHWC feature map obeys the hardware 4-byte channel stride contract.
+    elem_size = 2 if bits == 16 else 1
+    ch_align = 4 // elem_size
+    if getattr(profile, 'ch_align_4b', True) and ch_align > 1:
+        w_a64 = getattr(profile, 'wgt_align_64b', True)
+        w_dtype = np.int16 if bits == 16 else np.int8
+        padded_oc = {}
+        orig_oc_map = {}
+        wb_idx_map = {}
+        wb_c = 0
+        for idx_l, cfg in enumerate(npu_layers):
+            orig_oc_map[idx_l] = cfg.out_c
+            if cfg.op_type in (OP_CONV2D, OP_DW_CONV, OP_FC):
+                wb_idx_map[idx_l] = wb_c
+                wb_c += 1
+
+        # Group contiguous Concat sub-layers so offsets/total_c stay consistent
+        idx_l = 0
+        s2_padded = []
+        while idx_l < len(npu_layers):
+            cfg = npu_layers[idx_l]
+            if cfg.op_type == OP_CONCAT:
+                grp_start = idx_l
+                while idx_l < len(npu_layers) and npu_layers[idx_l].op_type == OP_CONCAT:
+                    # Break if a new concat group starts (concat_offset resets to 0)
+                    if idx_l > grp_start and npu_layers[idx_l].concat_offset == 0:
+                        break
+                    idx_l += 1
+                grp_end = idx_l
+                off_acc = 0
+                for j in range(grp_start, grp_end):
+                    cc = npu_layers[j]
+                    src_j = cc.residual_src if cc.residual_src >= 0 else (j - 1)
+                    old_ic = cc.in_c
+                    new_ic = padded_oc.get(src_j, ((old_ic + ch_align - 1) // ch_align) * ch_align)
+                    cc.in_c = new_ic
+                    cc.concat_offset = off_acc
+                    off_acc += new_ic
+                for j in range(grp_start, grp_end):
+                    cc = npu_layers[j]
+                    if cc.out_c != off_acc:
+                        s2_padded.append((j, f"concat {cc.out_c}->{off_acc}"))
+                    cc.out_c = off_acc
+                    cc.concat_total_c = off_acc
+                    padded_oc[j] = off_acc
+                continue
+
+            src_i = cfg.input_src if cfg.input_src >= 0 else (idx_l - 1)
+            old_ic = cfg.in_c
+            old_oc = cfg.out_c
+            fc_flat = 1
+            if idx_l > 0 and src_i in padded_oc:
+                src_old = orig_oc_map[src_i]
+                src_new = padded_oc[src_i]
+                if cfg.op_type == OP_FC and old_ic != src_old and src_old > 0 and (old_ic % src_old) == 0:
+                    fc_flat = old_ic // src_old
+                    new_ic = fc_flat * src_new
+                else:
+                    new_ic = src_new
+            else:
+                new_ic = old_ic
+            new_oc = ((old_oc + ch_align - 1) // ch_align) * ch_align
+            if cfg.op_type in (OP_DW_CONV, OP_POOLING, OP_ELTWISE_ADD, OP_RESIZE):
+                new_oc = max(new_oc, new_ic)
+                new_ic = new_oc
+
+            if new_ic != old_ic or new_oc != old_oc:
+                if cfg.op_type in (OP_CONV2D, OP_FC):
+                    kh = cfg.kernel_h if cfg.op_type == OP_CONV2D else 1
+                    kw = cfg.kernel_w if cfg.op_type == OP_CONV2D else 1
+                    old_lanes = (max(1, row_group_channels(cfg, profile, bits))
+                                 if cfg.wgt_layout == WGT_LAYOUT_K_MAJOR else MAC_LANES)
+                    w_arr = conv_weights_from_blob(
+                        weight_blobs[wb_idx_map[idx_l]], cfg.wgt_layout,
+                        old_oc, kh, kw, old_ic, w_dtype, lanes=old_lanes,
+                        align_64b=w_a64)
+                    if fc_flat > 1:
+                        src_old = orig_oc_map[src_i]
+                        src_new = padded_oc[src_i]
+                        w_pad = np.zeros((new_oc, fc_flat, src_new), dtype=w_dtype)
+                        w_pad[:old_oc, :, :src_old] = w_arr.reshape(old_oc, fc_flat, src_old)
+                        w_pad = w_pad.reshape(new_oc, 1, 1, new_ic)
+                    else:
+                        w_pad = np.zeros((new_oc, kh, kw, new_ic), dtype=w_dtype)
+                        w_pad[:old_oc, :, :, :old_ic] = w_arr
+                    cfg.in_c = new_ic
+                    cfg.out_c = new_oc
+                    new_lanes = (max(1, row_group_channels(cfg, profile, bits))
+                                 if cfg.wgt_layout == WGT_LAYOUT_K_MAJOR else MAC_LANES)
+                    weight_blobs[wb_idx_map[idx_l]] = conv_weights_to_blob(
+                        w_pad, cfg.wgt_layout, lanes=new_lanes, align_64b=w_a64)
+                    if new_oc > old_oc and getattr(cfg, 'ch_params', None):
+                        for _ in range(new_oc - old_oc):
+                            cfg.ch_params.append(PerChannelParam(M=0, S=0, zp=0, bias_q=0))
+                elif cfg.op_type == OP_DW_CONV:
+                    w_arr = dw_weights_from_blob(
+                        weight_blobs[wb_idx_map[idx_l]], cfg.wgt_layout,
+                        old_oc, cfg.kernel_h, cfg.kernel_w, w_dtype, align_64b=w_a64)
+                    w_pad = np.zeros((new_oc, cfg.kernel_h, cfg.kernel_w), dtype=w_dtype)
+                    w_pad[:old_oc, :, :] = w_arr
+                    cfg.in_c = new_ic
+                    cfg.out_c = new_oc
+                    weight_blobs[wb_idx_map[idx_l]] = dw_weights_to_blob(
+                        w_pad, cfg.wgt_layout, align_64b=w_a64)
+                    if new_oc > old_oc and getattr(cfg, 'ch_params', None):
+                        for _ in range(new_oc - old_oc):
+                            cfg.ch_params.append(PerChannelParam(M=0, S=0, zp=0, bias_q=0))
+                else:
+                    cfg.in_c = new_ic
+                    cfg.out_c = new_oc
+                    if new_oc > old_oc and getattr(cfg, 'ch_params', None):
+                        for _ in range(new_oc - old_oc):
+                            cfg.ch_params.append(PerChannelParam(M=0, S=0, zp=0, bias_q=0))
+                s2_padded.append((idx_l, f"{old_ic}->{new_ic}/{old_oc}->{new_oc}"))
+            padded_oc[idx_l] = cfg.out_c
+            idx_l += 1
+        if s2_padded:
+            print(f"    S2 channel alignment (x{ch_align}): {s2_padded}")
+
     # 4b. Compute single-buffer tiling and converge double-buffer admission.
     op_type_names = {OP_CONV2D: 'conv', OP_DW_CONV: 'dw', OP_FC: 'fc',
                      OP_POOLING: 'pool', OP_ELTWISE_ADD: 'add',
                      OP_RESIZE: 'resize', OP_CONCAT: 'concat'}
-    elem_size = 2 if bits == 16 else 1
     half_ifm = profile.act_bank_size // 2
     half_ofm = profile.ofm_bank_size // 2
     tiled_count = 0

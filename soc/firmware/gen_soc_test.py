@@ -1182,6 +1182,7 @@ def align_channels_4b(meta, data):
     # Drop legacy 3-channel pre-sliced fuse_input; apply_conv_pool_strip_fusion
     # will directly slice the 4-channel NHWC d['input'] instead.
     d.pop('fuse_input', None)
+    m['sched_ctrl'] = m.get('sched_ctrl', 0) & ~0x20
     # Pad Conv/FC weights [OC, KH, KW, IC] -> [OC, KH, KW, new_ic]
     op = m['op_type']
     if op in (0, 2) and len(d['wgt']) > 0:
@@ -1231,6 +1232,68 @@ def align_channels_4b(meta, data):
         m['tile_in_h'] = in_th
         m['tile_in_w'] = in_tw
         m['tile_in_size'] = ((in_th * in_tw * new_ic * es + slot_align - 1) // slot_align) * slot_align
+    else:
+        cur_ib, cur_ob = _resolve_split_bytes(m)
+        if m['dma_in_size'] > cur_ib:
+            profile = _profile()
+            out_b = m['out_h'] * m['out_w'] * m['out_c'] * es
+            wgt_b = len(d.get('wgt', [])) * 4
+            fit_split = None
+            for wb in profile.candidate_wgt_banks(wgt_b, 'conv' if op == 0 else 'dw'):
+                wbc = profile.resolve_wgt_bytes(wb)
+                if wgt_b > wbc:
+                    continue
+                for b_code, ib, ob in profile.act_pool_splits(wb):
+                    if m['dma_in_size'] <= ib and out_b <= ob:
+                        fit_split = (b_code, wb)
+                        break
+                if fit_split is not None:
+                    break
+            if fit_split is not None:
+                _stamp_banks(m, ifm=fit_split[0], wgt=fit_split[1])
+            else:
+                from tiling import compute_tiling
+                op_name = {0: 'conv', 1: 'dw', 3: 'pool', 4: 'add', 5: 'resize'}.get(op, 'conv')
+                dh = max(1, m.get('dilation_h', 1))
+                dw = max(1, m.get('dilation_w', 1))
+                tile = None
+                keep_db = True
+                for try_db in (True, False):
+                    try:
+                        cand = compute_tiling(
+                            op_type=op_name,
+                            in_h=ih, in_w=iw, in_c=new_ic,
+                            out_h=m['out_h'], out_w=m['out_w'], out_c=m['out_c'],
+                            kernel_h=m.get('kernel_h', 1) or 1,
+                            kernel_w=m.get('kernel_w', 1) or 1,
+                            stride_h=m.get('stride_h', 1) or 1,
+                            stride_w=m.get('stride_w', 1) or 1,
+                            dilation_h=dh, dilation_w=dw,
+                            elem_size=es, double_buffer=try_db, profile=profile)
+                        if cand['tile_h'] > 0 and cand['tile_w'] > 0:
+                            tile = cand
+                            keep_db = try_db
+                            break
+                    except ValueError:
+                        continue
+                if tile is not None:
+                    th, tw = tile['tile_h'], tile['tile_w']
+                    sh = m.get('stride_h', 1) or 1
+                    sw = m.get('stride_w', 1) or 1
+                    kh_e = ((m.get('kernel_h', 1) or 1) - 1) * dh + 1
+                    kw_e = ((m.get('kernel_w', 1) or 1) - 1) * dw + 1
+                    in_th = (th - 1) * sh + kh_e
+                    in_tw = (tw - 1) * sw + kw_e
+                    slot_align = 16 if DMA_ALIGN_16B else 4
+                    m['tile_h'], m['tile_w'] = th, tw
+                    m['tile_num_h'], m['tile_num_w'] = tile['tile_num_h'], tile['tile_num_w']
+                    m['tile_in_h'], m['tile_in_w'] = in_th, in_tw
+                    m['tile_in_size'] = ((in_th * in_tw * new_ic * es + slot_align - 1) // slot_align) * slot_align
+                    m['tile_out_size'] = ((th * tw * m['out_c'] * es + 3) // 4) * 4
+                    m['row_cfg'] = (th << 16) | ((tw * m['out_c'] * es + 3) // 4)
+                    m['store_mode'] = 1 if keep_db else 0
+                    _stamp_banks(m, ifm=tile.get('ifm_banks', 0), wgt=tile.get('wgt_banks', 0),
+                                 clear_mask=0x40, set_bits=(1 << 4) if keep_db else 0)
     print(f"  S2 L0 input channel pad: in_c {ic} -> {new_ic} (pretiled={was_pretiled})")
 
 
@@ -1289,6 +1352,171 @@ def repack_layer0_pretiled_input(meta, data):
     print(f"  S2 L0 re-tiled input: {nh}x{nw} slots of {tih}x{tiw}x{ic} ({slot_bytes}B/slot)")
 
 
+def enforce_sram_fit(meta, model_name):
+    """Ensure every layer (tiled or untiled) fits active IFM/OFM capacity."""
+    sys.path.insert(0, os.path.join(PROJECT_ROOT, 'tools'))
+    from tiling import compute_tiling
+    profile = _profile()
+    op_names = {0: 'conv', 1: 'dw', 3: 'pool', 4: 'add'}
+    fixed = []
+    for i, m in enumerate(meta):
+        th = m.get('tile_h', 0)
+        if (m.get('sched_ctrl', 0) & 0xA0) != 0:
+            continue
+        if (m.get('dma_ctrl', 0) & 0xE) != 0:
+            continue
+        op = m.get('op_type')
+        if op not in op_names:
+            continue
+        eb = 2 if m.get('data_type', 0) == 1 else 1
+        if th <= 0:
+            # Skip global DW/Pool streaming (streams channel slices directly from DDR)
+            if op == 1 and m.get('kernel_h', 0) == m['in_h'] and m.get('kernel_w', 0) == m['in_w']:
+                continue
+            if op == 3 and ((m.get('pool_cfg', 0) >> 20) & 1):
+                continue
+            in_b = ((m['in_h'] * m['in_w'] * m['in_c'] * eb + 3) // 4) * 4 * (2 if op == 4 else 1)
+            out_b = ((m['out_h'] * m['out_w'] * m['out_c'] * eb + 3) // 4) * 4
+            cur_ib, cur_ob = _resolve_split_bytes(m)
+            if in_b <= cur_ib and out_b <= cur_ob:
+                continue
+            wgt_b = (m['out_c'] * (m.get('kernel_h', 1) or 1) * (m.get('kernel_w', 1) or 1) * m['in_c'] * eb if op == 0
+                     else (m['in_c'] * (m.get('kernel_h', 1) or 1) * (m.get('kernel_w', 1) or 1) * eb if op == 1 else 0))
+            cur_wb = _wgt_code_of(m)
+            wb_cands = [cur_wb] if (m.get('wgt_per_oc_words', 0) != 0 and cur_wb > 0) else profile.candidate_wgt_banks(wgt_b, op_names[op])
+            found_u = None
+            for wb in wb_cands:
+                wbc = profile.resolve_wgt_bytes(wb)
+                if m.get('wgt_per_oc_words', 0) == 0 and wgt_b > wbc:
+                    continue
+                for b_code, ib, ob in profile.act_pool_splits(wb):
+                    if in_b <= ib and out_b <= ob:
+                        found_u = (b_code, wb)
+                        break
+                if found_u is not None:
+                    break
+            if found_u is not None:
+                _stamp_banks(m, ifm=found_u[0], wgt=found_u[1])
+                fixed.append((i, f"untiled split b={found_u[0]}/w={found_u[1]}"))
+                continue
+            # Fall through to tiling if untiled cannot fit any bank split
+            if op == 3:
+                pcfg = m.get('pool_cfg', 0)
+                kh_e = (pcfg >> 4) & 0xF or 1
+                kw_e = (pcfg >> 8) & 0xF or 1
+                sh = (pcfg >> 12) & 0xF or 1
+                sw = (pcfg >> 16) & 0xF or 1
+                dh = dw = 1
+            else:
+                dh = max(1, m.get('dilation_h', 1))
+                dw = max(1, m.get('dilation_w', 1))
+                kh_e = ((m.get('kernel_h', 1) or 1) - 1) * dh + 1
+                kw_e = ((m.get('kernel_w', 1) or 1) - 1) * dw + 1
+                sh = m.get('stride_h', 1) or 1
+                sw = m.get('stride_w', 1) or 1
+            tw = m['out_w']
+        else:
+            tw = m.get('tile_w', m['out_w'])
+            if op == 3:
+                pcfg = m.get('pool_cfg', 0)
+                kh_e = (pcfg >> 4) & 0xF or 1
+                kw_e = (pcfg >> 8) & 0xF or 1
+                sh = (pcfg >> 12) & 0xF or 1
+                sw = (pcfg >> 16) & 0xF or 1
+                dh = dw = 1
+            else:
+                dh = max(1, m.get('dilation_h', 1))
+                dw = max(1, m.get('dilation_w', 1))
+                kh_e = ((m.get('kernel_h', 1) or 1) - 1) * dh + 1
+                kw_e = ((m.get('kernel_w', 1) or 1) - 1) * dw + 1
+                sh = m.get('stride_h', 1) or 1
+                sw = m.get('stride_w', 1) or 1
+            in_th = th if op == 4 else ((th - 1) * sh + kh_e)
+            in_tw = tw if op == 4 else ((tw - 1) * sw + kw_e)
+            in_b = ((in_th * in_tw * m['in_c'] * eb + 3) // 4) * 4 * (2 if op == 4 else 1)
+            out_b = ((th * tw * m['out_c'] * eb + 3) // 4) * 4
+            cur_ib, cur_ob = _resolve_split_bytes(m)
+            db_on = bool((m.get('sched_ctrl', 0) & 0x10) or (m.get('store_mode', 0) & 1)) and ((m.get('sched_ctrl', 0) & 0x40) == 0)
+            ib_lim = (cur_ib // 2) if db_on else cur_ib
+            ob_lim = (cur_ob // 2) if db_on else cur_ob
+            if in_b <= ib_lim and out_b <= ob_lim:
+                continue
+            # 1. Try keeping current tile with a better elastic (ifm_banks, wgt_banks) split
+            wgt_b = (m['out_c'] * (m.get('kernel_h', 1) or 1) * (m.get('kernel_w', 1) or 1) * m['in_c'] * eb if op == 0
+                     else (m['in_c'] * (m.get('kernel_h', 1) or 1) * (m.get('kernel_w', 1) or 1) * eb if op == 1 else 0))
+            cur_wb = _wgt_code_of(m)
+            wb_cands = [cur_wb] if (m.get('wgt_per_oc_words', 0) != 0 and cur_wb > 0) else profile.candidate_wgt_banks(wgt_b, op_names[op])
+            found_split = None
+            for try_db in ([True, False] if db_on else [False]):
+                for wb in wb_cands:
+                    wbc = profile.resolve_wgt_bytes(wb)
+                    if m.get('wgt_per_oc_words', 0) == 0 and wgt_b > wbc:
+                        continue
+                    for b_code, ib, ob in profile.act_pool_splits(wb):
+                        if in_b <= (ib // 2 if try_db else ib) and out_b <= (ob // 2 if try_db else ob):
+                            found_split = (b_code, wb, try_db)
+                            break
+                    if found_split is not None:
+                        break
+                if found_split is not None:
+                    break
+            if found_split is not None:
+                b_code, wb, keep_db = found_split
+                _stamp_banks(m, ifm=b_code, wgt=wb,
+                             clear_mask=0x40 if keep_db else 0x10,
+                             set_bits=(1 << 4) if keep_db else 0x40)
+                m['tile_in_size'] = in_b // (2 if op == 4 else 1)
+                m['tile_out_size'] = out_b
+                fixed.append((i, f"split b={b_code}/w={wb}/db={int(keep_db)}"))
+                continue
+        # 2. Re-tile with compute_tiling (DB first, then single-buffer fallback)
+        if i == 0 and '_s2_nhwc_in' not in m:
+            continue
+        for try_db in (True, False):
+            try:
+                tile = compute_tiling(
+                    op_type=op_names[op],
+                    in_h=m['in_h'], in_w=m['in_w'], in_c=m['in_c'],
+                    out_h=m['out_h'], out_w=m['out_w'], out_c=m['out_c'],
+                    kernel_h=kh_e if op == 3 else (m.get('kernel_h', 1) or 1),
+                    kernel_w=kw_e if op == 3 else (m.get('kernel_w', 1) or 1),
+                    stride_h=sh, stride_w=sw,
+                    dilation_h=dh, dilation_w=dw,
+                    elem_size=eb, double_buffer=try_db, profile=profile)
+            except ValueError:
+                continue
+            nth, ntw = tile['tile_h'], tile['tile_w']
+            if nth <= 0 or ntw <= 0:
+                continue
+            b_code = tile.get('ifm_banks', 0)
+            wb = tile.get('wgt_banks', 0)
+            new_ib, new_ob, new_wb = profile.resolve_pool_banks(b_code, wb)
+            if m.get('wgt_per_oc_words', 0) == 0 and wgt_b > new_wb:
+                continue
+            nin_th = nth if op == 4 else ((nth - 1) * sh + kh_e)
+            nin_tw = ntw if op == 4 else ((ntw - 1) * sw + kw_e)
+            nin_b = ((nin_th * nin_tw * m['in_c'] * eb + 3) // 4) * 4
+            nout_b = ((nth * ntw * m['out_c'] * eb + 3) // 4) * 4
+            if nin_b * (2 if op == 4 else 1) > (new_ib // 2 if try_db else new_ib):
+                continue
+            if nout_b > (new_ob // 2 if try_db else new_ob):
+                continue
+            m['tile_h'], m['tile_w'] = nth, ntw
+            m['tile_num_h'], m['tile_num_w'] = tile['tile_num_h'], tile['tile_num_w']
+            m['tile_in_h'], m['tile_in_w'] = nin_th, nin_tw
+            m['tile_in_size'] = nin_b
+            m['tile_out_size'] = nout_b
+            m['row_cfg'] = (nth << 16) | ((ntw * m['out_c'] * eb + 3) // 4)
+            m['store_mode'] = (m.get('store_mode', 0) & ~1) | (1 if try_db else 0)
+            _stamp_banks(m, ifm=b_code, wgt=wb,
+                         clear_mask=0x40 if try_db else 0x10,
+                         set_bits=(1 << 4) if try_db else 0x40)
+            fixed.append((i, f"{th}x{tw}->{nth}x{ntw} b={b_code}/w={wb}/db={int(try_db)}"))
+            break
+    if fixed:
+        print(f"  {model_name} SRAM-fit repairs: {fixed}")
+
+
 def align_tiles_dma_16b(meta):
     """S4 (DMA_ALIGN_16B=1): ensure every tiled layer's DMA row/tile transfers are 16B aligned."""
     if not DMA_ALIGN_16B:
@@ -1299,7 +1527,7 @@ def align_tiles_dma_16b(meta):
             continue
         if (m.get('dma_ctrl', 0) & 0xE) != 0:
             continue
-        if (m.get('sched_ctrl', 0) & 0x80) != 0:
+        if (m.get('sched_ctrl', 0) & 0xA0) != 0:
             continue
         op = m['op_type']
         eb = 2 if m.get('data_type', 0) == 1 else 1
@@ -1501,7 +1729,8 @@ def _realign_one_kmajor(i, m, d, conv_from, conv_to, layout_k):
             return
         old_grp = group_bytes // kd_bytes
     else:
-        old_grp = _row_group_channels(k_elems, es, m.get('_orig_wgt_cap', WGT_SRAM_BYTES))
+        orig_cap = max(m.get('_orig_wgt_cap', WGT_SRAM_BYTES), expect)
+        old_grp = _row_group_channels(k_elems, es, orig_cap)
     if old_grp <= 0:
         raise RuntimeError(
             f"L{i} K-major group cannot be recovered for a {kd_bytes}B channel")
@@ -2043,6 +2272,7 @@ def main():
         apply_general_fusions(meta, data, args.model)
     if args.standalone_layer < 0 and args.model.startswith('model_'):
         retile_isolated_untiled_for_db(meta, args.model)
+    enforce_sram_fit(meta, args.model)
     align_tiles_dma_16b(meta)
     repack_layer0_pretiled_input(meta, data)
     realign_kmajor_weights(meta, data)

@@ -361,9 +361,11 @@ static uint32_t layer_out_base(const uint32_t *e) {
      * (g_ofm_words - 1024); Concat scatters after its resident input. */
     if (layer_is_slice_stream(e))
         return g_ofm_words - 1024u;
-    return ((e[4] & 0xFu) == 7u)
-        ? ((e[23] > 0) ? (e[23] / 4u) : (e[15] / 4u))
-        : 0u;
+    if ((e[4] & 0xFu) == 7u) {
+        uint32_t w = (e[23] > 0) ? (e[23] / 4u) : (e[15] / 4u);
+        return (w + 3u) & ~3u;
+    }
+    return 0u;
 }
 
 static uint32_t layer_in_words(const uint32_t *e) {
@@ -752,8 +754,10 @@ static void npu_program_layer(const uint32_t *e,
      * output tile no longer fits in the OFM half.
      * Add keeps the offset: branch B is loaded after branch A in the IFM. */
     uint32_t out_base = 0;
-    if (op_type == 4 || op_type == 7)
-        out_base = (e[23] > 0) ? (e[23] / 4) : (e[15] / 4);
+    if (op_type == 4 || op_type == 7) {
+        uint32_t w = (e[23] > 0) ? (e[23] / 4u) : (e[15] / 4u);
+        out_base = (w + 3u) & ~3u;
+    }
     npu_cfg_write(REG_SRAM_BASE, (out_base << 16) | (act_base & 0xFFFFu));
 
     /* DMA addresses — runtime-resolved input, metadata for wgt/param/out */
@@ -853,6 +857,12 @@ static void npu_program_layer(const uint32_t *e,
         if (last_th == 0u || last_th > eff_th) last_th = eff_th;
         if (last_tw == 0u || last_tw > eff_tw) last_tw = eff_tw;
         uint32_t vol_ch = (op_type == 4u) ? out_c : ((op_type == 7u) ? in_c : 1u);
+        int is_nhwc_in = (runtime_in_addr != e[32]);
+        /* Full-width NHWC strip tiles (nw==1) load exact in_w rows without SRAM pad_left
+         * columns, keeping DMA start/row addresses 16B-aligned (S4) even when pad_left*in_c*eb%16!=0. */
+        uint32_t strip_x_abs = (th != 0u && eff_nw == 1u && is_nhwc_in
+                                && op_type != 4u && op_type != 5u
+                                && op_type != 6u && op_type != 7u) ? 1u : 0u;
         uint32_t tile_in_h, tile_in_w;
         if (th == 0u) {
             tile_in_h = in_h; tile_in_w = in_w;
@@ -869,10 +879,10 @@ static void npu_program_layer(const uint32_t *e,
             tile_in_w = (tw + rsw - 1u) / rsw + halo;
         } else {
             tile_in_h = (th - 1u) * t_sh + kh_eff;
-            tile_in_w = (tw - 1u) * t_sw + kw_eff;
+            tile_in_w = strip_x_abs ? in_w : ((tw - 1u) * t_sw + kw_eff);
         }
         uint32_t is_ac = (op_type == 4u || op_type == 7u) ? 1u : 0u;
-        uint32_t pl_eff = is_ac ? 0u : pl, pt_eff = is_ac ? 0u : pt;
+        uint32_t pl_eff = (is_ac || strip_x_abs) ? 0u : pl, pt_eff = is_ac ? 0u : pt;
         uint32_t pad_left_w = (pl_eff * in_c * eb) >> 2;
         uint32_t load_row_w = (tile_in_w * in_c * eb) >> 2;
         uint32_t pad_top_sw = pt_eff * load_row_w;

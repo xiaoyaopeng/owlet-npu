@@ -515,6 +515,8 @@ module npu_compute #(
     reg signed [19:0] dec_org_h_hi_r, dec_org_w_hi_r;
     reg        giss_fw_run_r;
     reg        tile_h_is0_r;
+    reg        strip_x_abs_r; // 1 when full-width 2D strip load omits SRAM pad_left columns (tile_in_w == in_w)
+    reg        x_abs_r;       // tile_h_is0_r | strip_x_abs_r (pre-registered for zero-LUT column select)
     reg [1:0]  giss_rs_lo2_r;
     reg        giss_le128_r;
     reg [3:0]  giss_left_le64_by_skip_r;
@@ -2059,7 +2061,7 @@ module npu_compute #(
     wire        sh_ifm_abs_w    = (cfg_tile_h == 16'd0) || sh_ifm_stream_w;
     wire        pool_ifm_abs_w  = (cfg_tile_h == 16'd0) || pool_stream || pool_vec_stream;
     wire [15:0] pool_r_w        = (pool_ifm_abs_w ? pool_oh_abs_r : pool_oh_rel_r) + {8'd0, pool_fh};
-    wire [15:0] pool_c_w        = (pool_ifm_abs_w ? pool_pix_abs_w_r : pool_pix_rel_w_r) + {8'd0, pool_fw};
+    wire [15:0] pool_c_w        = ((pool_ifm_abs_w || strip_x_abs_r) ? pool_pix_abs_w_r : pool_pix_rel_w_r) + {8'd0, pool_fw};
     wire [15:0] rsz_r_w         = sh_ifm_abs_w ? rsz_ifm_ih_w : (rsz_ifm_ih_w - rsz_tile_ih_origin);
     wire [15:0] rsz_c_w         = sh_ifm_abs_w ? rsz_ifm_iw_w : (rsz_ifm_iw_w - rsz_tile_iw_origin);
     wire [15:0] sh_ifm_pw_w = sh_ifm_abs_w ? cfg_in_w : tile_in_w;
@@ -2983,7 +2985,7 @@ module npu_compute #(
     // split cleanly between DW and Conv (eliminates 2-bit muls, 3-input add, cfg_int16
     // shift, and 4:1 skip muxes from G0 critical paths!).
     wire [1:0]  giss_dw_r_lo2     = tile_h_is0_r ? giss_dw_ih_s19[1:0] : giss_dw_rel_h_w[1:0];
-    wire [1:0]  giss_dw_c_lo2     = tile_h_is0_r ? giss_dw_iw_s19[1:0] : giss_dw_rel_w_w[1:0];
+    wire [1:0]  giss_dw_c_lo2     = x_abs_r      ? giss_dw_iw_s19[1:0] : giss_dw_rel_w_w[1:0];
     wire [3:0]  giss_dw_rc_idx    = {giss_dw_r_lo2, giss_dw_c_lo2};
     wire [1:0]  giss_dw_boff_lo2  = {giss_boff1_rc_lut_r[giss_dw_rc_idx],
                                      giss_boff0_rc_lut_r[giss_dw_rc_idx]};
@@ -2996,7 +2998,7 @@ module npu_compute #(
     wire [1:0]  giss_c1_r_lo2     = is_deconv ? dec_ih_lo2_w
                                   : (tile_h_is0_r ? giss_c1_std_ih_s19[1:0] : giss_c1_std_rel_h[1:0]);
     wire [1:0]  giss_c1_c_lo2     = is_deconv ? dec_iw_lo2_w
-                                  : (tile_h_is0_r ? giss_c1_std_iw_s19[1:0] : giss_c1_std_rel_w[1:0]);
+                                  : (x_abs_r      ? giss_c1_std_iw_s19[1:0] : giss_c1_std_rel_w[1:0]);
     wire [3:0]  giss_c1_rc_idx    = {giss_c1_r_lo2, giss_c1_c_lo2};
     wire [1:0]  giss_c1_boff_lo2  = {giss_boff1_rc_lut_r[giss_c1_rc_idx],
                                      giss_boff0_rc_lut_r[giss_c1_rc_idx]};
@@ -3430,6 +3432,8 @@ module npu_compute #(
             dec_org_h_hi_r <= 20'sd0; dec_org_w_hi_r <= 20'sd0;
             giss_fw_run_r <= 1'b0;
             tile_h_is0_r <= 1'b0;
+            strip_x_abs_r <= 1'b0;
+            x_abs_r <= 1'b0;
             giss_rs_lo2_r <= 2'd0;
             giss_le128_r <= 1'b1;
             giss_left_le64_by_skip_r <= 4'hF;
@@ -4047,7 +4051,7 @@ module npu_compute #(
             // ga_a0_vld && !ga_a0_cont, decoupling ga_t -> giss_go_w from ifm_a0_r/c/CE.
             if (ga_on) begin
                 ifm_a0_r <= tile_h_is0_r ? giss_ih_s19[15:0] : giss_rel_h_w;
-                ifm_a0_c <= tile_h_is0_r ? giss_iw_s19[15:0] : giss_rel_w_w;
+                ifm_a0_c <= x_abs_r      ? giss_iw_s19[15:0] : giss_rel_w_w;
             end
 
             // Unified Row Gather launch + issue + advance + sample (outside case(state)
@@ -4529,6 +4533,11 @@ module npu_compute #(
                 end else begin
                     tile_in_w <= cfg_tile_in_hw[15:0];
                 end
+                strip_x_abs_r <= (cfg_tile_h != 16'd0) && cfg_2d_load
+                              && (cfg_tile_num_w == 16'd1)
+                              && (cfg_kernel_vol[31:16] == 16'd0)
+                              && !single_tile_eff
+                              && (cfg_op_type != 8'd5) && (cfg_op_type != 8'd6);
                 // OFM is a separate bank from IFM. cfg_ofm_base already
                 // selects the double-buffer half the store DMA will read.
                 // Adding cfg_act_base here used the IFM half (3072) while
@@ -4681,6 +4690,7 @@ module npu_compute #(
                 in_c_is0_r     <= (cfg_in_c == 16'd0);
                 is_deconv_r    <= (HAS_DECONV != 0) && (cfg_op_type == 8'd6);
                 tile_h_is0_r   <= (cfg_tile_h == 16'd0);
+                x_abs_r        <= (cfg_tile_h == 16'd0) || strip_x_abs_r;
                 giss_rs_lo2_r  <= dw_stream ? 2'd0 : ifm_row_elems_tile_r[1:0];
                 dec_sh_h_r     <= dec_sh_h;
                 dec_sh_w_r     <= dec_sh_w;
