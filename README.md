@@ -8,12 +8,13 @@
 
 ## Highlights
 
-- **64-Lane Broadcast-K-Vector Row Engine** — unified INT8/INT16 MAC datapath (`64 MACs/cycle`, `12.8 GMAC/s` / `25.6 GOPS` @ `200 MHz`) executing Conv2D, FC, Depthwise Conv2D (multi-pixel packing + 3x3 sliding window reuse, sharing multiplier resources across engines), and native K-major Transposed Conv2D (`OP_DECONV`).
+- **64-Lane Broadcast-K-Vector Row Engine** — unified INT8/INT16 MAC datapath (`64 MACs/cycle`, `12.8 GMAC/s` / `25.6 GOPS` @ `200 MHz`) executing Conv2D, FC, Depthwise Conv2D (multi-pixel packing, 3x3 sliding window reuse, and 64-lane K-major ring-streamed global DWConv), and native K-major Transposed Conv2D (`OP_DECONV`).
+- **Compile-Time Area & Control-Plane Switches (`configs/default.mk`)** — configurable operator gates (`HAS_BILINEAR_RESIZE`, `HAS_DECONV`, `HAS_MUL`), offline control-plane toggles (`HAS_SUPER_BLOCK`, `HAS_HW_TILING` with `OFFLINE_TILE=1` CMDQ unrolling), debug counter gate (`HAS_PERF_HIST`), and optional area-saving `CH_ALIGN_16B` (default `0` preserves standard 4B channel alignment). On Ultra96-V2 (`xczu3eg`, INT8+INT16, 16-lane PPU, 128-bit AXI4), Vivado OOC scales from `51,607` LUT (full 4B) down to `44,021` LUT (4B offline control) and `39,621` LUT (optional `CH_ALIGN_16B=1`).
 - **16-Lane Time-Multiplexed PPU + Shadow Accumulators** — `racc_sh[0:63]` background zero-bubble drain with INT64 bias accumulation, per-channel multiply-shift-clamp requantization, and vectorized Elementwise Add / Mul / Concat / Resize.
 - **Autonomous Hardware Command Queue (`npu_cmdq`)** — single-shot `CMDQ_START` whole-network execution with zero per-layer CPU intervention (`0x1E4-0x1EC`, `IRQ_CMDQ_DONE`), plus optional `CMDQ_STEP_EN` layer-by-layer verification mode.
 - **4-Outstanding Decoupled DMA (`32 / 64 / 128-bit`, Wishbone-B4 or AXI4)** — compile-time selectable bus width and protocol (`npu_dma` + `npu_wb_to_axi4`) with 1D/2D strided transfers, 4-outstanding burst pipelining, and DDR4 multi-bank timing simulation.
 - **172 KB Physical `4 x 128-bit` Scratchpad SRAM (24 Macros Total)** — `160 KB` elastic `5 x 32 KB` unified `IFM / OFM / WGT` pool (dynamically re-partitionable per layer, default `32 / 64 / 64 KB`, Port-A DMA write-only, top WGT bank pure 1W1R SDP) + `12 KB PARAM` (pure 1W1R SDP with `>768ch` parameter-only ping-pong prefetch), decomposing cleanly into `4 x 128-bit` standard SRAM sub-banks per bank under `SYNTHESIS` (`24` physical macros total vs `96` with `16 x 32-bit`), while preserving 4B channel alignment via automatic 2-cycle non-16B-aligned Port-B split + lockstep `compute_stall`.
-- **Full-Chip Zero-Black-Box Yosys & FPGA Synthesis** — 12 synthesizable Verilog modules, `0` problems, `$div = 0`, `$mod = 0`, `$dlatch = 0`:
+- **Full-Chip Zero-Black-Box Yosys & FPGA Synthesis** — 15 synthesizable Verilog modules, `0` problems, `$div = 0`, `$mod = 0`, `$dlatch = 0`:
   - Generic (`make -C rtl syn`): `47,632` cells (`32-bit Wishbone`) / `48,945` cells (`128-bit AXI4`), `$mul = 124`, `192 $mem_v2`
   - Xilinx 7-Series (`make -C soc/fpga_zc706 synth-xc7`): `176 RAMB36E1` (100% SRAM), `159 DSP48E1`, `39,737 FF`, `2,304 RAM32M/64M` (100% row-engine LUTRAM)
 
@@ -23,7 +24,7 @@
 
 | Directory | Description |
 |-----------|-------------|
-| [`rtl/`](rtl/) | Synthesizable Verilog-2005 RTL (12 modules), cocotb unit/integration/E2E suites, bus-config matrix, and Yosys synthesis scripts |
+| [`rtl/`](rtl/) | Synthesizable Verilog-2005 RTL (15 modules), cocotb unit/integration/E2E suites, bus-config matrix, and Yosys synthesis scripts |
 | [`soc/`](soc/) | LiteX + VexRiscv RISC-V SoC integration, DDR4 timing bridge, Verilator full-network simulation, ZC706 bring-up (`soc/fpga_zc706`), and Ultra96-V2 board project (`soc/fpga_ultra96-v2`) |
 | [`csim/`](csim/) | Bit-exact C reference simulator (`npu_sim`) and operator unit tests |
 | [`driver/`](driver/) | Bare-metal and FreeRTOS C driver SDK (including autonomous CMDQ API) |
@@ -55,7 +56,7 @@
 │                                                                      │
 │  ┌──────────────────────────────────────────┐  ┌──────────────────┐  │
 │  │  160 KB Elastic Scratchpad (5 x 32 KB)   │  │  12 KB PARAM     │  │
-│  │  IFM / OFM / WGT (16-Subbank Dual-Port)  │  │  16-Subbank SRAM │  │
+│  │  IFM / OFM / WGT (4 x 128-bit Sub-banks) │  │  4 x 128b SRAM   │  │
 │  └──────────────────────────────────────────┘  └──────────────────┘  │
 └──────────────────────────────────────────────────────────────────────┘
 ```

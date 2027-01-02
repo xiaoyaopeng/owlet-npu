@@ -68,7 +68,7 @@ RTL 在 `npu_csr` 输出端对寄存器有效位宽做了显式零掩码（综�
 
 | CSR 偏移 | 寄存器名 | 硬件固定值 | 含义 |
 | :--- | :--- | :---: | :--- |
-| `0x14C` | `WGT_LAYOUT` | `32'd1` | 仅支持 **K-major** 权重排布（已移除旧 OC-major 通路；全局 DW 使用专用 `dw_stream` 通路） |
+| `0x14C` | `WGT_LAYOUT` | `32'd1` | 仅支持 **K-major** 权重排布（已移除旧 OC-major 与旧 8-lane `S_DW_*` 通路；全局 DW 已统一并入 64-lane K-major 行引擎） |
 | `0x190` | `POST_ACT_CFG` | `32'd0` | 废弃，恒为 0 |
 | `0x19C` | `POST_ADD_STRIDE` | `32'd0` | 废弃，恒为 0 |
 | `0x0DC` | `CTRL_LAST_WGT_W` | `32'd0` | 废弃，恒为 0 |
@@ -83,13 +83,15 @@ RTL 在 `npu_csr` 输出端对寄存器有效位宽做了显式零掩码（综�
 1. **S1 — 权重 64 字节对齐与 2 的幂槽宽（`WGT_ALIGN_64B = 1`）**
    - 权重按 **K-major** 排布打包，每个输出通道分组（OC-group）起始地址必须 **64 字节对齐**。
    - 每个 K-step 的权重槽宽强制向上对齐到 **2 的幂（8 / 16 / 32 / 64 字节）**，使控制器地址计算完全使用移位实现（无需硬件乘法器）。
-2. **S2 — 张量通道 4 字节对齐（`CH_ALIGN_4B = 1`）**
+2. **S2 — 张量通道 4 字节对齐（`CH_ALIGN_4B = 1`，默认主线）**
    - 所有 NHWC 特征图张量的通道字节跨度 `C * elem_bytes` 必须是 **4 字节的整数倍**：
      - **INT8 模式**：`in_c % 4 == 0` 且 `out_c % 4 == 0`
      - **INT16 模式**：`in_c % 2 == 0` 且 `out_c % 2 == 0`
-   - 对于原始 ONNX 中通道不满足对齐的层（如 3 通道 RGB 首层或任意尾层），编译器自动补零扩展到对齐通道数（硬件已删除旧标量 Pool/Add 尾部状态机）。
+   - 对于原始 ONNX 中通道不满足对齐的层（如 3 通道 RGB 首层或任意中间/输出层），`tools/onnx_converter.py` 与 `soc/firmware/gen_soc_test.py` 自动补零扩展到对齐通道数（硬件已删除旧标量 Pool/Add 尾部状态机）。
+   - **可选面积优先模式（`CH_ALIGN_16B = 1`，默认 `0` 关闭）**：开启后将通道对齐收紧至 **16 字节**（INT8 `C % 16 == 0`、INT16 `C % 8 == 0`），消除 `npu_act_pool` 的非 16B 对齐 2 拍拆分 FSM 与 `r_comp_p1_buf`，并将 Port-B 512-bit 桶形移位器从 4 级砍半为 2 级（以通道补齐换取额外面积缩减）。
 3. **S4 — 128-bit DMA 16 字节对齐（`DMA_ALIGN_16B = 1`）**
-   - 在 `DMA_BUS_WIDTH = 128`（128-bit AXI4 / Wishbone-B4）配置下，外部存储器的传输起始地址与单次传输字节数须满足 **16 字节对齐**（32-bit/64-bit 总线配置对应 4/8 字节对齐）。
+   - 在 `DMA_BUS_WIDTH = 128`（128-bit AXI4 / Wishbone-B4）配置下，外部存储器的传输起始地址、2D 行字节跨度与单次传输字节数须满足 **16 字节对齐**（32-bit/64-bit 总线配置对应 4/8 字节对齐）。
+   - 对于全宽 2D NHWC 条带切分（`tile_num_w == 1`、`tile_h != 0`，Conv/DW/Pool），固件启用 `strip_x_abs` 契约（`pad_left_words = 0`，`tile_in_w = in_w`），由 `npu_compute` 使用绝对 X 坐标寻址，确保片上与 DMA 行起点严格 16B 对齐；Add/Concat 的片上 `out_base` 同样向上 16B（4-word）对齐。
 
 ---
 
@@ -99,7 +101,7 @@ RTL 在 `npu_csr` 输出端对寄存器有效位宽做了显式零掩码（综�
 | :--- | :---: | :--- | :--- |
 | **统一弹性池（IFM / OFM / WGT）** | **`160 KiB`** | `5 x 32 KiB` 物理分库（A 口 DMA 只写，计算侧 B 口 512-bit / 64B 宽口，顶层 `bank[4]` 为纯 1W1R SDP） | 默认划分 `IFM 32 KiB : OFM 64 KiB : WGT 64 KiB`；支持按层动态重配（`WGT` 可在 `32..96 KiB` 间调整，共 6 种 3 分区组合）。单 Tile 激活切片与驻留权重块必须落入该预算内 |
 | **参数缓冲（PARAM SRAM）** | **`12 KiB`** | `3,072 x 32-bit` 纯 1W1R SDP 分库（A 口 DMA 只写、B 口 PPU 只读，支持半区 `6 KiB + 6 KiB` 双缓冲） | 逐通道参数固定 `14 bytes/ch`；单次不重载最多可装 **`877` 通道**（`12,288 / 14`）；通道数 `> 768` 时启用参数半区 ping-pong 预取 |
-| **总计片上 Scratchpad** | **`172 KiB`** | 16-Subbank 物理双端口 SRAM | 离线 Tiling（`tools/tiling.py`）与层融合（`tools/layer_fusion.py`）以该物理上限作为硬约束 |
+| **总计片上 Scratchpad** | **`172 KiB`** | 每 Bank `4 x 128-bit` 物理双端口 SRAM（全片 24 个宏） | 离线 Tiling（`tools/tiling.py`）与层融合（`tools/layer_fusion.py`）以该物理上限作为硬约束 |
 
 ---
 
@@ -109,4 +111,20 @@ RTL 在 `npu_csr` 输出端对寄存器有效位宽做了显式零掩码（综�
 - **逐通道后处理参数**：固定 `14 bytes/ch`（`M`: 15-bit、`shift`: 6-bit、`zp`: 16-bit、`bias`: 64-bit）。
 - **离线预计算字段**：硬件不含除法器（`$div = 0, $mod = 0`）。AvgPool 倒数（`POOL_RECIP`, Q32）、Resize 缩放步长（`RSZ_SCALE_*`）、空间 Tile 体积与 2D DMA 步长等均须由编译器/驱动在离线打包或下发描述符时填好。
 - **支持算子（`op_type = 0..8`）**：`0` Conv2D、`1` DWConv、`2` FC、`3` Pooling（Max / Avg / Sum）、`4` Eltwise Add、`5` Resize（Nearest / Bilinear）、`6` Deconv2D、`7` Concat、`8` Eltwise Mul（含 `1x1xC` 通道广播）。
-- **全局 Depthwise 特例**：核覆盖整张特征图的全局 DWConv（输出 `1x1xC`）走 `dw_stream` 16 通道流式通路，其输出累加固定使用 OFM 顶部 `1,024` 字（`4 KiB`）区域。
+- **全局 Depthwise 特例**：核覆盖整张特征图的全局 DWConv（输出 `1x1xC`）已统一并入 64-lane K-major 行引擎（`dw_stream` 模式采用 64-tap 环形权重流式加载，直接复用标准 K-major 权重排布）。
+
+---
+
+## 6. 编译期功能与控制面开关契约（`configs/default.mk` / `rtl/include/npu_defines.vh`）
+
+所有编译期开关均以 `configs/default.mk` 为单一配置源，经由 `configs/load.mk` 透传至 RTL、仿真与板级工程：
+
+| 开关 | 默认值 | 置 `0` / 切换后的硬件与软件契约 |
+| :--- | :---: | :--- |
+| `HAS_BILINEAR_RESIZE` | `1` | 置 `0` 裁剪双线性插值通路（保留 Nearest Resize）并门控 PPU lane-0 标量旁路 |
+| `HAS_DECONV` | `1` | 置 `0` 裁剪 `op_type = 6` Deconv2D 通路及译码 |
+| `HAS_MUL` | `1` | 置 `0` 裁剪 `op_type = 8` Eltwise Mul 通路及 `vec_acc_r` |
+| `HAS_SUPER_BLOCK` | `1` | 置 `0` 移除 `npu_csr` 4 槽 Super-Block 描述符表与 `npu_ctrl` 硬件融合状态机（Super-Block CSR 窗口读回恒为 0） |
+| `HAS_HW_TILING` | `1` | 置 `0` 移除硬件 2D 空间切块循环（并自动关闭硬件 Super-Block）；由软件/固件开启 `OFFLINE_TILE=1` 将多 Tile 离线展开为单 Tile `npu_cmdq` 命令流 |
+| `HAS_PERF_HIST` | 仿真/ASIC `1`；Xilinx `0` | 置 `0` 移除 `0x1A0–0x1D0` 的 13 个 FSM 周期直方图调试计数器及其读回（省 13 颗 DSP48E2） |
+| `CH_ALIGN_16B` | `0` | 默认 `0` 维持 S2 4B 通道对齐；置 `1` 启用 16B 通道/Port-B 对齐面积优化模式（需软件保证 INT8 `C%16==0`、INT16 `C%8==0`） |

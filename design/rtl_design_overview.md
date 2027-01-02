@@ -8,22 +8,25 @@
 
 ## 1. 模块清单与层次结构
 
-`rtl/src/` 共包含 12 个 Verilog-2005 源文件，全芯片单时钟域、异步低有效复位，**零黑盒**通过 Yosys 综合：
+`rtl/src/` 共包含 15 个 Verilog-2005 源文件，全芯片单时钟域、异步低有效复位，**零黑盒**通过 Yosys 综合：
 
 | 模块文件 | 行数 | 职责 |
 |---|---|---|
-| `npu_top.v` | `~1,420` | 顶层封装；例化读写双通道 DMA、硬件自治命令队列（`npu_cmdq`）、`5x32 KB` 统一弹性池、独立 1W1R SDP 参数 SRAM 与可选 AXI4 桥，管理端口仲裁、双缓冲与跨层互换 |
-| `npu_cmdq.v` | `~495` | 硬件自治命令队列引擎：从主存突发预取变长差分 CSR 命令流，1 拍/字直写 `npu_csr`，支持整网零 CPU 干预自治执行与 `CMDQ_STEP_EN` 逻辑层步进 |
-| `npu_act_pool.v` | `~340` | `5 x 32 KB` 统一三分区弹性共享池（`IFM / OFM / WGT`）；A 口只写、顶层 `bank[4]` 纯 1W1R SDP、B 口 3 选 1 读多路器，支持运行时按层重配三区容量与跨 Bank 边界单周期 512-bit 宽读写拼接 |
-| `npu_csr.v` | `~700` | Wishbone-B4 从接口寄存器堆、4 槽 Super-Block 描述符窗、CMDQ 控制寄存器与性能计数器直方图 |
-| `npu_ctrl.v` | `~3,060` | 层级主控制器：DMA 读写解耦调度、空间 tile 循环、WGT/PARAM（含常驻权重 `>768ch` 参数半区）乒乓预取与 E1-E9 硬件守卫 |
-| `npu_dma.v` | `~660` | 参数化 `32/64/128-bit` 4-Outstanding 前瞻突发主控 DMA，支持任意 4B 对齐首尾掩码、1D 连续与 2D strided 搬运 |
-| `npu_wb_to_axi4.v` | `~310` | 可选可综合 4-Outstanding AXI4 `INCR` 突发桥（16-beat 读写突发、4KB 边界裁剪、写响应 `BVALID` 严格保序） |
-| `npu_compute.v` | `~5,160` | 核心计算微定序器：64-bank 缓冲、64-lane K-major 行引擎（复用 `g_sh_mul17` 承载 Conv2D/FC/DWConv/Deconv）、影子累加器后台排空、512b 宽向量 Pool / Add / Mul / Resize / Concat |
-| `npu_ppu_bank.v` | `96` | 16-lane 后处理阵列封装（`PPU_LANES = 16`） |
-| `npu_ppu.v` | `317` | 单通道 4 级后处理流水线（INT64 bias 对齐累加、15-bit 乘数 + 6-bit 算术右移舍入、零点与钳位） |
-| `npu_sram_wide.v` | `~210` | 混合位宽双端口同步 SRAM（`SYNTHESIS` 下自动展平为 `4 x 128-bit` 标准物理 subbank 宏，Port A `32/64/128-bit` 字掩码 DMA 写，Port B 512-bit 计算读写） |
-| `npu_sram.v` | `~120` | 参数化 Port A `32/64/128-bit` 字掩码写 + Port B 32/512-bit 读双端口同步 SRAM |
+| `npu_top.v` | `~1,715` | 顶层封装；例化读写双通道 DMA、硬件自治命令队列（`npu_cmdq`）、`5x32 KB` 统一弹性池、独立 1W1R SDP 参数 SRAM 与可选 AXI4 桥，管理端口仲裁、双缓冲与跨层互换 |
+| `npu_cmdq.v` | `~550` | 硬件自治命令队列引擎：从主存突发预取变长差分 CSR 命令流，1 拍/字直写 `npu_csr`，支持整网零 CPU 干预自治执行与 `CMDQ_STEP_EN` 逻辑层步进 |
+| `npu_act_pool.v` | `~1,370` | `5 x 32 KB` 统一三分区弹性共享池（`IFM / OFM / WGT`）；A 口只写、顶层 `bank[4]` 纯 1W1R SDP、B 口 3/4 选 1 读多路器，支持运行时按层重配三区容量、非 16B 对齐 2 拍拆分（`CH_ALIGN_16B=1` 时裁撤）与跨 Bank 边界 512-bit 宽读写拼接 |
+| `npu_csr.v` | `~1,340` | Wishbone-B4 从接口寄存器堆、可选 4 槽 Super-Block 描述符窗（`HAS_SUPER_BLOCK`）、CMDQ 控制寄存器与可选性能直方图读回（`HAS_PERF_HIST`） |
+| `npu_ctrl.v` | `~3,520` | 层级主控制器：DMA 读写解耦调度、可选硬件空间 tile 循环（`HAS_HW_TILING`）、WGT/PARAM（含常驻权重 `>768ch` 参数半区）乒乓预取与 E1-E9 硬件守卫 |
+| `npu_dma.v` | `~830` | 参数化 `32/64/128-bit` 4-Outstanding 前瞻突发主控 DMA，支持 1D 连续与 2D strided 搬运（S4 `DMA_ALIGN_16B=1` 下精简跨拍移位） |
+| `npu_wb_to_axi4.v` | `~340` | 可选可综合 4-Outstanding AXI4 `INCR` 突发桥（16-beat 读写突发、4KB 边界裁剪、写响应 `BVALID` 严格保序） |
+| `npu_compute.v` | `~6,900` | 核心计算微定序器：64-lane K-major 行引擎（统一承载 Conv2D / FC / DWConv 含全局 `dw_stream` / 可选 Deconv，旧 8-lane `S_DW_*` 已彻底移除）、影子累加器后台排空、512b 宽向量 Pool / Add / Mul / Resize / Concat |
+| `npu_vec_alu.v` | `~305` | 4-lane 共享向量算术单元，承载 AvgPool 倒数乘法、可选 Bilinear Resize 插值与可选 Eltwise Mul |
+| `npu_param_cache.v` | `~220` | 16-lane PPU 逐通道参数本地缓存（`16 x 4` 深度，FPGA 映射为分布式 LUTRAM / MLAB） |
+| `npu_ppu_bank.v` | `~130` | 16-lane 后处理阵列封装（`PPU_LANES = 16`） |
+| `npu_ppu.v` | `~580` | 单通道 4 级后处理流水线（INT64 bias 对齐累加、15-bit 乘数 + 6-bit 算术右移舍入、零点与钳位） |
+| `npu_sram_wide.v` | `~315` | 混合位宽双端口同步 SRAM（`SYNTHESIS` 下自动展平为 `4 x 128-bit` 标准物理 subbank 宏，Port A `32/64/128-bit` 字掩码 DMA 写，Port B 512-bit 计算读写） |
+| `npu_sram.v` | `~280` | 参数化 Port A `32/64/128-bit` 字掩码写 + Port B 32/512-bit 读双端口同步 SRAM |
+| `npu_sram_dp_bank.v` | `~210` | `128-bit` 物理双端口/单写单读 SRAM 原子子库（FPGA 映射为 BRAM，ASIC 单点替换 Foundry SRAM 宏） |
 
 > 已退役模块：历史版本的 `npu_systolic.v`、`npu_pe.v`、`npu_dw_conv.v`、`npu_dw_bank.v` 均已彻底移除；稠密卷积、全连接与深度可分离卷积统一由 `npu_compute.v` 的 64-lane 行引擎承载。
 
@@ -155,20 +158,38 @@ Yosys 0.65 全芯片零黑盒映射至 Xilinx 7-Series 器件原语（`32b WB`�
 | **`zc706_perf`（`PPU_LANES=16`，S1+S2+S4）** | **`96,893` (`44.32%`)** | **`87,418` (`-11.5%`)** | **`10,450` (`-39.5%`)** | **`48,898`** | **`1,383 / 1,377`** | **`187` (`-85.7%`)** | `235 / 148` | **`+1.425 ns`** |
 | **`zc706_compact`（`PPU_LANES=8`，S1+S2+S4）** | **`91,046` (`41.65%`)** | **`81,364` (`-17.7%`)** | **`10,419`** | **`46,988`** | **`1,382 / 1,363`** | **`188`** | `235 / 116` | **`+1.425 ns`** |
 
+### 5.4 Vivado 2025.2 Ultra96-V2 (`xczu3eg`) OOC 综合与编译期开关消融实测
+
+目标器件：`xczu3eg-sbva484-1-e`（`70,560` LUT / `141,120` FF / `216` BRAM36 / `360` DSP48E2），`TARGET_FPGA_XILINX`，`HAS_INT16=1`，`PPU_LANES=16`，`128-bit AXI4`，`80 MHz` OOC 综合（`HAS_PERF_HIST=0`）：
+
+| 配置档位 | 关键开关 | `npu_top` LUTs（占比） | FFs | BRAM36（含 4×RAMB18） | DSP48E2 | 80 MHz WNS |
+|---|---|---:|---:|---:|---:|---:|
+| **`full`（默认 4B 全功能）** | 默认全开，`CH_ALIGN_16B=0` | **`51,607`** (`73.1%`) | `29,325` | `154` | `178` | `+6.225 ns` |
+| **`trim`（4B 裁未用算子）** | `BILINEAR/DECONV/MUL=0` | **`48,262`** (`68.4%`) | `27,106` | `154` | `176` | `+6.136 ns` |
+| **`nosb`（4B 关硬件 SB）** | `trim` + `HAS_SUPER_BLOCK=0` | **`47,177`** (`66.9%`) | `25,328` | `152` | `175` | `+6.164 ns` |
+| **`notile`（4B 离线控制面）** | `nosb` + `HAS_HW_TILING=0` | **`44,021`** (`62.4%`) | `23,305` | `148` | `173` | `+6.136 ns` |
+| **`a16`（可选 16B 对齐）** | `trim` + `CH_ALIGN_16B=1` | **`44,971`** (`63.7%`) | `26,977` | `154` | `176` | `+6.164 ns` |
+| **`min_i16`（离线 + 16B）** | `notile` + `CH_ALIGN_16B=1` | **`39,621`** (`56.2%`) | `22,528` | `148` | `173` | `+6.136 ns` |
+
 ---
 
 ## 6. 编译期参数化配置与长期对齐规范（S1 / S2 / S4）
 
-修改硬件片上存储预算或外部主存接口规格只需通过编译宏 / 工具链参数统一配置：
+修改硬件片上存储预算、外部主存接口、可选算子或离线控制面开关只需通过 `configs/default.mk`（单一配置源）或编译参数统一配置：
 1. **片上 SRAM 容量**：修改 `rtl/include/npu_defines.vh`（或编译参数 `-DIFM_KB=... -DOFM_KB=... -DWGT_KB=... -DPARAM_KB=...`）与 `tools/hw_config.py` 中的对应容量；
 2. **外部 DMA 总线位宽与协议**：
    - `DMA_BUS_WIDTH`：`32`（默认）、`64` 或 `128`（控制 DMA 数据位宽与片上 SRAM Port A 写入位宽）；
    - `DMA_BUS_PROTO`：`0` = Wishbone-B4 Master（默认），`1` / `-DDMA_AXI4` = AXI4 `INCR` 突发主接口（经 `npu_wb_to_axi4` 输出标准 `m_axi_*` 端口）；
-   - LiteX SoC 仿真与 ZC706 FPGA 目标均可通过 `DMA_BUS_WIDTH=32|64|128` 一键切换“32-bit CPU 控制总线 + 宽口主存数据总线”双层架构。
-3. **长期架构对齐规范（默认全部开启，可按宏关闭回退兼容旧测试）**：
+   - LiteX SoC 仿真与 ZC706 / Ultra96-V2 FPGA 目标均可通过 `DMA_BUS_WIDTH=32|64|128` 一键切换“32-bit CPU 控制总线 + 宽口主存数据总线”双层架构。
+3. **可选算子、控制面与调试门控开关（`configs/default.mk`）**：
+   - `HAS_BILINEAR_RESIZE` / `HAS_DECONV` / `HAS_MUL`（默认 `1`）：按模型需求裁剪双线性 Resize、Deconv2D、Eltwise Mul 数据通路；
+   - `HAS_SUPER_BLOCK` / `HAS_HW_TILING`（默认 `1`）：置 `0` 将 Super-Block 融合与 2D 空间切块控制面迁至离线/固件 `npu_cmdq` 展开（配合 `OFFLINE_TILE=1`），在保持 4B 通道对齐与推理性能的前提下净省 `~4.2k–7.6k LUT`；
+   - `HAS_PERF_HIST`（仿真/ASIC 默认 `1`，`TARGET_FPGA_XILINX` 默认 `0`）：门控 `0x1A0–0x1D0` 的 13 个 FSM 周期直方图调试计数器（省 13 颗 DSP48E2）；
+   - `CH_ALIGN_16B`（默认 `0`）：可选面积优先开关；保持 `0` 即默认 S2 4B 通道对齐主线，置 `1` 时收紧至 16B 通道/Port-B 对齐，消除 `npu_act_pool` 2 拍拆分 FSM 与一半 512-bit 旋转器。
+4. **长期架构对齐规范（默认全部开启，可按宏关闭回退兼容旧测试）**：
    - **S1（`WGT_ALIGN_64B = 1`）**：K-major 权重每组起始地址按 `64B` 对齐，每 K 步槽宽取 2 的幂次（`8 / 16 / 32 / 64B`，INT16 且 `nch > 32` 时拆 2 拍 `64B`）；消除 `npu_act_pool` 权重分区跨 Bank 拼接与 512-bit 读旋转器，并将 `npu_compute` 权重 6 级字节桶形移位器替换为分级切片 mux。
-   - **S2（`CH_ALIGN_4B = 1`）**：所有层激活与输出通道步长满足 `C * elem_bytes % 4 == 0`（RGB 3 通道输入层由工具链在首层自动补零至 `4` 通道）；消除 `npu_compute` 激活读、输出回写与 pack 路径的全部字节级旋转/移位器，降级为 32-bit 字级对齐。
-   - **S4（`DMA_ALIGN_16B = 1`）**：`128-bit` 模式下外部 DMA 起始地址、SRAM 读写地址、行长及 2D 行距均满足 `16B` 对齐（`tiles_w == 1` 单列条带自动走 1D 连续突发写回）；消除 `npu_dma` 的 `PRE_ROT_A` / 224-bit 4:1 写拼接器及 `npu_act_pool` / `npu_sram_wide` 的 Port-A 跨 Bank 与子字旋转器。
+   - **S2（`CH_ALIGN_4B = 1`）**：所有层激活与输出通道步长满足 `C * elem_bytes % 4 == 0`（不满足对齐的通道由工具链自动补零）；消除 `npu_compute` 激活读、输出回写与 pack 路径的全部字节级旋转/移位器，降级为 32-bit 字级对齐。
+   - **S4（`DMA_ALIGN_16B = 1`）**：`128-bit` 模式下外部 DMA 起始地址、SRAM 读写地址、行长及 2D 行距均满足 `16B` 对齐（`tiles_w == 1` 单列条带自动走 1D 连续突发写回，全宽 2D NHWC 条带采用 `strip_x_abs` 省去 `pad_left` 列写入）；消除 `npu_dma` 的 `PRE_ROT_A` / 224-bit 4:1 写拼接器及 `npu_act_pool` / `npu_sram_wide` 的 Port-A 跨 Bank 与子字旋转器。
 
 ---
 

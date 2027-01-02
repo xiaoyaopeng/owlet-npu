@@ -8,12 +8,13 @@
 
 ## 核心特性
 
-- **64-Lane 广播 K 向量行引擎（Row Engine）** — 统一 INT8/INT16 MAC 数据通路（`64 MACs/cycle`，`200 MHz` 下 `12.8 GMAC/s` / `25.6 GOPS`），支持 Conv2D、FC、Depthwise Conv2D（多像素打包 + 3x3 列滑动窗口复用，复用主阵乘法器）以及原生 K-major 反卷积（`OP_DECONV`）。
+- **64-Lane 广播 K 向量行引擎（Row Engine）** — 统一 INT8/INT16 MAC 数据通路（`64 MACs/cycle`，`200 MHz` 下 `12.8 GMAC/s` / `25.6 GOPS`），统一承载 Conv2D、FC、Depthwise Conv2D（多像素打包、3x3 列滑动窗口复用及 64-lane 环形流式全局 DWConv）以及原生 K-major 反卷积（`OP_DECONV`）。
+- **编译期算子与离线控制面开关（`configs/default.mk`）** — 支持按需裁剪未用算子（`HAS_BILINEAR_RESIZE`、`HAS_DECONV`、`HAS_MUL`）、离线控制面开关（`HAS_SUPER_BLOCK`、`HAS_HW_TILING` 配合固件 `OFFLINE_TILE=1` 展开至 `npu_cmdq`）、调试直方图门控（`HAS_PERF_HIST`）与可选省面积 `CH_ALIGN_16B`（默认 `0` 保持标准 4B 通道对齐主线）。在 Ultra96-V2（`xczu3eg`，INT8+INT16，16-lane PPU，128-bit AXI4）上，Vivado OOC 实测可从默认全功能 4B 的 `51,607` LUT 降至 4B 离线控制面的 `44,021` LUT，以及可选 `CH_ALIGN_16B=1` 下的 `39,621` LUT。
 - **16-Lane 分时复用 PPU + 影子累加器** — `racc_sh[0:63]` 后台零气泡排空，支持 INT64 偏置累加、逐通道乘移舍入重量化，以及向量化 Elementwise Add / Mul / Concat / Resize。
 - **硬件自治命令队列引擎（`npu_cmdq`）** — 支持单次 `CMDQ_START` 零 CPU 干预整网连续执行（CSR `0x1E4-0x1EC`，`IRQ_CMDQ_DONE`），并支持 `CMDQ_STEP_EN` 逻辑层单步调试校验。
 - **4-Outstanding 双通道解耦 DMA（`32 / 64 / 128-bit`，Wishbone-B4 / AXI4）** — 编译期可选总线位宽与协议（`npu_dma` + `npu_wb_to_axi4`），支持 1D/2D 跨步搬运、4-Outstanding 前瞻突发流水以及多 Bank DDR4 时序仿真。
 - **172 KB `4 x 128-bit` 物理双端口 Scratchpad SRAM（全片仅 24 个宏）** — `160 KB` 弹性 `5 x 32 KB` 统一 `IFM / OFM / WGT` 内存池（逐层动态分区，默认 `32 / 64 / 64 KB`，A 口 DMA 只写、顶层常驻 WGT Bank 为纯 1W1R SDP）+ `12 KB PARAM`（纯 1W1R SDP，支持 `>768ch` 常驻权重层参数半区双缓冲预取）；`SYNTHESIS` 模式下无黑盒拆分为每 Bank `4 x 128-bit` 标准物理 SRAM 子库（总宏数 `24` 个，较 `16 x 32-bit` 缩减 4 倍），同时通过非 16B 对齐 Port-B 自动 2 拍拆分 + `compute_stall` 完整保留 4B 通道对齐。
-- **全芯片零黑盒 Yosys 与 FPGA 真综合** — 12 个可综合 Verilog 模块，`0 problems`，`$div = 0`、`$mod = 0`、`$dlatch = 0`：
+- **全芯片零黑盒 Yosys 与 FPGA 真综合** — 15 个可综合 Verilog 模块，`0 problems`，`$div = 0`、`$mod = 0`、`$dlatch = 0`：
   - 通用综合（`make -C rtl syn`）：`47,632` cells（`32-bit Wishbone`）/ `48,945` cells（`128-bit AXI4`），`$mul = 124`，`192 $mem_v2`
   - Xilinx 7-Series（`make -C soc/fpga_zc706 synth-xc7`）：`176 RAMB36E1`（100% SRAM 映射）、`159 DSP48E1`、`39,737 FF`、`2,304 RAM32M/64M`（行缓冲 100% LUTRAM 映射）
 
@@ -23,7 +24,7 @@
 
 | 目录 | 说明 |
 |------|------|
-| [`rtl/`](rtl/) | 可综合 Verilog-2005 RTL（12 个模块）、cocotb 单元/集成/E2E 测试套件、6 组合总线矩阵与 Yosys 综合脚本 |
+| [`rtl/`](rtl/) | 可综合 Verilog-2005 RTL（15 个模块）、cocotb 单元/集成/E2E 测试套件、6 组合总线矩阵与 Yosys 综合脚本 |
 | [`soc/`](soc/) | LiteX + VexRiscv SoC 集成、DDR4 时序桥、Verilator 整网仿真、ZC706 Bring-up（`soc/fpga_zc706`）与 Ultra96-V2 板级工程（`soc/fpga_ultra96-v2`） |
 | [`csim/`](csim/) | 逐比特一致 C 参考仿真器（`npu_sim`）与算子单元测试 |
 | [`driver/`](driver/) | 裸机与 FreeRTOS C 驱动库（含硬件命令队列 `CMDQ` 接口） |
@@ -55,7 +56,7 @@
 │                                                                      │
 │  ┌──────────────────────────────────────────┐  ┌──────────────────┐  │
 │  │   160 KB 弹性片上缓冲池 (5 x 32 KB)       │  │  12 KB PARAM     │  │
-│  │  IFM / OFM / WGT (16-Subbank 双端口)     │  │  16-Subbank SRAM │  │
+│  │  IFM / OFM / WGT (每库 4 x 128-bit)      │  │  4 x 128b SRAM   │  │
 │  └──────────────────────────────────────────┘  └──────────────────┘  │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -82,7 +83,7 @@
 
 ## 公开基准整网实测（128-bit DDR4 Verilator SoC）
 
-全部公开基准模型（**YOLO-Tiny**、**ResNet-18**、**MobileNetV2** 的 INT8 与 INT16）在 `csim` 与 VexRiscv SoC Verilator 整机仿真（开启 `+define+SYNTHESIS` 16-Subbank 物理 SRAM、`CMDQ_START` 零 CPU 自治执行、4-Outstanding 128-bit DDR4）之间达到逐层 **100% Bit-Exact 一致**：
+全部公开基准模型（**YOLO-Tiny**、**ResNet-18**、**MobileNetV2** 的 INT8 与 INT16）在 `csim` 与 VexRiscv SoC Verilator 整机仿真（开启 `+define+SYNTHESIS` `4 x 128-bit` 物理 SRAM、`CMDQ_START` 零 CPU 自治执行、4-Outstanding 128-bit DDR4）之间达到逐层 **100% Bit-Exact 一致**：
 
 | 模型（测试集代号） | 输入尺寸 | 层数 | 精度 | 整网纯墙钟周期 (`CMDQ_START`, 128-bit DDR4) | @ 200 MHz 估算耗时 | Bit-Exact |
 |--------------------|----------|-----:|:----:|--------------------------------------------:|-------------------:|:---------:|
